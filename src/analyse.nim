@@ -1,0 +1,1581 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
+## Analyse lexicale et syntaxique du T-SQL.
+import std/[strutils, sets]
+import valeurs
+
+type
+  TokK* = enum tkId, tkQid, tkVar, tkNum, tkStr, tkHex, tkOp, tkEof
+  Tok* = object
+    k*: TokK
+    s*, u*: string     ## texte, majuscules (tkId, tkOp)
+    n*: bool           ## N'...'
+    pos*, fin*, line*: int
+  Ek* = enum ekLit, ekCol, ekVar, ekStar, ekBin, ekUn, ekAnd, ekOr, ekNot, ekIsNull, ekBetween, ekLike, ekInList, ekInSub,
+    ekExists, ekSub, ekCase, ekCast, ekFunc, ekQuant, ekMethod, ekSlot
+  OrdItem* = object
+    e*: Expr
+    desc*: bool
+  Over* = ref object
+    part*: seq[Expr]
+    ord*: seq[OrdItem]
+    rows*, hasFrame*: bool
+    a*, b*: tuple[k: char, n: Expr]     ## k : 'U' illimité avant, 'P' n avant, 'C' courante, 'F' n après, 'V' illimité après
+  Expr* = ref object
+    k*: Ek
+    op*, s*: string
+    parts*: seq[string]
+    a*: seq[Expr]
+    val*: Value
+    typ*: SqlType
+    sel*: Select
+    neg*, dist*: bool
+    over*: Over
+    ord*: seq[OrdItem]
+    pos*, fin*, slot*: int
+    src*: ref string
+  SelItem* = object
+    e*: Expr
+    alias*, setVar*, setOp*: string
+  TsK* = enum tsName, tsSub, tsJoin, tsApply, tsValues, tsFunc, tsVar, tsPivot, tsUnpivot, tsMethod
+  JoinK* = enum jInner, jLeft, jRight, jFull, jCross
+  JsonCol* = tuple[name: string, typ: SqlType, path: string, asJson: bool]
+  Src* = ref object
+    k*: TsK
+    parts*: seq[string]
+    alias*: string
+    cols*: seq[string]
+    hints*: seq[string]
+    args*: seq[Expr]
+    sel*: Select
+    l*, r*: Src
+    jk*: JoinK
+    outer*: bool
+    on*: Expr
+    rows*: seq[seq[Expr]]
+    jcols*: seq[JsonCol]
+    meth*: Expr
+    agg*: Expr
+    forCol*, valCol*: string
+    inCols*: seq[string]
+    asOf*: Expr
+    asOfAll*: bool
+  Cte* = tuple[name: string, cols: seq[string], sel: Select]
+  Select* = ref object
+    setop*: string            ## "" ou UNION, UNION ALL, EXCEPT, INTERSECT
+    l*, r*: Select
+    ctes*: seq[Cte]
+    isDist*: bool
+    top*: Expr
+    percent*, ties*: bool
+    existe*: bool             ## sous-requête d'un EXISTS : une ligne suffit
+    items*: seq[SelItem]
+    into*: seq[string]
+    frm*: seq[Src]
+    where*: Expr
+    groupSets*: seq[seq[Expr]]
+    group*: seq[Expr]
+    having*: Expr
+    ord*: seq[OrdItem]
+    offset*, fetch*: Expr
+    forKind*: string          ## XML / JSON
+    forMode*, forRoot*, forElem*: string
+    forOpts*: HashSet[string]
+    options*: string
+    pos*, fin*: int
+    src*: ref string
+  ColDef* = ref object
+    name*: string
+    typ*: SqlType
+    typName*: seq[string]
+    nullable*, nullSet*, identity*, computed*, persisted*, rowGuid*: bool
+    seed*, incr*: int64
+    def*: Expr
+    defName*: string
+    gen*: string              ## START / END (période système)
+    cons*: seq[Constr]
+    collate*: string
+  Constr* = ref object
+    kind*: string             ## PK UQ CK FK DF IX
+    name*: string
+    cols*: seq[tuple[n: string, desc: bool]]
+    incl*: seq[string]
+    e*: Expr
+    refT*: seq[string]
+    refCols*: seq[string]
+    onDel*, onUpd*: string
+    clustered*, noncl*, column*, hash*: bool
+    forCol*: string
+    opts*: seq[tuple[k, v: string]]
+    onPart*: seq[string]
+    filter*: Expr
+  Param* = object
+    name*: string
+    typ*: SqlType
+    typName*: seq[string]
+    def*: Expr
+    output*, readonly*: bool
+  Sk* = enum sSelect, sInsert, sUpdate, sDelete, sMerge, sTruncate, sDeclare, sSetVar, sSetOpt, sIf, sWhile, sBreak, sContinue,
+    sReturn, sBlock, sTry, sThrow, sRaise, sPrint, sExec, sExecStr, sBegin, sCommit, sRollback, sSave, sWait, sUse,
+    sCreateTable, sAlterTable, sDrop, sCreateIndex, sCreateView, sCreateProc, sCreateFunc, sCreateTrig, sCreateSchema,
+    sCreateDb, sCreateType, sCreateSeq, sDeclCursor, sOpen, sFetch, sClose, sDealloc, sPartFunc, sPartScheme, sIgnore,
+    sTrigState, sFulltext, sAlterDb, sCheckpoint, sSetCursorVar, sAlterIndex, sGoto, sLabel
+  MergeAct* = object
+    matched*, bySource*: bool
+    cond*: Expr
+    act*: char
+    sets*: seq[SelItem]
+    cols*: seq[string]
+    vals*: seq[Expr]
+  Stmt* = ref object
+    k*: Sk
+    name*: seq[string]
+    s*, s2*: string
+    e*, e2*: Expr
+    es*: seq[Expr]
+    sel*: Select
+    body*, els*: seq[Stmt]
+    tgt*: Src
+    frm*: seq[Src]
+    where*: Expr
+    sets*: seq[SelItem]
+    cols*: seq[string]
+    output*: seq[SelItem]
+    outInto*: Src
+    outCols*: seq[string]
+    ctes*: seq[Cte]
+    top*: Expr
+    percent*: bool
+    cdefs*: seq[ColDef]
+    cons*: seq[Constr]
+    con*: Constr
+    params*: seq[Param]
+    args*: seq[tuple[name: string, e: Expr, output: bool]]
+    ret*: SqlType
+    retTable*: bool
+    flag*, orAlter*, alter*: bool
+    opts*: seq[tuple[k, v: string]]
+    names*: seq[seq[string]]
+    acts*: seq[MergeAct]
+    exec*: Stmt
+    onPart*: seq[string]
+    pos*, fin*, line*: int
+    src*: ref string
+  Parser* = object
+    t*: seq[Tok]
+    i*: int
+    src*: ref string
+
+const Reserved = toHashSet(["ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "BEGIN", "BETWEEN", "BREAK", "BY", "CASE", "CHECK", "CLOSE",
+  "COMMIT", "CONSTRAINT", "CONTINUE", "CREATE", "CROSS", "DEALLOCATE", "DECLARE", "DEFAULT", "DELETE", "DENY", "DESC", "DISTINCT", "DROP", "ELSE",
+  "END", "EXCEPT", "EXEC", "EXECUTE", "EXISTS", "FETCH", "FOR", "FROM", "FULL", "GOTO", "GRANT", "GROUP", "HAVING", "IF", "IN", "INNER",
+  "INSERT", "INTERSECT", "INTO", "IS", "JOIN", "LEFT", "LIKE", "MERGE", "NOT", "NULL", "OF", "ON", "OPEN", "OPTION", "OR", "ORDER", "OUTER",
+  "OVER", "PRINT", "PIVOT", "UNPIVOT", "RAISERROR", "RETURN", "REVOKE", "RIGHT", "ROLLBACK", "SAVE", "SELECT", "SET", "SOME", "TABLE", "THEN", "TO", "TOP",
+  "TRUNCATE", "UNION", "UNIQUE", "UPDATE", "USE", "VALUES", "VIEW", "WAITFOR", "WHEN", "WHERE", "WHILE", "WITH", "TRAN", "TRANSACTION", "PROCEDURE", "PROC", "THROW", "OUTPUT", "COLLATE", "GO"])
+const StmtStart = toHashSet(["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "DECLARE", "SET", "IF", "WHILE", "BREAK", "CONTINUE", "RETURN",
+  "BEGIN", "END", "THROW", "RAISERROR", "PRINT", "EXEC", "EXECUTE", "COMMIT", "ROLLBACK", "SAVE", "WAITFOR", "USE", "CREATE", "ALTER", "DROP", "OPEN",
+  "FETCH", "CLOSE", "DEALLOCATE", "GRANT", "DENY", "REVOKE", "ELSE", "GOTO"])
+
+proc tokenize*(src: string): seq[Tok] =
+  var i = 0
+  var line = 1
+  let n = src.len
+  template at(k: int): char = (if k < n: src[k] else: '\0')
+  while i < n:
+    let c = src[i]
+    if c == '\n': inc line; inc i; continue
+    if c in {' ', '\t', '\r', '\0'}: inc i; continue
+    if c == '\xEF' and at(i+1) == '\xBB': i += 3; continue
+    if c == '\xC2' and at(i+1) == '\xA0': i += 2; continue
+    if c == '-' and at(i+1) == '-':
+      while i < n and src[i] != '\n': inc i
+      continue
+    if c == '/' and at(i+1) == '*':
+      var d = 1
+      i += 2
+      while i < n and d > 0:
+        if src[i] == '\n': inc line
+        if src[i] == '*' and at(i+1) == '/': dec d; i += 2
+        elif src[i] == '/' and at(i+1) == '*': inc d; i += 2
+        else: inc i
+      if d > 0: raise err(113, "Missing end comment mark '*/'.", 15)
+      continue
+    let st = i
+    var t = Tok(pos: st, line: line)
+    template quoted(q: char) =
+      inc i
+      while true:
+        if i >= n: raise err(105, "Unclosed quotation mark after the character string '" & t.s & "'.", 15)
+        if src[i] == q:
+          if at(i+1) == q: t.s.add q; i += 2; continue
+          inc i; break
+        if src[i] == '\n': inc line
+        t.s.add src[i]; inc i
+    if c == '\'': t.k = tkStr; quoted('\'')
+    elif c in {'N', 'n'} and at(i+1) == '\'': inc i; t.k = tkStr; t.n = true; quoted('\'')
+    elif c == '[': t.k = tkQid; quoted(']')
+    elif c == '"': t.k = tkQid; quoted('"')
+    elif c == '0' and at(i+1) in {'x', 'X'}:
+      i += 2
+      while at(i) in HexDigits: inc i
+      t.k = tkHex; t.s = src[st+2 ..< i]
+      if t.s.len mod 2 == 1: t.s = "0" & t.s
+    elif c in Digits or (c == '.' and at(i+1) in Digits):
+      while at(i) in Digits: inc i
+      if at(i) == '.':
+        inc i
+        while at(i) in Digits: inc i
+      if at(i) in {'e', 'E'} and (at(i+1) in Digits or (at(i+1) in {'+', '-'} and at(i+2) in Digits)):
+        i += 2
+        while at(i) in Digits: inc i
+      t.k = tkNum; t.s = src[st ..< i]
+    elif c == '$' and at(i+1) in Digits:
+      inc i
+      while at(i) in Digits + {'.'}: inc i
+      t.k = tkNum; t.s = src[st ..< i]
+    elif c in Letters + {'_', '#', '@', '$'} or c.ord >= 128:
+      while at(i) in Letters + Digits + {'_', '#', '@', '$'} or (i < n and src[i].ord >= 128): inc i
+      t.s = src[st ..< i]
+      t.k = if c == '@' : tkVar else: tkId
+      t.u = t.s.toUpperAscii
+    else:
+      var l = 1
+      for o in ["<>", "!=", "<=", ">=", "!<", "!>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "::"]:
+        if src.continuesWith(o, i): l = 2
+      if c notin {'(', ')', ',', ';', '.', '+', '-', '*', '/', '%', '=', '<', '>', '!', '&', '|', '^', '~', ':'}:
+        raise err(102, "Incorrect syntax near '" & $c & "'.", 15)
+      i += l
+      t.k = tkOp; t.s = src[st ..< i]; t.u = t.s
+    t.fin = i
+    result.add t
+  result.add Tok(k: tkEof, pos: n, fin: n, line: line)
+
+proc initParser*(s: string): Parser =
+  new result.src
+  result.src[] = s
+  result.t = tokenize(s)
+
+{.push inline.}
+proc tk(p: Parser): Tok = p.t[p.i]
+proc isK(p: Parser, u: string, d = 0): bool = p.i + d < p.t.len and p.t[p.i+d].k in {tkId, tkOp} and p.t[p.i+d].u == u
+{.pop.}
+proc fail(p: Parser) =
+  let t = p.tk
+  if t.k == tkEof: raise err(102, "Incorrect syntax near 'End Of File'.", 15)
+  let e = err(102, "Incorrect syntax near '" & t.s & "'.", 15)
+  e.line = t.line
+  raise e
+proc acc(p: var Parser, u: string): bool = (if p.isK(u): (inc p.i; true) else: false)
+proc acc2(p: var Parser, a, b: string): bool = (if p.isK(a) and p.isK(b, 1): (p.i += 2; true) else: false)
+proc need(p: var Parser, u: string) = (if not p.acc(u): p.fail)
+proc ident(p: var Parser): string =
+  let t = p.tk
+  if t.k == tkQid or (t.k == tkId and t.u notin Reserved) or t.k == tkId and t.s[0] == '#': inc p.i; t.s
+  else: p.fail; ""
+proc anyIdent(p: var Parser): string =
+  if p.tk.k in {tkId, tkQid, tkVar}: result = p.tk.s; inc p.i
+  else: p.fail
+proc qname*(p: var Parser): seq[string] =
+  result.add (if p.tk.k == tkOp and p.tk.s == ".": "" else: p.ident)
+  while p.isK("."):
+    inc p.i
+    result.add (if p.isK("."): "" else: p.anyIdent)
+proc isAliasTok(p: Parser): bool =
+  let t = p.tk
+  t.k == tkQid or (t.k == tkId and t.u notin Reserved)
+
+proc expr*(p: var Parser): Expr
+proc select*(p: var Parser): Select
+proc source(p: var Parser): Src
+proc orderList(p: var Parser): seq[OrdItem]
+
+proc intTok(p: var Parser): int =
+  let neg = p.acc("-")
+  if not neg: discard p.acc("+")
+  if p.tk.k != tkNum: p.fail
+  result = parseInt(p.tk.s.split('.')[0])
+  if neg: result = -result
+  inc p.i
+
+proc typeOf*(p: var Parser, tn: var seq[string], dl = 1): SqlType =
+  ## tn : nom d'un type défini par l'utilisateur
+  let nm = if p.isK("TABLE"): (inc p.i; @["table"]) else: p.qname
+  var b = nm[^1].toLowerAscii
+  if b in ["double", "character", "national"]:
+    if b == "double" and p.acc("PRECISION"): b = "float"
+    elif b == "character": b = (if p.acc("VARYING"): "varchar" else: "char")
+    elif b == "national":
+      discard p.acc("CHAR") or p.acc("CHARACTER")
+      b = (if p.acc("VARYING"): "nvarchar" else: "nchar")
+  var a: seq[int]
+  let kn = b in ["char", "varchar", "nchar", "nvarchar", "binary", "varbinary", "decimal", "numeric", "dec", "float", "time", "datetime2", "datetimeoffset", "xml"]
+  if kn and p.acc("("):
+    while true:
+      if p.acc("MAX"): a.add -1
+      elif p.tk.k == tkNum: a.add p.intTok
+      else: inc p.i
+      if not p.acc(","): break
+    while not p.isK(")"): inc p.i
+    p.need(")")
+  proc l(d: int): int = (if a.len > 0: a[0] else: d)
+  case b
+  of "bit": ty(tBit)
+  of "tinyint": ty(tTiny)
+  of "smallint": ty(tSmall)
+  of "int", "integer": ty(tInt)
+  of "bigint": ty(tBig)
+  of "real": ty(tReal)
+  of "float": (if a.len > 0 and a[0] <= 24: ty(tReal) else: ty(tFloat))
+  of "decimal", "numeric", "dec": ty(tDec, 0, l(18), (if a.len > 1: a[1] else: 0))
+  of "money": ty(tMoney)
+  of "smallmoney": ty(tSmallMoney)
+  of "char": ty(tChar, l(dl))
+  of "varchar": ty(tVarchar, l(dl))
+  of "nchar": ty(tNChar, l(dl))
+  of "nvarchar": ty(tNVarchar, l(dl))
+  of "sysname": ty(tNVarchar, 128)
+  of "text": ty(tText)
+  of "ntext": ty(tNText)
+  of "xml": ty(tXml)
+  of "sql_variant": ty(tVariant)
+  of "binary": ty(tBinary, l(dl))
+  of "varbinary": ty(tVarbinary, l(dl))
+  of "image": ty(tImage)
+  of "timestamp", "rowversion": ty(tTimestamp)
+  of "uniqueidentifier": ty(tGuid)
+  of "date": ty(tDate)
+  of "time": SqlType(id: tTime, scale: l(7))
+  of "smalldatetime": ty(tSmallDT)
+  of "datetime": ty(tDateTime)
+  of "datetime2": SqlType(id: tDateTime2, scale: l(7))
+  of "datetimeoffset": SqlType(id: tDTO, scale: l(7))
+  of "table": ty(tTable)
+  of "cursor": ty(tCursor)
+  else: (tn = nm; ty(tNull))
+
+proc mkE(p: Parser, k: Ek, st: int): Expr = Expr(k: k, pos: p.t[st].pos, src: p.src)
+proc done(p: Parser, e: Expr): Expr = (e.fin = p.t[max(0, p.i-1)].fin; e)
+proc litE*(v: Value, t: SqlType): Expr = Expr(k: ekLit, val: v, typ: t)
+
+proc numLit(s: string): tuple[v: Value, t: SqlType] =
+  if s[0] == '$': return (dv(parseDec(s[1..^1]).rescale(4)), ty(tMoney))
+  if 'e' in s or 'E' in s: return (fv(parseFloat(s)), ty(tFloat))
+  if '.' notin s:
+    if s.len <= 10:
+      let x = parseBiggestInt(s)
+      if x <= 2147483647: return (iv(x), ty(tInt))
+    let d = parseDec(s)
+    return (dv(d), ty(tDec, 0, max(1, d.digits.len), 0))
+  let d = parseDec(s)
+  (dv(d), ty(tDec, 0, max(1, decPrec(d)), d.scale))
+
+proc overClause(p: var Parser): Over =
+  p.need("(")
+  result = Over()
+  if p.acc2("PARTITION", "BY"):
+    while true:
+      result.part.add p.expr
+      if not p.acc(","): break
+  if p.acc2("ORDER", "BY"): result.ord = p.orderList
+  if p.isK("ROWS") or p.isK("RANGE"):
+    result.hasFrame = true
+    result.rows = p.isK("ROWS"); inc p.i
+    proc bound(p: var Parser): tuple[k: char, n: Expr] =
+      if p.acc("UNBOUNDED"): (if p.acc("PRECEDING"): ('U', nil) else: (p.need("FOLLOWING"); ('V', nil)))
+      elif p.acc("CURRENT"): (p.need("ROW"); ('C', nil))
+      else:
+        let e = p.expr
+        if p.acc("PRECEDING"): ('P', e) else: (p.need("FOLLOWING"); ('F', e))
+    if p.acc("BETWEEN"): result.a = p.bound; p.need("AND"); result.b = p.bound
+    else: result.a = p.bound; result.b = ('C', nil)
+  p.need(")")
+
+const DateParts = ["DATEADD", "DATEDIFF", "DATEDIFF_BIG", "DATEPART", "DATENAME", "DATETRUNC", "DATE_BUCKET"]
+proc funcCall(p: var Parser, st: int, nm: seq[string]): Expr =
+  result = p.mkE(ekFunc, st)
+  result.parts = nm
+  result.s = nm[^1].toUpperAscii
+  p.need("(")
+  if nm.len == 1 and result.s in ["CAST", "TRY_CAST"]:
+    result.k = ekCast; result.op = result.s
+    result.a.add p.expr
+    p.need("AS"); result.typ = p.typeOf(result.parts, 30)
+    p.need(")"); return p.done(result)
+  if nm.len == 1 and result.s in ["CONVERT", "TRY_CONVERT"]:
+    result.k = ekCast; result.op = result.s; result.parts = @[]
+    result.typ = p.typeOf(result.parts, 30)
+    p.need(","); result.a.add p.expr
+    if p.acc(","): result.a.add p.expr
+    p.need(")"); return p.done(result)
+  if p.acc("DISTINCT"): result.dist = true
+  else: discard p.acc("ALL")
+  if nm.len == 1 and result.s in DateParts:
+    result.op = p.anyIdent.toLowerAscii
+    p.need(",")
+  if nm.len == 1 and result.s in ["CONTAINS", "FREETEXT"]:
+    if p.acc("("):
+      while true:
+        result.a.add p.expr
+        if not p.acc(","): break
+      p.need(")")
+    else: result.a.add p.expr
+    p.need(","); result.a.add p.expr
+    while p.acc(","): discard p.anyIdent; discard p.expr
+    p.need(")"); return p.done(result)
+  if result.s == "TRIM" and not p.isK(")"):
+    let e = p.expr
+    if p.acc("FROM"): result.a = @[p.expr, e] else: result.a = @[e]
+  elif not p.isK(")"):
+    while true:
+      result.a.add p.expr
+      if not p.acc(","): break
+  p.need(")")
+  if p.acc2("WITHIN", "GROUP"):
+    p.need("("); p.need("ORDER"); p.need("BY")
+    result.ord = p.orderList
+    p.need(")")
+  if p.isK("IGNORE") or p.isK("RESPECT"): (if p.isK("IGNORE"): result.neg = true); inc p.i; p.need("NULLS")
+  if p.acc("OVER"): result.over = p.overClause
+  result = p.done(result)
+
+proc primary(p: var Parser): Expr =
+  let st = p.i
+  let t = p.tk
+  case t.k
+  of tkNum:
+    inc p.i
+    result = p.mkE(ekLit, st); (result.val, result.typ) = numLit(t.s)
+  of tkStr:
+    inc p.i
+    result = p.mkE(ekLit, st); result.val = sv(t.s)
+    var n = charLen(t.s)
+    if t.n: (for ch in t.s: (if ch.ord >= 0xF0: inc n))     # paires UTF-16
+    n = max(1, n)
+    result.typ = if t.n: ty(tNVarchar, (if n > 4000: -1 else: n)) else: ty(tVarchar, (if n > 8000: -1 else: n))
+  of tkHex:
+    inc p.i
+    result = p.mkE(ekLit, st); result.val = binv(parseHexStr(t.s)); result.typ = ty(tVarbinary, max(1, t.s.len div 2))
+  of tkVar:
+    inc p.i
+    result = p.mkE(ekVar, st); result.s = t.s.toLowerAscii
+    if p.isK(".") and p.t[p.i+1].k in {tkId, tkQid}: discard
+  of tkOp:
+    case t.s
+    of "(":
+      inc p.i
+      if p.isK("SELECT") or p.isK("WITH"):
+        result = p.mkE(ekSub, st); result.sel = p.select
+      else:
+        result = p.expr
+        # ((select ...) union ...) : non géré dans une expression
+      p.need(")")
+    of "*": inc p.i; result = p.mkE(ekStar, st)
+    of "-", "+", "~":
+      inc p.i
+      let x = p.primary
+      if t.s == "+": result = x
+      elif t.s == "-" and x.k == ekLit and x.val.kind in {vInt, vFloat, vDec}:
+        result = p.mkE(ekLit, st); result.typ = x.typ
+        result.val = case x.val.kind
+          of vInt: iv(-x.val.i)
+          of vFloat: fv(-x.val.f)
+          else: dv(Dec(neg: not x.val.d.neg and not x.val.d.isZero, hi: x.val.d.hi, lo: x.val.d.lo, scale: x.val.d.scale))
+      else: result = p.mkE(ekUn, st); result.op = t.s; result.a = @[x]
+    else: p.fail
+  of tkId, tkQid:
+    if t.k == tkId:
+      case t.u
+      of "NULL": inc p.i; result = p.mkE(ekLit, st); return p.done(result)
+      of "CASE":
+        inc p.i
+        result = p.mkE(ekCase, st)
+        var base: Expr
+        if not p.isK("WHEN"): base = p.expr
+        while p.acc("WHEN"):
+          var c = p.expr
+          if base != nil: c = Expr(k: ekBin, op: "=", a: @[base, c], pos: c.pos, fin: c.fin, src: c.src)
+          p.need("THEN")
+          result.a.add c; result.a.add p.expr
+        if p.acc("ELSE"): result.a.add p.expr
+        p.need("END"); return p.done(result)
+      of "EXISTS":
+        inc p.i; p.need("(")
+        result = p.mkE(ekExists, st); result.sel = p.select
+        p.need(")"); return p.done(result)
+      of "LEFT", "RIGHT", "UPDATE":
+        if p.isK("(", 1): inc p.i; return p.funcCall(st, @[t.s])
+      of "CURRENT_TIMESTAMP", "SYSTEM_USER", "SESSION_USER", "CURRENT_USER", "USER":
+        if not p.isK("(", 1) and not p.isK(".", 1):
+          inc p.i; result = p.mkE(ekFunc, st); result.s = t.u; result.parts = @[t.s]; return p.done(result)
+      else: discard
+    if t.u == "NEXT" and p.isK("VALUE", 1) and p.isK("FOR", 2):
+      p.i += 3
+      result = p.mkE(ekFunc, st); result.s = "NEXT_VALUE"; result.parts = p.qname
+      if p.acc("OVER"): discard p.overClause
+      return p.done(result)
+    var nm: seq[string]
+    if t.k == tkId and t.u in Reserved and t.s[0] != '#': p.fail
+    nm.add t.s; inc p.i
+    while p.isK("."):
+      if p.isK("*", 1): p.i += 2; result = p.mkE(ekStar, st); result.parts = nm; return p.done(result)
+      inc p.i
+      if p.isK("."): nm.add "" else: nm.add p.anyIdent
+    if p.isK("("):
+      if nm.len >= 2 and nm[^1].toLowerAscii in ["value", "query", "exist", "nodes", "modify"]:
+        result = p.mkE(ekMethod, st); result.s = nm[^1].toLowerAscii
+        var c = p.mkE(ekCol, st); c.parts = nm[0 ..< ^1]
+        result.a.add p.done(c)
+        inc p.i
+        while true:
+          result.a.add p.expr
+          if not p.acc(","): break
+        p.need(")")
+      else: result = p.funcCall(st, nm)
+    else: result = p.mkE(ekCol, st); result.parts = nm
+  of tkEof: p.fail
+  while true:
+    if p.isK(".") and p.t[p.i+1].k == tkId and p.t[p.i+1].u in ["VALUE", "QUERY", "EXIST", "NODES", "MODIFY"] and p.isK("(", 2):
+      var m = p.mkE(ekMethod, st)
+      inc p.i
+      m.s = p.tk.s.toLowerAscii; p.i += 2
+      m.a.add result
+      while true:
+        m.a.add p.expr
+        if not p.acc(","): break
+      p.need(")")
+      result = m
+    elif p.isK("COLLATE"): p.i += 2
+    elif p.isK("AT") and p.isK("TIME", 1):
+      p.i += 3
+      let z = p.primary
+      result = Expr(k: ekFunc, s: "AT_TIME_ZONE", parts: @["AT_TIME_ZONE"], a: @[result, z], pos: result.pos, src: p.src)
+    else: break
+  result = p.done(result)
+
+proc bin(p: var Parser, op: string, l, r: Expr): Expr = Expr(k: ekBin, op: op, a: @[l, r], pos: l.pos, fin: r.fin, src: p.src)
+proc mul(p: var Parser): Expr =
+  result = p.primary
+  while p.tk.k == tkOp and p.tk.s in ["*", "/", "%"]:
+    let o = p.tk.s; inc p.i
+    result = p.bin(o, result, p.primary)
+proc add(p: var Parser): Expr =
+  result = p.mul
+  while p.tk.k == tkOp and p.tk.s in ["+", "-", "&", "|", "^"]:
+    let o = p.tk.s; inc p.i
+    result = p.bin(o, result, p.mul)
+proc pred(p: var Parser): Expr =
+  let st = p.i
+  if p.acc("NOT"):
+    result = p.mkE(ekNot, st); result.a = @[p.pred]; return p.done(result)
+  result = p.add
+  while true:
+    let t = p.tk
+    if t.k == tkOp and t.s in ["=", "<>", "!=", "<", ">", "<=", ">=", "!<", "!>"]:
+      inc p.i
+      let o = (case t.s
+        of "!=": "<>"
+        of "!<": ">="
+        of "!>": "<="
+        else: t.s)
+      if p.isK("ALL") or p.isK("ANY") or p.isK("SOME"):
+        let all = p.isK("ALL"); inc p.i
+        p.need("(")
+        let s = p.select
+        p.need(")")
+        result = Expr(k: ekQuant, op: o, neg: all, a: @[result], sel: s, pos: result.pos, src: p.src)
+      else: result = p.bin(o, result, p.add)
+    elif p.isK("IS"):
+      inc p.i
+      let n = p.acc("NOT")
+      if p.acc("NULL"): result = Expr(k: ekIsNull, neg: n, a: @[result], pos: result.pos, src: p.src)
+      else:
+        p.need("DISTINCT"); p.need("FROM")
+        result = Expr(k: ekBin, op: (if n: "<=>" else: "<!>"), a: @[result, p.add], pos: result.pos, src: p.src)
+    else:
+      let n = p.isK("NOT") and (p.isK("IN", 1) or p.isK("LIKE", 1) or p.isK("BETWEEN", 1))
+      if n: inc p.i
+      if p.acc("IN"):
+        p.need("(")
+        if p.isK("SELECT") or p.isK("WITH"):
+          result = Expr(k: ekInSub, neg: n, a: @[result], sel: p.select, pos: result.pos, src: p.src)
+        else:
+          result = Expr(k: ekInList, neg: n, a: @[result], pos: result.pos, src: p.src)
+          while true:
+            result.a.add p.expr
+            if not p.acc(","): break
+        p.need(")")
+      elif p.acc("LIKE"):
+        result = Expr(k: ekLike, neg: n, a: @[result, p.add], pos: result.pos, src: p.src)
+        if p.acc("ESCAPE"): result.a.add p.primary
+      elif p.acc("BETWEEN"):
+        result = Expr(k: ekBetween, neg: n, a: @[result, p.add], pos: result.pos, src: p.src)
+        p.need("AND"); result.a.add p.add
+      else: break
+    result = p.done(result)
+  result = p.done(result)
+proc andE(p: var Parser): Expr =
+  result = p.pred
+  while p.acc("AND"): (let r = p.pred; result = Expr(k: ekAnd, a: @[result, r], pos: result.pos, fin: r.fin, src: p.src))
+proc expr*(p: var Parser): Expr =
+  result = p.andE
+  while p.acc("OR"): (let r = p.andE; result = Expr(k: ekOr, a: @[result, r], pos: result.pos, fin: r.fin, src: p.src))
+
+proc orderList(p: var Parser): seq[OrdItem] =
+  while true:
+    var o = OrdItem(e: p.expr)
+    if p.acc("DESC"): o.desc = true
+    else: discard p.acc("ASC")
+    result.add o
+    if not p.acc(","): break
+
+# ---------------------------------------------------------------- FROM
+const TblHints = ["NOLOCK", "TABLOCK", "READUNCOMMITTED", "HOLDLOCK", "UPDLOCK", "ROWLOCK", "TABLOCKX", "READPAST", "XLOCK", "PAGLOCK", "NOWAIT", "SERIALIZABLE", "REPEATABLEREAD", "READCOMMITTED", "READCOMMITTEDLOCK", "NOEXPAND", "SNAPSHOT"]
+proc hints(p: var Parser, s: Src) =
+  if p.isK("WITH") and p.isK("(", 1): inc p.i
+  elif not (p.isK("(") and p.t[p.i+1].k == tkId and p.t[p.i+1].u in TblHints): return
+  p.need("(")
+  var d = 1
+  while d > 0:
+    if p.tk.k == tkEof: p.fail
+    if p.isK("("): inc d
+    elif p.isK(")"): dec d
+    elif p.tk.k == tkId: s.hints.add p.tk.u
+    inc p.i
+proc aliasOf(p: var Parser, s: Src) =
+  if p.acc("AS"): s.alias = p.anyIdent
+  elif p.isAliasTok and not (p.tk.k == tkId and p.tk.u in ["TABLESAMPLE", "CONTAINED"]): s.alias = p.ident
+  if s.alias != "" and p.isK("(") and not (p.t[p.i+1].k == tkId and p.t[p.i+1].u in TblHints):
+    inc p.i
+    while true:
+      s.cols.add p.anyIdent
+      if not p.acc(","): break
+    p.need(")")
+proc valuesRows(p: var Parser): seq[seq[Expr]] =
+  while true:
+    p.need("(")
+    var r: seq[Expr]
+    while true:
+      if p.acc("DEFAULT"): r.add Expr(k: ekSlot, slot: -1)
+      else: r.add p.expr
+      if not p.acc(","): break
+    p.need(")")
+    result.add r
+    if not p.acc(","): break
+proc tablePrimary(p: var Parser): Src =
+  if p.acc("("):
+    if p.isK("SELECT") or p.isK("WITH") or (p.isK("(") and p.isK("SELECT", 1)):
+      result = Src(k: tsSub, sel: p.select); p.need(")"); p.aliasOf(result)
+    elif p.acc("VALUES"):
+      result = Src(k: tsValues, rows: p.valuesRows); p.need(")"); p.aliasOf(result)
+    else:
+      result = p.source; p.need(")")
+    return
+  if p.tk.k == tkVar:
+    let nm = p.tk.s.toLowerAscii
+    if p.isK(".", 1):
+      let m = p.primary
+      result = Src(k: tsMethod, meth: m)
+    else: inc p.i; result = Src(k: tsVar, parts: @[nm])
+    p.aliasOf(result); p.hints(result)
+    if result.alias == "": result.alias = nm
+    return
+  let st = p.i
+  let nm = p.qname
+  if nm.len >= 2 and nm[^1].ciEq("nodes") and p.isK("("):
+    p.i = st
+    result = Src(k: tsMethod, meth: p.primary); p.aliasOf(result); return
+  result = Src(k: tsName, parts: nm)
+  if p.isK("(") and not (p.t[p.i+1].k == tkId and p.t[p.i+1].u in TblHints):
+    result.k = tsFunc
+    inc p.i
+    if not p.isK(")"):
+      while true:
+        if p.isK("*"): inc p.i; result.args.add Expr(k: ekStar)
+        elif p.acc("DEFAULT"): result.args.add Expr(k: ekSlot, slot: -1)
+        else: result.args.add p.expr
+        if not p.acc(","): break
+    p.need(")")
+    if nm.len == 1 and nm[0].ciEq("openjson") and p.isK("WITH"):
+      inc p.i; p.need("(")
+      while true:
+        var j: JsonCol
+        j.name = p.anyIdent
+        var tn: seq[string]
+        j.typ = p.typeOf(tn)
+        if p.tk.k == tkStr: j.path = p.tk.s; inc p.i
+        if p.acc("AS"): p.need("JSON"); j.asJson = true
+        result.jcols.add j
+        if not p.acc(","): break
+      p.need(")")
+  if p.isK("FOR") and p.isK("SYSTEM_TIME", 1):
+    p.i += 2
+    if p.acc("ALL"): result.asOfAll = true
+    else: p.need("AS"); p.need("OF"); result.asOf = p.primary
+  p.aliasOf(result)
+  p.hints(result)
+  if result.alias == "": p.aliasOf(result)
+  if result.alias == "": result.alias = nm[^1]
+proc source(p: var Parser): Src =
+  result = p.tablePrimary
+  while true:
+    if p.isK("PIVOT") or p.isK("UNPIVOT"):
+      let pv = p.isK("PIVOT"); inc p.i
+      p.need("(")
+      let s = Src(k: (if pv: tsPivot else: tsUnpivot), l: result)
+      if pv: s.agg = p.primary else: s.valCol = p.ident
+      p.need("FOR"); s.forCol = p.qname[^1]; p.need("IN"); p.need("(")
+      while true:
+        s.inCols.add p.anyIdent
+        if not p.acc(","): break
+      p.need(")"); p.need(")"); p.aliasOf(s)
+      result = s
+      continue
+    var jk = jInner
+    if p.isK("CROSS") and p.isK("JOIN", 1): p.i += 2; result = Src(k: tsJoin, jk: jCross, l: result, r: p.tablePrimary); continue
+    if (p.isK("CROSS") or p.isK("OUTER")) and p.isK("APPLY", 1):
+      let o = p.isK("OUTER"); p.i += 2
+      result = Src(k: tsApply, outer: o, l: result, r: p.tablePrimary); continue
+    if p.isK("JOIN"): inc p.i
+    elif p.isK("INNER"): inc p.i
+    elif p.isK("LEFT") or p.isK("RIGHT") or p.isK("FULL"):
+      jk = (if p.isK("LEFT"): jLeft elif p.isK("RIGHT"): jRight else: jFull)
+      inc p.i; discard p.acc("OUTER")
+    else: break
+    if p.t[p.i-1].u != "JOIN":
+      discard p.acc("HASH") or p.acc("LOOP") or p.acc("MERGE") or p.acc("REMOTE")
+      p.need("JOIN")
+    var r = p.tablePrimary
+    if not p.isK("ON"):   # jointures imbriquées : a join b join c on .. on ..
+      while true:
+        var jk2 = jInner
+        if p.isK("JOIN"): inc p.i
+        elif p.isK("INNER"): p.i += 2
+        elif p.isK("LEFT"): inc p.i; discard p.acc("OUTER"); p.need("JOIN"); jk2 = jLeft
+        else: break
+        let r2 = p.tablePrimary
+        p.need("ON")
+        r = Src(k: tsJoin, jk: jk2, l: r, r: r2, on: p.expr)
+        if p.isK("ON"): break
+    p.need("ON")
+    result = Src(k: tsJoin, jk: jk, l: result, r: r, on: p.expr)
+
+proc optionClause(p: var Parser): string =
+  if p.isK("OPTION") and p.isK("(", 1):
+    inc p.i
+    var d = 0
+    while true:
+      if p.isK("("): inc d
+      elif p.isK(")"): dec d
+      elif p.tk.k == tkEof: p.fail
+      result.add p.tk.u & " "
+      inc p.i
+      if d == 0: break
+
+proc selectCore(p: var Parser): Select =
+  let st = p.i
+  if p.acc("("):
+    result = p.select; p.need(")"); return
+  if p.acc("VALUES"): # insert ... values géré ailleurs
+    p.fail
+  p.need("SELECT")
+  result = Select(pos: p.t[st].pos, src: p.src)
+  if p.acc("DISTINCT"): result.isDist = true
+  else: discard p.acc("ALL")
+  if p.acc("TOP"):
+    if p.acc("("): result.top = p.expr; p.need(")")
+    else: result.top = p.primary
+    if p.acc("PERCENT"): result.percent = true
+    if p.isK("WITH") and p.isK("TIES", 1): p.i += 2; result.ties = true
+  while true:
+    var it: SelItem
+    if p.tk.k == tkVar and p.t[p.i+1].k == tkOp and p.t[p.i+1].s in ["=", "+=", "-=", "*=", "/="]:
+      it.setVar = p.tk.s.toLowerAscii
+      it.setOp = p.t[p.i+1].s
+      p.i += 2
+      it.e = p.expr
+    elif p.tk.k in {tkId, tkQid} and p.isK("=", 1) and (p.tk.k == tkQid or p.tk.u notin Reserved):
+      it.alias = p.tk.s; p.i += 2; it.e = p.expr
+    else:
+      it.e = p.expr
+      if p.acc("AS"):
+        if p.tk.k == tkStr: it.alias = p.tk.s; inc p.i
+        else: it.alias = p.anyIdent
+      elif p.isAliasTok: it.alias = p.ident
+      elif p.tk.k == tkStr: it.alias = p.tk.s; inc p.i
+    result.items.add it
+    if not p.acc(","): break
+  if p.acc("INTO"): result.into = p.qname; (if p.acc("ON"): discard p.anyIdent)
+  if p.acc("FROM"):
+    while true:
+      result.frm.add p.source
+      if not p.acc(","): break
+  if p.acc("WHERE"): result.where = p.expr
+  if p.acc("GROUP"):
+    p.need("BY")
+    proc combos(p: var Parser): seq[seq[Expr]] =
+      if p.isK("ROLLUP") or p.isK("CUBE"):
+        let cube = p.isK("CUBE"); inc p.i; p.need("(")
+        var gs: seq[seq[Expr]]
+        while true:
+          if p.isK("("):
+            inc p.i
+            var g: seq[Expr]
+            while true:
+              g.add p.expr
+              if not p.acc(","): break
+            p.need(")"); gs.add g
+          else: gs.add @[p.expr]
+          if not p.acc(","): break
+        p.need(")")
+        if cube:
+          for m in countdown((1 shl gs.len) - 1, 0):
+            var g: seq[Expr]
+            for k in 0 ..< gs.len: (if ((m shr (gs.len - 1 - k)) and 1) == 1: g.add gs[k])
+            result.add g
+        else:
+          for n in countdown(gs.len, 0):
+            var g: seq[Expr]
+            for k in 0 ..< n: g.add gs[k]
+            result.add g
+      elif p.isK("GROUPING") and p.isK("SETS", 1):
+        p.i += 2; p.need("(")
+        while true:
+          if p.acc("("):
+            var g: seq[Expr]
+            while not p.isK(")"):
+              g.add p.expr
+              discard p.acc(",")
+            p.need(")"); result.add g
+          elif p.isK("ROLLUP") or p.isK("CUBE"): result.add p.combos
+          else: result.add @[p.expr]
+          if not p.acc(","): break
+        p.need(")")
+      else: result.add @[p.expr]
+    var sets: seq[seq[Expr]] = @[newSeq[Expr]()]
+    var multi = false
+    while true:
+      let c = p.combos
+      if c.len > 1 or c.len == 1 and c[0].len != 1: multi = true
+      var n: seq[seq[Expr]]
+      for a in sets: (for b in c: n.add a & b)
+      sets = n
+      if not p.acc(","): break
+    if multi: result.groupSets = sets
+    var seen: seq[string]
+    for g in sets:
+      for e in g:
+        let t = p.src[][e.pos ..< e.fin].toLowerAscii
+        if t notin seen: seen.add t; result.group.add e
+  if p.acc("HAVING"): result.having = p.expr
+  result.fin = p.t[p.i-1].fin
+
+proc selectTerm(p: var Parser): Select =
+  result = p.selectCore
+  while p.isK("INTERSECT"):
+    inc p.i
+    result = Select(setop: "INTERSECT", l: result, r: p.selectCore, src: p.src, pos: result.pos, fin: p.t[p.i-1].fin)
+proc ctesOf(p: var Parser): seq[Cte] =
+  while true:
+    var c: Cte
+    c.name = p.ident
+    if p.acc("("):
+      while true:
+        c.cols.add p.anyIdent
+        if not p.acc(","): break
+      p.need(")")
+    p.need("AS"); p.need("("); c.sel = p.select; p.need(")")
+    result.add c
+    if not p.acc(","): break
+proc select*(p: var Parser): Select =
+  var ctes: seq[Cte]
+  if p.isK("WITH"): inc p.i; ctes = p.ctesOf
+  let st = p.i
+  result = p.selectTerm
+  while p.isK("UNION") or p.isK("EXCEPT"):
+    var o = p.tk.u; inc p.i
+    if o == "UNION" and p.acc("ALL"): o = "UNION ALL"
+    result = Select(setop: o, l: result, r: p.selectTerm, src: p.src)
+  result.ctes = ctes & result.ctes
+  if result.setop != "":
+    var l = result
+    while l.setop != "": l = l.l
+    if l.into.len > 0: result.into = l.into; l.into = @[]
+  if result.src == nil: result.src = p.src
+  if p.acc2("ORDER", "BY"):
+    result.ord = p.orderList
+    if p.acc("OFFSET"):
+      result.offset = p.expr
+      discard p.acc("ROWS") or p.acc("ROW")
+      if p.acc("FETCH"):
+        discard p.acc("NEXT") or p.acc("FIRST")
+        result.fetch = p.expr
+        discard p.acc("ROWS") or p.acc("ROW")
+        p.need("ONLY")
+  if p.isK("FOR") and (p.isK("XML", 1) or p.isK("JSON", 1)):
+    result.forKind = p.t[p.i+1].u; p.i += 2
+    result.forMode = p.anyIdent.toUpperAscii
+    if p.acc("("): (if p.tk.k == tkStr: (result.forElem = p.tk.s; inc p.i)); p.need(")")
+    while p.acc(","):
+      let o = p.anyIdent.toUpperAscii
+      result.forOpts.incl o
+      if p.acc("("):
+        if p.tk.k == tkStr: (if o == "ROOT": result.forRoot = p.tk.s); inc p.i
+        p.need(")")
+      elif o == "ROOT": result.forRoot = "root"
+  elif p.isK("FOR") and p.isK("BROWSE", 1): p.i += 2
+  result.options = p.optionClause
+  result.pos = p.t[st].pos
+  result.fin = p.t[p.i-1].fin
+
+# ---------------------------------------------------------------- DDL
+proc withOpts(p: var Parser): seq[tuple[k, v: string]] =
+  ## WITH ( a = b, c = ON (...) )
+  p.need("(")
+  while not p.isK(")"):
+    var k = p.anyIdent.toUpperAscii
+    var v = ""
+    if p.acc("="):
+      if p.acc("("): (while not p.isK(")"): (v.add p.tk.s & " "; inc p.i)); p.need(")")
+      else: v = (if p.tk.k == tkOp: (inc p.i; "-" & p.tk.s) else: p.tk.s); inc p.i
+    if p.isK("("):
+      var d = 0
+      while true:
+        if p.isK("("): inc d
+        elif p.isK(")"): dec d
+        elif p.tk.k == tkEof: p.fail
+        v.add p.tk.s
+        inc p.i
+        if d == 0: break
+    while p.tk.k in {tkId, tkNum} : v.add " " & p.tk.s; inc p.i
+    result.add (k, v)
+    if not p.acc(","): break
+  p.need(")")
+proc keyCols(p: var Parser): seq[tuple[n: string, desc: bool]] =
+  p.need("(")
+  while true:
+    let n = p.anyIdent
+    let d = p.acc("DESC")
+    if not d: discard p.acc("ASC")
+    result.add (n, d)
+    if not p.acc(","): break
+  p.need(")")
+proc onClause(p: var Parser): seq[string] =
+  while true:
+    if p.isK("ON") : inc p.i; result.add p.anyIdent; (if p.acc("("): (result.add p.anyIdent; p.need(")")))
+    elif p.isK("TEXTIMAGE_ON") or p.isK("FILESTREAM_ON"): p.i += 2
+    else: break
+proc constr(p: var Parser): Constr =
+  result = Constr()
+  if p.acc("CONSTRAINT"): result.name = p.ident
+  if p.acc("PRIMARY"): p.need("KEY"); result.kind = "PK"
+  elif p.acc("UNIQUE"): result.kind = "UQ"
+  elif p.acc("CHECK"):
+    if p.acc("NOT"): p.i += 2
+    result.kind = "CK"; p.need("("); result.e = p.expr; p.need(")"); return
+  elif p.isK("FOREIGN") or p.isK("REFERENCES"):
+    result.kind = "FK"
+    if p.acc("FOREIGN"): p.need("KEY"); (if p.isK("("): result.cols = p.keyCols)
+    p.need("REFERENCES"); result.refT = p.qname
+    if p.isK("("): (for c in p.keyCols: result.refCols.add c.n)
+    while p.isK("ON"):
+      let d = p.isK("DELETE", 1); p.i += 2
+      var a = p.anyIdent.toUpperAscii
+      if a == "NO": inc p.i; a = "NO ACTION"
+      elif a == "SET": a = "SET " & p.anyIdent.toUpperAscii
+      if d: result.onDel = a else: result.onUpd = a
+    if p.acc("NOT"): p.i += 2
+    return
+  elif p.acc("DEFAULT"):
+    result.kind = "DF"; result.e = p.add
+    if p.acc("FOR"): result.forCol = p.anyIdent
+    discard p.acc2("WITH", "VALUES")
+    return
+  elif p.acc("INDEX"): result.kind = "IX"; result.name = p.ident; (if p.acc("UNIQUE"): result.kind = "UQ")
+  else: p.fail
+  if p.acc("CLUSTERED"): result.clustered = true
+  elif p.acc("NONCLUSTERED"): result.noncl = true
+  if p.acc("COLUMNSTORE"): result.column = true
+  if p.acc("HASH"): result.hash = true
+  if p.isK("("): result.cols = p.keyCols
+  if p.acc("INCLUDE"): (for c in p.keyCols: result.incl.add c.n)
+  if p.isK("WHERE"): inc p.i; result.filter = p.expr
+  if p.isK("WITH") and p.isK("(", 1): inc p.i; result.opts = p.withOpts
+  elif p.isK("WITH") and p.isK("FILLFACTOR", 1): p.i += 4
+  result.onPart = p.onClause
+proc colDef(p: var Parser): ColDef =
+  result = ColDef(name: p.anyIdent, nullable: true)
+  if p.acc("AS"):
+    result.computed = true; result.def = p.expr
+    if p.acc("PERSISTED"): result.persisted = true
+    if p.acc("NOT"): p.need("NULL"); result.nullable = false
+    return
+  result.typ = p.typeOf(result.typName)
+  if result.typ.id == tTimestamp: result.nullable = false
+  while true:
+    if p.acc("NOT"):
+      if p.acc("FOR"): inc p.i
+      else: p.need("NULL"); result.nullable = false; result.nullSet = true
+    elif p.acc("NULL"): result.nullable = true; result.nullSet = true
+    elif p.acc("IDENTITY"):
+      result.identity = true; result.nullable = false; (result.seed, result.incr) = (1'i64, 1'i64)
+      if p.acc("("): result.seed = p.intTok; p.need(","); result.incr = p.intTok; p.need(")")
+    elif p.acc("COLLATE"): result.collate = p.anyIdent
+    elif p.acc("ROWGUIDCOL"): result.rowGuid = true
+    elif p.acc("SPARSE"): discard
+    elif p.acc("HIDDEN"): discard
+    elif p.isK("GENERATED"):
+      p.i += 4   # generated always as row
+      result.gen = p.anyIdent.toUpperAscii; result.nullable = false
+    elif p.isK("MASKED"): (while not p.isK(")"): inc p.i); inc p.i
+    elif p.isK("DEFAULT") or p.isK("CONSTRAINT") and p.isK("DEFAULT", 2):
+      let c = p.constr
+      result.def = c.e; result.defName = c.name
+    elif p.isK("CONSTRAINT") or p.isK("PRIMARY") or p.isK("UNIQUE") or p.isK("CHECK") or p.isK("REFERENCES") or p.isK("FOREIGN") or p.isK("INDEX"):
+      let c = p.constr
+      if c.cols.len == 0 and c.kind != "CK": c.cols = @[(result.name, false)]
+      if c.kind == "PK": result.nullable = false
+      result.cons.add c
+    else: break
+proc tableBody(p: var Parser, s: Stmt) =
+  p.need("(")
+  while not p.isK(")"):
+    if p.isK("PERIOD") and p.isK("FOR", 1):
+      p.i += 3
+      let c = p.keyCols
+      s.opts.add ("PERIOD", c[0].n & "," & c[1].n)
+    elif p.isK("CONSTRAINT") or p.isK("PRIMARY") or p.isK("UNIQUE") or p.isK("CHECK") or p.isK("FOREIGN") or (p.isK("INDEX") and p.t[p.i+1].k in {tkId, tkQid} and not p.isK("(", 2) or p.isK("INDEX") and p.isK("(", 2)):
+      s.cons.add p.constr
+    else: s.cdefs.add p.colDef
+    if not p.acc(","): break
+  p.need(")")
+
+proc stmt*(p: var Parser): Stmt
+proc stmts*(p: var Parser, stop: openArray[string] = []): seq[Stmt] =
+  while p.tk.k != tkEof:
+    if p.acc(";"): continue
+    var s = false
+    for x in stop: (if p.isK(x): s = true)
+    if s: break
+    result.add p.stmt
+proc paramList*(p: var Parser): seq[Param] =
+  while p.tk.k == tkVar:
+    var a = Param(name: p.tk.s.toLowerAscii)
+    inc p.i
+    discard p.acc("AS")
+    a.typ = p.typeOf(a.typName)
+    if p.acc("NOT"): p.need("NULL")
+    elif p.acc("NULL"): discard
+    if p.acc("="): a.def = p.expr
+    if p.acc("OUTPUT") or p.acc("OUT"): a.output = true
+    if p.acc("READONLY"): a.readonly = true
+    result.add a
+    if not p.acc(","): break
+proc moduleOpts(p: var Parser): seq[tuple[k, v: string]] =
+  if p.isK("WITH") and not p.isK("(", 1):
+    inc p.i
+    while true:
+      let k = p.anyIdent.toUpperAscii
+      if k == "EXECUTE": p.i += 2
+      elif k == "RETURNS": (while not p.isK("INPUT"): inc p.i); inc p.i
+      result.add (k, "ON")
+      if not p.acc(","): break
+proc skipStmt(p: var Parser): string =
+  let a = p.i
+  var d = 0
+  while p.tk.k != tkEof and not (d == 0 and (p.isK(";") or (p.i > a + 1 and p.tk.k == tkId and p.tk.u in StmtStart and p.t[p.i-1].u notin ["ON", "TO", ",", "GRANT", "DENY", "REVOKE", "(", "FOR", "WITH", "ADD"]))):
+    if p.isK("("): inc d
+    elif p.isK(")"): dec d
+    inc p.i
+  p.src[][p.t[a].pos ..< p.t[max(a, p.i-1)].fin]
+proc outputClause(p: var Parser, s: Stmt) =
+  if p.acc("OUTPUT"):
+    while true:
+      var it = SelItem(e: p.expr)
+      if p.acc("AS"): it.alias = p.anyIdent
+      elif p.isAliasTok: it.alias = p.ident
+      s.output.add it
+      if not p.acc(","): break
+    if p.acc("INTO"):
+      s.outInto = (if p.tk.k == tkVar: (inc p.i; Src(k: tsVar, parts: @[p.t[p.i-1].s.toLowerAscii])) else: Src(k: tsName, parts: p.qname))
+      if p.isK("("): (for c in p.keyCols: s.outCols.add c.n)
+proc target(p: var Parser): Src =
+  if p.tk.k == tkVar: result = Src(k: tsVar, parts: @[p.tk.s.toLowerAscii]); inc p.i
+  else: result = Src(k: tsName, parts: p.qname)
+  p.hints(result)
+proc setList(p: var Parser): seq[SelItem] =
+  while true:
+    var it: SelItem
+    if p.tk.k == tkVar:
+      it.setVar = p.tk.s.toLowerAscii; inc p.i
+      it.setOp = p.tk.s; inc p.i
+      if p.tk.k in {tkId, tkQid} and p.isK("=", 1): it.alias = p.ident; inc p.i
+      it.e = p.expr
+    else:
+      it.alias = p.qname[^1]
+      if p.tk.k != tkOp or p.tk.s notin ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="]: p.fail
+      it.setOp = p.tk.s; inc p.i
+      if p.acc("DEFAULT"): it.e = Expr(k: ekSlot, slot: -1)
+      else: it.e = p.expr
+    result.add it
+    if not p.acc(","): break
+proc execArgs(p: var Parser, s: Stmt) =
+  if p.tk.k == tkEof or p.isK(";") or (p.tk.k == tkId and p.tk.u in Reserved and p.tk.u notin ["NULL", "DEFAULT"]) : return
+  while true:
+    var a: tuple[name: string, e: Expr, output: bool]
+    if p.tk.k == tkVar and p.isK("=", 1): a.name = p.tk.s.toLowerAscii; p.i += 2
+    if p.acc("DEFAULT"): a.e = Expr(k: ekSlot, slot: -1)
+    elif p.tk.k in {tkId, tkQid} and p.tk.u != "NULL": a.e = litE(sv(p.tk.s), ty(tVarchar, max(1, p.tk.s.len))); inc p.i
+    else: a.e = p.primary
+    if p.acc("OUTPUT") or p.acc("OUT"): a.output = true
+    s.args.add a
+    if not p.acc(","): break
+proc block1(p: var Parser): seq[Stmt] =
+  while p.acc(";"): discard
+  let s = p.stmt
+  while p.isK(";") and not p.isK("ELSE", 1): (if p.isK(";", 1): inc p.i else: break)
+  @[s]
+
+proc createStmt(p: var Parser, s: Stmt, alter: bool) =
+  s.alter = alter
+  if p.acc2("OR", "ALTER"): s.orAlter = true
+  let t = p.tk.u
+  case t
+  of "TABLE":
+    inc p.i
+    s.name = p.qname
+    if alter:
+      s.k = sAlterTable
+      if p.isK("WITH") and (p.isK("CHECK", 1) or p.isK("NOCHECK", 1)): p.i += 2
+      if p.acc("ADD"):
+        s.s = "ADD"
+        while true:
+          if p.isK("PERIOD"):
+            p.i += 3
+            let c = p.keyCols
+            s.opts.add ("PERIOD", c[0].n & "," & c[1].n)
+          elif p.isK("CONSTRAINT") or p.isK("PRIMARY") or p.isK("UNIQUE") or p.isK("CHECK") or p.isK("FOREIGN") or p.isK("DEFAULT") or p.isK("INDEX"): s.cons.add p.constr
+          else: s.cdefs.add p.colDef
+          if not p.acc(","): break
+      elif p.acc("DROP"):
+        s.s = "DROPCOL"
+        if p.isK("PERIOD"): p.i += 3; s.s = "NOP"; return
+        while true:
+          if p.acc("COLUMN"): s.s2 = "C"
+          elif p.acc("CONSTRAINT"): s.s2 = "K"
+          if p.acc2("IF", "EXISTS"): s.flag = true
+          s.names.add @[s.s2, p.anyIdent]
+          if not p.acc(","): break
+      elif p.acc2("ALTER", "COLUMN"): s.s = "ALTERCOL"; s.cdefs.add p.colDef
+      elif p.isK("CHECK") or p.isK("NOCHECK"): s.s = p.tk.u & "CON"; p.i += 2; s.cols.add p.anyIdent
+      elif p.isK("ENABLE") or p.isK("DISABLE"):
+        s.k = sTrigState; s.flag = p.isK("ENABLE"); p.i += 2
+        s.names.add s.name; s.name = p.qname
+      elif p.acc("SET"): s.s = "SET"; s.opts = p.withOpts
+      elif p.acc("REBUILD"): s.s = "REBUILD"; (if p.isK("PARTITION"): p.i += 3); (if p.acc("WITH"): s.opts = p.withOpts)
+      elif p.acc("SWITCH"): s.s = "SWITCH"; (while not p.acc("TO"): (s.s2.add p.tk.s & " "; inc p.i)); s.names.add p.qname; (if p.acc("PARTITION"): s.e = p.primary)
+      else: s.s = "NOP"; discard p.skipStmt
+    else:
+      s.k = sCreateTable
+      p.tableBody(s)
+      s.onPart = p.onClause
+      if p.isK("WITH") and p.isK("(", 1): inc p.i; s.opts.add p.withOpts
+      let o2 = p.onClause
+      if o2.len > 0: s.onPart = o2
+  of "VIEW":
+    inc p.i; s.k = sCreateView; s.name = p.qname
+    if p.isK("("): (for c in p.keyCols: s.cols.add c.n)
+    s.opts = p.moduleOpts
+    p.need("AS"); s.sel = p.select
+    if p.isK("WITH") and p.isK("CHECK", 1): p.i += 3
+  of "PROC", "PROCEDURE":
+    inc p.i; s.k = sCreateProc; s.name = p.qname
+    let par = p.acc("(")
+    s.params = p.paramList
+    if par: p.need(")")
+    s.opts = p.moduleOpts
+    if p.acc2("FOR", "REPLICATION"): discard
+    p.need("AS"); s.body = p.stmts
+  of "FUNCTION":
+    inc p.i; s.k = sCreateFunc; s.name = p.qname
+    p.need("("); s.params = p.paramList; p.need(")"); p.need("RETURNS")
+    if p.tk.k == tkVar:
+      s.s = "TF"; s.s2 = p.tk.s.toLowerAscii; inc p.i; p.need("TABLE")
+      p.tableBody(s)
+      s.opts = p.moduleOpts
+      discard p.acc("AS"); s.body = p.stmts
+    elif p.isK("TABLE"):
+      inc p.i; s.s = "IF"
+      s.opts = p.moduleOpts
+      discard p.acc("AS"); p.need("RETURN")
+      let par = p.isK("(")
+      if par: inc p.i
+      s.sel = p.select
+      if par: p.need(")")
+    else:
+      s.s = "FN"
+      var tn: seq[string]
+      s.ret = p.typeOf(tn)
+      s.opts = p.moduleOpts
+      discard p.acc("AS"); s.body = p.stmts
+  of "TRIGGER":
+    inc p.i; s.k = sCreateTrig; s.name = p.qname
+    p.need("ON")
+    if p.isK("DATABASE") or p.isK("ALL"): raise err(50000, "Les déclencheurs DDL ne sont pas pris en charge.")
+    s.names.add p.qname
+    s.opts = p.moduleOpts
+    if p.acc("AFTER") or p.acc("FOR"): s.s = "AFTER"
+    else: p.need("INSTEAD"); p.need("OF"); s.s = "INSTEAD"
+    while true:
+      s.cols.add p.tk.u; inc p.i
+      if not p.acc(","): break
+    if p.acc("NOT"): p.i += 2
+    p.need("AS"); s.body = p.stmts
+  of "SCHEMA": inc p.i; s.k = sCreateSchema; s.name = p.qname; (if p.acc("AUTHORIZATION"): discard p.anyIdent)
+  of "DATABASE":
+    inc p.i
+    if alter: s.k = sAlterDb; s.name = (if p.acc("CURRENT"): @[""] else: @[p.anyIdent]); s.s = p.skipStmt
+    else:
+      s.k = sCreateDb; s.name = p.qname
+      if not (p.tk.k == tkEof or p.isK(";") or (p.tk.k == tkId and p.tk.u in StmtStart)): discard p.skipStmt
+  of "TYPE":
+    inc p.i; s.k = sCreateType; s.name = p.qname
+    if p.acc("FROM"):
+      var tn: seq[string]
+      s.ret = p.typeOf(tn)
+      if p.acc("NOT"): p.need("NULL") else: discard p.acc("NULL")
+    else: p.need("AS"); p.need("TABLE"); s.retTable = true; p.tableBody(s); (if p.isK("WITH"): (inc p.i; s.opts.add p.withOpts))
+  of "SEQUENCE":
+    inc p.i; s.k = sCreateSeq; s.name = p.qname; s.ret = ty(tBig)
+    while true:
+      if p.acc("AS"): (var tn: seq[string]; s.ret = p.typeOf(tn))
+      elif p.acc("START") or p.acc("RESTART"): (if p.acc("WITH"): s.opts.add ("START", $p.intTok) else: s.opts.add ("START", ""))
+      elif p.acc("INCREMENT"): p.need("BY"); s.opts.add ("INC", $p.intTok)
+      elif p.isK("MINVALUE") or p.isK("MAXVALUE"): (let k = p.tk.u; inc p.i; s.opts.add (k, $p.intTok))
+      elif p.acc("CYCLE"): s.opts.add ("CYCLE", "1")
+      elif p.acc("NO"): inc p.i
+      elif p.acc("CACHE"): (if p.tk.k == tkNum: inc p.i)
+      else: break
+  of "PARTITION":
+    inc p.i
+    if p.acc("FUNCTION"):
+      s.k = sPartFunc; s.name = p.qname
+      if alter:
+        p.need("("); p.need(")")
+        s.s = p.tk.u; inc p.i; p.need("RANGE"); p.need("("); s.es.add p.expr; p.need(")"); return
+      p.need("(")
+      var tn: seq[string]
+      s.ret = p.typeOf(tn); p.need(")"); p.need("AS"); p.need("RANGE")
+      s.flag = p.acc("RIGHT")
+      if not s.flag: discard p.acc("LEFT")
+      p.need("FOR"); p.need("VALUES"); p.need("(")
+      while not p.isK(")"):
+        s.es.add p.expr
+        discard p.acc(",")
+      p.need(")")
+    else:
+      p.need("SCHEME"); s.k = sPartScheme; s.name = p.qname
+      if alter: s.k = sIgnore; s.s = p.skipStmt; return
+      p.need("AS"); p.need("PARTITION"); s.names.add p.qname
+      discard p.acc("ALL"); p.need("TO"); discard p.keyCols
+  of "FULLTEXT":
+    inc p.i; s.k = sFulltext
+    if p.acc("INDEX"):
+      p.need("ON"); s.name = p.qname
+      if p.isK("("):
+        inc p.i
+        while true:
+          s.cols.add p.anyIdent
+          while not p.isK(",") and not p.isK(")"): inc p.i
+          if not p.acc(","): break
+        p.need(")")
+      if p.tk.k != tkEof: s.s = p.skipStmt
+    else: s.s = p.skipStmt; s.k = sIgnore
+  else:
+    if alter and t == "INDEX":
+      inc p.i; s.k = sAlterIndex
+      s.s = p.anyIdent; p.need("ON"); s.name = p.qname; s.s2 = p.anyIdent.toUpperAscii
+      if p.isK("PARTITION"): p.i += 3
+      if p.isK("WITH"): inc p.i; s.opts = p.withOpts
+      return
+    let st = p.i
+    var c = Constr(kind: "IX")
+    if p.acc("UNIQUE"): c.kind = "UQ"
+    if p.acc("CLUSTERED"): c.clustered = true
+    elif p.acc("NONCLUSTERED"): c.noncl = true
+    if p.acc("COLUMNSTORE"): c.column = true
+    if p.acc("INDEX"):
+      s.k = sCreateIndex; c.name = p.ident; p.need("ON"); s.name = p.qname
+      if p.isK("("): c.cols = p.keyCols
+      if p.acc("INCLUDE"): (for x in p.keyCols: c.incl.add x.n)
+      if p.acc("WHERE"): c.filter = p.expr
+      if p.isK("WITH"): inc p.i; (if p.isK("("): c.opts = p.withOpts else: p.i += 3)
+      c.onPart = p.onClause
+      s.con = c
+    else:
+      p.i = st; s.k = sIgnore; s.s = (if alter: "ALTER " else: "CREATE ") & p.skipStmt
+
+proc stmt*(p: var Parser): Stmt =
+  let st = p.i
+  let t = p.tk
+  var s = Stmt(pos: t.pos, line: t.line, src: p.src)
+  result = s
+  template fin() = s.fin = p.t[max(st, p.i-1)].fin
+  if t.k == tkOp and t.s == "(" :
+    s.k = sSelect; s.sel = p.select; fin(); return
+  if t.k == tkQid or (t.k == tkId and st == 0 and t.u notin StmtStart and t.u notin Reserved and t.u notin ["ENABLE", "DISABLE", "CHECKPOINT", "KILL", "DBCC", "BACKUP", "RESTORE", "RECONFIGURE", "BULK", "SHUTDOWN"] and not p.isK(":", 1)):
+    # appel de procédure sans EXEC en tête de lot
+    s.k = sExec; s.name = p.qname; p.execArgs(s); fin(); return
+  if t.k != tkId: p.fail
+  if p.isK(":", 1): s.k = sLabel; s.s = t.u; p.i += 2; fin(); return
+  case t.u
+  of "WITH":
+    inc p.i
+    let c = p.ctesOf
+    let x = p.stmt
+    if x.k == sSelect: x.sel.ctes = c & x.sel.ctes else: x.ctes = c
+    x.pos = t.pos; return x
+  of "SELECT": s.k = sSelect; s.sel = p.select
+  of "INSERT":
+    inc p.i; s.k = sInsert
+    if p.acc("TOP"): p.need("("); s.top = p.expr; p.need(")")
+    if p.isK("BULK"):
+      s.k = sIgnore; s.s = "INSERT BULK"; inc p.i; s.name = p.qname; discard p.skipStmt; fin(); return
+    discard p.acc("INTO"); s.tgt = p.target
+    if p.isK("(") and not p.isK("SELECT", 1): (for c in p.keyCols: s.cols.add c.n)
+    p.outputClause(s)
+    if p.acc("VALUES"): s.sel = Select(frm: @[Src(k: tsValues, rows: p.valuesRows)], src: p.src)
+    elif p.acc2("DEFAULT", "VALUES"): s.flag = true
+    elif p.isK("EXEC") or p.isK("EXECUTE"): s.exec = p.stmt
+    else: s.sel = p.select
+    discard p.optionClause
+  of "UPDATE":
+    inc p.i
+    if p.acc("STATISTICS"): s.k = sIgnore; s.s = "UPDATE STATISTICS " & p.skipStmt; fin(); return
+    s.k = sUpdate
+    if p.acc("TOP"): p.need("("); s.top = p.expr; p.need(")"); s.percent = p.acc("PERCENT")
+    s.tgt = p.target
+    p.need("SET"); s.sets = p.setList
+    p.outputClause(s)
+    if p.acc("FROM"):
+      while true:
+        s.frm.add p.source
+        if not p.acc(","): break
+    if p.acc("WHERE"):
+      if p.isK("CURRENT"): p.i += 2; s.s = p.anyIdent.toLowerAscii
+      else: s.where = p.expr
+    discard p.optionClause
+  of "DELETE":
+    inc p.i; s.k = sDelete
+    if p.acc("TOP"): p.need("("); s.top = p.expr; p.need(")"); s.percent = p.acc("PERCENT")
+    discard p.acc("FROM"); s.tgt = p.target
+    p.outputClause(s)
+    if p.acc("FROM"):
+      while true:
+        s.frm.add p.source
+        if not p.acc(","): break
+    if p.acc("WHERE"):
+      if p.isK("CURRENT"): p.i += 2; s.s = p.anyIdent.toLowerAscii
+      else: s.where = p.expr
+    discard p.optionClause
+  of "MERGE":
+    inc p.i; s.k = sMerge
+    if p.acc("TOP"): p.need("("); s.top = p.expr; p.need(")")
+    discard p.acc("INTO"); s.tgt = p.tablePrimary
+    p.need("USING"); s.frm.add p.tablePrimary; p.need("ON"); s.where = p.expr
+    while p.acc("WHEN"):
+      var a: MergeAct
+      if p.acc("NOT"):
+        p.need("MATCHED")
+        if p.acc("BY"): (if p.acc("SOURCE"): a.bySource = true else: p.need("TARGET"))
+      else: p.need("MATCHED"); a.matched = true
+      if p.acc("AND"): a.cond = p.expr
+      p.need("THEN")
+      if p.acc("UPDATE"): p.need("SET"); a.act = 'U'; a.sets = p.setList
+      elif p.acc("DELETE"): a.act = 'D'
+      else:
+        p.need("INSERT"); a.act = 'I'
+        if p.isK("("): (for c in p.keyCols: a.cols.add c.n)
+        if p.acc2("DEFAULT", "VALUES"): discard
+        else: p.need("VALUES"); a.vals = p.valuesRows[0]
+      s.acts.add a
+    p.outputClause(s)
+    discard p.optionClause
+  of "TRUNCATE": p.i += 2; s.k = sTruncate; s.name = p.qname; (if p.acc("WITH"): s.opts = p.withOpts)
+  of "DECLARE":
+    inc p.i; s.k = sDeclare
+    if p.tk.k != tkVar:
+      s.k = sDeclCursor; s.s = p.ident.toLowerAscii
+      while not p.acc("FOR"): (if p.tk.k == tkEof: p.fail); inc p.i
+      s.sel = p.select
+      if p.acc("FOR"): (while p.isK("UPDATE") or p.isK("READ") or p.isK("ONLY") or p.isK("OF"): inc p.i)
+      fin(); return
+    while true:
+      var a = Param(name: p.tk.s.toLowerAscii)
+      if p.tk.k != tkVar: p.fail
+      inc p.i; discard p.acc("AS")
+      a.typ = p.typeOf(a.typName)
+      s.params.add a
+      if a.typ.id == tTable:
+        let sub = Stmt(k: sCreateTable, name: @[a.name], src: p.src)
+        p.tableBody(sub)
+        s.body.add sub
+      elif p.acc("="): s.params[^1].def = p.expr
+      if not p.acc(","): break
+  of "SET":
+    inc p.i
+    if p.tk.k == tkVar:
+      s.k = sSetVar
+      s.s = p.tk.s.toLowerAscii; inc p.i
+      s.s2 = p.tk.s; inc p.i
+      if p.acc("CURSOR"):
+        s.k = sSetCursorVar
+        while not p.acc("FOR"): inc p.i
+        s.sel = p.select
+      else: s.e = p.expr
+    else:
+      s.k = sSetOpt
+      while true:
+        var nm = p.anyIdent.toUpperAscii
+        if nm == "TRANSACTION": p.i += 2; nm = "ISOLATION"
+        elif nm == "STATISTICS": nm = "STATISTICS " & p.anyIdent.toUpperAscii
+        elif nm == "IDENTITY_INSERT": s.name = p.qname
+        s.names.add @[nm]
+        if not p.acc(","): break
+      if p.tk.k == tkOp and p.tk.s == "-": inc p.i; s.s2 = "-" & p.tk.s
+      else: s.s2 = p.tk.s
+      if s.names[0][0] == "ISOLATION": (while p.tk.k == tkId and p.tk.u in ["READ", "UNCOMMITTED", "COMMITTED", "REPEATABLE", "SERIALIZABLE", "SNAPSHOT"]: (s.s.add p.tk.u & " "; inc p.i))
+      else: inc p.i
+  of "IF":
+    inc p.i; s.k = sIf; s.e = p.expr; s.body = p.block1
+    let sv0 = p.i
+    while p.acc(";"): discard
+    if p.acc("ELSE"): s.els = p.block1 else: p.i = sv0
+  of "WHILE": inc p.i; s.k = sWhile; s.e = p.expr; s.body = p.block1
+  of "BREAK": inc p.i; s.k = sBreak
+  of "CONTINUE": inc p.i; s.k = sContinue
+  of "GOTO": inc p.i; s.k = sGoto; s.s = p.anyIdent.toUpperAscii
+  of "RETURN":
+    inc p.i; s.k = sReturn
+    if not (p.tk.k == tkEof or p.isK(";") or (p.tk.k == tkId and p.tk.u in StmtStart)): s.e = p.expr
+  of "BEGIN":
+    inc p.i
+    if p.isK("TRAN") or p.isK("TRANSACTION"):
+      inc p.i; s.k = sBegin
+      if p.tk.k == tkVar or p.isAliasTok: s.s = p.anyIdent
+      if p.isK("WITH") and p.isK("MARK", 1): p.i += 2
+    elif p.acc("TRY"):
+      s.k = sTry; s.body = p.stmts(["END"]); p.need("END"); p.need("TRY")
+      while p.acc(";"): discard
+      p.need("BEGIN"); p.need("CATCH"); s.els = p.stmts(["END"]); p.need("END"); p.need("CATCH")
+    else:
+      if p.isK("ATOMIC"): (while not p.isK(")"): inc p.i); inc p.i
+      s.k = sBlock; s.body = p.stmts(["END"]); p.need("END")
+  of "THROW":
+    inc p.i; s.k = sThrow
+    if p.tk.k in {tkNum, tkVar}:
+      s.es.add p.primary; p.need(","); s.es.add p.primary; p.need(","); s.es.add p.primary
+  of "RAISERROR":
+    inc p.i; s.k = sRaise; p.need("(")
+    while true:
+      s.es.add p.expr
+      if not p.acc(","): break
+    p.need(")")
+    if p.acc("WITH"): (while p.tk.k == tkId and p.tk.u in ["NOWAIT", "LOG", "SETERROR"]: (s.s.add p.tk.u; inc p.i; discard p.acc(",")))
+  of "PRINT": inc p.i; s.k = sPrint; s.e = p.expr
+  of "EXEC", "EXECUTE":
+    inc p.i
+    if p.acc("("):
+      s.k = sExecStr; s.e = p.expr; p.need(")")
+      if p.acc("AT"): discard p.anyIdent
+    else:
+      s.k = sExec
+      if p.tk.k == tkVar and p.isK("=", 1): s.s = p.tk.s.toLowerAscii; p.i += 2
+      if p.tk.k == tkVar: s.e = p.primary
+      else: s.name = p.qname
+      p.execArgs(s)
+      if p.isK("WITH") and (p.isK("RECOMPILE", 1)): p.i += 2
+  of "COMMIT", "ROLLBACK":
+    inc p.i; s.k = (if t.u == "COMMIT": sCommit else: sRollback)
+    discard p.acc("TRAN") or p.acc("TRANSACTION") or p.acc("WORK")
+    if p.tk.k == tkVar or p.isAliasTok: s.s = p.anyIdent
+  of "SAVE": p.i += 2; s.k = sSave; s.s = p.anyIdent
+  of "WAITFOR": inc p.i; s.k = sWait; s.s = p.anyIdent.toUpperAscii; s.e = p.primary
+  of "USE": inc p.i; s.k = sUse; s.s = p.anyIdent
+  of "CREATE": inc p.i; p.createStmt(s, false)
+  of "ALTER": inc p.i; p.createStmt(s, true)
+  of "DROP":
+    inc p.i; s.k = sDrop; s.s = p.tk.u; inc p.i
+    if s.s in ["PARTITION", "FULLTEXT"]: s.s.add " " & p.tk.u; inc p.i
+    if s.s in ["USER", "LOGIN", "ROLE", "STATISTICS", "SYNONYM", "FULLTEXT CATALOG", "FULLTEXT INDEX"]: s.k = sIgnore; s.s = "DROP " & s.s & " " & p.skipStmt; fin(); return
+    if p.acc2("IF", "EXISTS"): s.flag = true
+    while true:
+      var n = p.qname
+      if s.s == "INDEX":
+        if p.acc("ON"): (let tn = p.qname; n = @[n[0]] & tn)
+        else: n = @[n[^1]] & n[0 ..< ^1]
+        if p.isK("WITH"): inc p.i; discard p.withOpts
+      elif s.s == "TRIGGER" and p.acc("ON"): discard p.qname
+      s.names.add n
+      if not p.acc(","): break
+  of "ENABLE", "DISABLE":
+    s.k = sTrigState; s.flag = t.u == "ENABLE"; p.i += 2
+    s.name = (if p.isK("ALL"): (inc p.i; @["ALL"]) else: p.qname); p.need("ON"); s.names.add p.qname
+  of "OPEN": inc p.i; discard p.acc("GLOBAL"); s.k = sOpen; s.s = p.anyIdent.toLowerAscii
+  of "FETCH":
+    inc p.i; s.k = sFetch; s.s2 = "NEXT"
+    if p.isK("NEXT") or p.isK("PRIOR") or p.isK("FIRST") or p.isK("LAST"): s.s2 = p.tk.u; inc p.i
+    elif p.isK("ABSOLUTE") or p.isK("RELATIVE"): s.s2 = p.tk.u; inc p.i; s.e = p.primary
+    discard p.acc("FROM"); discard p.acc("GLOBAL"); s.s = p.anyIdent.toLowerAscii
+    if p.acc("INTO"):
+      while true:
+        s.cols.add p.tk.s.toLowerAscii; inc p.i
+        if not p.acc(","): break
+  of "CLOSE": inc p.i; s.k = sClose; s.s = p.anyIdent.toLowerAscii
+  of "DEALLOCATE": inc p.i; s.k = sDealloc; s.s = p.anyIdent.toLowerAscii
+  of "CHECKPOINT": inc p.i; s.k = sCheckpoint
+  of "GRANT", "DENY", "REVOKE", "DBCC", "BACKUP", "RESTORE", "RECONFIGURE", "KILL", "BULK": s.k = sIgnore; s.s2 = t.u; s.s = p.skipStmt
+  else:
+    if t.u in Reserved: p.fail
+    p.fail
+  fin()
+
+proc parseBatch*(src: string): seq[Stmt] =
+  var p = initParser(src)
+  p.stmts
+proc parseType*(s: string): SqlType =
+  var p = initParser(s)
+  var tn: seq[string]
+  p.typeOf(tn)
+proc parseExprStr*(s: string): Expr =
+  var p = initParser(s)
+  p.expr
+proc text*(e: Expr): string =
+  if e == nil: return ""
+  if e.src != nil and e.fin > e.pos: return e.src[][e.pos ..< min(e.fin, e.src[].len)]
+  case e.k
+  of ekLit: (if e.val.kind == vStr: "'" & e.val.s[] & "'" else: toStr(e.val, e.typ))
+  of ekCol: e.parts.join(".")
+  of ekVar: e.s
+  of ekBin: e.a[0].text & " " & e.op & " " & e.a[1].text
+  of ekAnd: e.a[0].text & " AND " & e.a[1].text
+  of ekOr: "(" & e.a[0].text & " OR " & e.a[1].text & ")"
+  else: "expr"
+proc splitGo*(s: string): seq[string] =
+  ## découpe sur les lignes GO, hors chaînes et commentaires
+  var cur = ""
+  var inStr = false
+  var com = 0
+  for ln in s.splitLines(keepEol = true):
+    if not inStr and com == 0 and ln.strip.toUpperAscii.strip(chars = {';'}) == "GO":
+      result.add cur; cur = ""; continue
+    var i = 0
+    while i < ln.len:
+      if inStr: (if ln[i] == '\'': inStr = false)
+      elif com > 0:
+        if ln[i] == '*' and i + 1 < ln.len and ln[i+1] == '/': dec com; inc i
+      elif ln[i] == '\'': inStr = true
+      elif ln[i] == '-' and i + 1 < ln.len and ln[i+1] == '-': break
+      elif ln[i] == '/' and i + 1 < ln.len and ln[i+1] == '*': inc com; inc i
+      inc i
+    cur.add ln
+  if cur.strip != "": result.add cur
