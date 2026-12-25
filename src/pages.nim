@@ -6,8 +6,8 @@
 ## Les modifications partent dans des pages libres ; le point de contrôle publie un nouveau
 ## catalogue en changeant l'en-tête (deux exemplaires alternés). Une coupure laisse donc toujours
 ## un état complet, auquel le journal ajoute les transactions validées depuis.
-import std/[tables, algorithm, os, strutils, bitops]
-import valeurs
+import std/[tables, algorithm, os, strutils, bitops, locks]
+import valeurs, coeurs
 when defined(posix): import std/posix
 when defined(windows): import std/winlean
 
@@ -22,6 +22,7 @@ type
     off*: int64                   ## octet dans le fichier ; 0 = jamais écrit
     len*: int32
   PageFile* = ref object
+    groupe*: int                  ## taille visée d'une écriture groupée ; 0 : Groupe
     f*: File
     path*: string
     n*: int                       ## pages du fichier
@@ -47,17 +48,16 @@ type
   PagedObj* {.inheritable.} = object
     reg: Reg
     loaded*, dirty*, hot*, pinned*: bool
+    pins*: int                    ## conteneurs de lignes qui l'épinglent
   Paged* = ref PagedObj
   Pool* = object
     items: seq[ptr PagedObj]
     used*, limit*: int            ## octets ; limit 0 = sans limite
     hand: int
     evicted*, spilled*: int
-    souple*: bool                 ## annulation en cours : disque plein, on dépasse le budget plutôt que d'échouer
-    seuil: int                    ## dans ce cas, pas de nouvel essai avant cette occupation
+    seuil: int                    ## annulation sur disque plein : pas de nouvel essai avant cette occupation
     main*: PageFile
     tempDir*: string
-    space*: TempSpace             ## espace de la session en cours
     shared*: TempSpace            ## objets volatils communs : ##tables, vues indexées, tables SCHEMA_ONLY
     tReads*, tWrites*: int        ## pages lues et écrites dans les espaces temporaires
   ColK* = enum kInt, kFlt, kDict, kVal
@@ -92,7 +92,17 @@ type
     height*, count*: int
     main*, shared*: bool
 
-var pool*: Pool
+var
+  pool*: Pool
+  espace* {.threadvar.}: TempSpace     ## espace temporaire de la session en cours
+  souple* {.threadvar.}: bool   ## annulation en cours : disque plein, on dépasse le budget plutôt que d'échouer
+  lus* {.threadvar.}: int       ## pages lues sur disque par ce fil
+template pret*(g: untyped): bool = atomicLoadN(addr g.loaded, ATOMIC_ACQUIRE)     ## contenu en mémoire, entièrement écrit
+template chaud*(g: untyped) = (if not g.hot: g.hot = true)      ## sans écrire pour rien : la ligne de cache est partagée
+template enPool(body: untyped) =
+  acquire(vPool)
+  try: body
+  finally: release(vPool)
 
 # ---------------------------------------------------------------- fichier
 proc openPages*(path: string, fresh: bool): PageFile =
@@ -171,8 +181,11 @@ when defined(panne):
 proc writeAt*(p: PageFile, off: int64, s: string) =
   when defined(panne): (if not p.path.contains("tempdb"): p.panne(off, s))
   try:
-    p.f.setFilePos(off)
-    if p.f.writeBuffer(unsafeAddr s[0], s.len) != s.len: raise newException(IOError, "écriture incomplète")
+    acquire(vFic)
+    try:
+      p.f.setFilePos(off)
+      if p.f.writeBuffer(unsafeAddr s[0], s.len) != s.len: raise newException(IOError, "écriture incomplète")
+    finally: release(vFic)
   except IOError: raise err(1105, "Could not allocate space or write to the data file '" & p.path & "': " & getCurrentExceptionMsg() & ".", 17)
   p.writes += (s.len + PageSize - 1) div PageSize; inc p.ios
 proc readAt*(p: PageFile, l: Loc): string =
@@ -181,11 +194,24 @@ proc readAt*(p: PageFile, l: Loc): string =
   let last = (l.off + l.len + 3) div PageSize
   var ok = false
   result = newString(l.len.int + 4)
-  try:
-    p.f.setFilePos(l.off)
-    ok = p.f.readBuffer(addr result[0], result.len) == result.len
-  except IOError: discard
-  p.reads += int(last - first + 1); inc p.ios
+  when defined(posix):
+    # lecture positionnée : plusieurs fils lisent le même fichier en même temps
+    var k = 0
+    while k < result.len:
+      let g = pread(getFileHandle(p.f), addr result[k], result.len - k, Off(l.off + k))
+      if g < 0 and errno == EINTR: continue
+      if g <= 0: break
+      k += g
+    ok = k == result.len
+  else:
+    acquire(vFic)
+    try:
+      p.f.setFilePos(l.off)
+      ok = p.f.readBuffer(addr result[0], result.len) == result.len
+    except IOError: discard
+    finally: release(vFic)
+  let np = int(last - first + 1)
+  atomicInc p.reads, np; atomicInc p.ios; lus += np
   if ok:
     var h: uint32
     copyMem(addr h, addr result[l.len], 4)
@@ -200,7 +226,7 @@ proc putPieces*(p: PageFile, ps: openArray[string], seuls = false): seq[Loc] =
   while i < ps.len:
     var buf = ""
     let a = i
-    while i < ps.len and (i == a or buf.len + ps[i].len + 12 <= Groupe):
+    while i < ps.len and (i == a or buf.len + ps[i].len + 12 <= (if p.groupe > 0: p.groupe else: Groupe)):
       if seuls or ps[i].len + 4 > PageSize div 2 or buf.len mod PageSize + ps[i].len + 4 > PageSize: (while buf.len mod PageSize != 0: buf.setLen ((buf.len + PageSize - 1) div PageSize) * PageSize)
       while buf.len mod 8 != 0: buf.add '\0'
       result[i] = Loc(off: buf.len.int64, len: ps[i].len.int32)
@@ -218,51 +244,70 @@ proc putPieces*(p: PageFile, ps: openArray[string], seuls = false): seq[Loc] =
     for k in a ..< i:
       result[k].off += pg.int64 * PageSize
       if p.suivi: p.compte(result[k])
+proc derniere*(p: PageFile): int =
+  ## dernière page occupée
+  result = p.n - 1
+  while result > 1 and not p.isUsed(result): dec result
+proc raccourcir*(p: PageFile) =
+  ## rend au système les pages libres de la fin
+  let n = p.derniere + 1
+  if n >= p.n: return
+  when defined(windows):
+    p.f.setFilePos(n * PageSize)
+    if setEndOfFile(winlean.get_osfhandle(cint(getFileHandle(p.f)))) == 0: return
+  else: (if ftruncate(getFileHandle(p.f), Off(n * PageSize)) != 0: return)
+  p.n = n
+  p.hint = min(p.hint, n)
 proc markLoc*(p: PageFile, l: Loc) =
   if l.off > 0: (let a = int(l.off div PageSize); p.mark(a, int((l.off + l.len + 3) div PageSize) - a + 1))
 
 # ---------------------------------------------------------------- cache
 proc leave(r: var Reg) =
+  ## vPool est tenu
   if r.idx > 0:
     let i = r.idx - 1
     let last = pool.items.pop
     if i < pool.items.len: (pool.items[i] = last; last.reg.idx = i + 1)
-    pool.used -= r.bytes
+    atomicDec pool.used, r.bytes
     r.idx = 0; r.bytes = 0
 proc dropPages(r: Reg) =
+  ## vPool est tenu
   if r.temp and r.loc.off > 0 and r.sp != nil and not r.sp.dead and r.sp.pf != nil:
     let a = int(r.loc.off div PageSize)
     r.sp.pf.unmark(a, int((r.loc.off + r.loc.len + 3) div PageSize) - a + 1)
   elif not r.temp and r.loc.off > 0 and pool.main != nil: pool.main.oublie(r.loc)
 proc `=destroy`(r: Reg) =
-  if r.idx > 0: leave(cast[ptr Reg](unsafeAddr r)[])
-  if r.loc.off > 0: r.dropPages
+  if r.idx > 0 or r.loc.off > 0:
+    enPool:
+      if r.idx > 0: leave(cast[ptr Reg](unsafeAddr r)[])
+      if r.loc.off > 0: r.dropPages
   if r.sp != nil:
-    if r.wrk: r.sp.work -= r.charge else: r.sp.user -= r.charge
+    if r.charge != 0: (if r.wrk: atomicDec r.sp.work, r.charge else: atomicDec r.sp.user, r.charge)
     `=destroy`(r.sp)
 proc `=copy`(a: var Reg, b: Reg) {.error.}
 proc loc*(p: Paged): Loc {.inline.} = p.reg.loc
 proc inMain*(p: Paged): bool {.inline.} = p.reg.loc.off > 0 and not p.reg.temp
 proc setLoc*(p: Paged, l: Loc, temp = false) =
-  p.reg.dropPages
+  if p.reg.loc.off > 0:
+    enPool: p.reg.dropPages
   p.reg.loc = l; p.reg.temp = temp
 proc owner*(p: Paged, work = false, shared = false) {.inline.} =
   ## rattache l'objet à l'espace temporaire de la session en cours
-  p.reg.sp = (if shared: pool.shared else: pool.space); p.reg.wrk = work
+  p.reg.sp = (if shared: pool.shared else: espace); p.reg.wrk = work
 proc charge(p: Paged) =
   let sp {.cursor.} = p.reg.sp
   if sp == nil: return
   let d = p.reg.bytes - p.reg.charge
   if d > 0:
     p.reg.charge += d
-    if p.reg.wrk: sp.work += d else: sp.user += d
+    if p.reg.wrk: atomicInc sp.work, d else: atomicInc sp.user, d
     sp.peak = max(sp.peak, sp.work + sp.user)
 proc account*(p: Paged, bytes: int) {.inline.} =
-  pool.used += bytes - p.reg.bytes
+  atomicInc pool.used, bytes - p.reg.bytes
   p.reg.bytes = bytes
   if p.reg.sp != nil: p.charge
 proc grow*(p: Paged, d: int) {.inline.} =
-  pool.used += d; p.reg.bytes += d
+  atomicInc pool.used, d; p.reg.bytes += d
   if p.reg.sp != nil: p.charge
 method encode*(p: Paged): string {.base.} = discard
 method unload*(p: Paged) {.base.} = discard
@@ -280,10 +325,10 @@ proc close*(sp: TempSpace) =
     sp.pf.f.close
     try: removeFile(sp.path) except OSError: discard
     sp.pf = nil
-proc evict*(need: int) =
-  ## horloge : une page touchée depuis le dernier passage a droit à un tour de plus
+proc evictSeul(need: int) =
+  ## le monde est arrêté
   if pool.limit <= 0 or pool.used + need <= pool.limit: return
-  if pool.souple and pool.used + need < pool.seuil: return
+  if souple and pool.used + need < pool.seuil: return
   let goal = max(0, pool.limit - need - pool.limit div 16)
   if pool.tempDir == "" and pool.main == nil: return      # mémoire seule
   var vict: seq[Paged]
@@ -294,7 +339,7 @@ proc evict*(need: int) =
     if pool.hand >= pool.items.len: pool.hand = 0
     let q {.cursor.} = cast[Paged](pool.items[pool.hand])
     inc pool.hand; inc seen
-    if q.pinned or not q.loaded: continue
+    if q.pinned or q.pins > 0 or not q.loaded: continue
     if q.hot: (q.hot = false; continue)
     if q.reg.bytes == 0: continue
     if (q.reg.sp == nil or q.reg.sp.dead or q.reg.sp.path == "") and not (q.isMain and pool.main != nil): continue     # nulle part où l'écrire
@@ -315,7 +360,7 @@ proc evict*(need: int) =
           let f = spaces[k].file
           let w0 = f.writes
           let ls = f.putPieces(ps, seuls = true)
-          pool.tWrites += f.writes - w0
+          atomicInc pool.tWrites, f.writes - w0
           for i, q in qs: (q.setLoc(ls[i], true); q.dirty = false)
         pool.spilled += ps.len
         ps = @[]; qs = @[]
@@ -331,11 +376,19 @@ proc evict*(need: int) =
     q.pinned = false
     if q.dirty or q.reg.loc.off == 0: continue       # n'a pas pu être écrite
     q.unload; q.loaded = false
-    q.reg.leave
+    enPool: q.reg.leave
     inc pool.evicted
   if rate != nil:
-    if not pool.souple: raise rate
+    if not souple: raise rate
     pool.seuil = pool.used + need + 4_000_000
+proc evict*(need: int) =
+  ## horloge : une page touchée depuis le dernier passage a droit à un tour de plus.
+  ## Point sûr : l'appelant ne tient aucune adresse dans une page non épinglée.
+  souffler()
+  if pool.limit <= 0 or pool.used + need <= pool.limit: return
+  arreter()
+  try: evictSeul(need)
+  finally: repartir()
 proc dropClean*() =
   ## vide le cache (DBCC DROPCLEANBUFFERS) : la prochaine lecture viendra du disque
   let l = pool.limit
@@ -345,23 +398,36 @@ proc dropClean*() =
   pool.limit = l
 proc cached*(): int = pool.items.len
 proc freePages*(p: PageFile): int = (for w in p.used: result -= countSetBits(w)); result += p.n
-proc enter*(p: Paged, bytes: int) =
-  evict(bytes)
-  if p.reg.idx == 0:
-    pool.items.add cast[ptr PagedObj](p)
-    p.reg.idx = pool.items.len.int32
+proc inscrire*(p: Paged, bytes: int) =
+  ## inscrit au cache un contenu entièrement écrit, sans évincer
   let c0 = p.reg.charge
+  if p.reg.idx == 0:
+    enPool:
+      pool.items.add cast[ptr PagedObj](p)
+      p.reg.idx = pool.items.len.int32
   p.account(bytes)
-  p.loaded = true; p.hot = true
+  p.hot = true
+  atomicStoreN(addr p.loaded, true, ATOMIC_RELEASE)
   let sp {.cursor.} = p.reg.sp
   if sp != nil and sp.limit > 0 and p.reg.charge > c0 and sp.work + sp.user > sp.limit:
     raise err(1105, "Could not allocate space for object 'temporary storage' in database 'tempdb' because the limit of the session (" & $(sp.limit div 1048576) & " MB) is reached.", 17, 2)
+proc enter*(p: Paged, bytes: int) =
+  evict(bytes)
+  p.inscrire(bytes)
+template charger*(p: Paged, taille: int, body: untyped) =
+  ## p a été évincée : body la relit. La place est faite avant, car on ne peut pas évincer en tenant le verrou de page.
+  evict(max(taille, 4 * p.reg.loc.len.int))
+  let v = verrouPage(cast[pointer](p))
+  acquire(v[])
+  try:
+    if not pret(p): body
+  finally: release(v[])
 proc fetch*(p: Paged): string =
   if not p.reg.temp: return pool.main.readAt(p.reg.loc)
   let f = p.reg.sp.pf
   let r0 = f.reads
   result = f.readAt(p.reg.loc)
-  pool.tReads += f.reads - r0
+  atomicInc pool.tReads, f.reads - r0
 
 # ---------------------------------------------------------------- petites écritures
 proc wI*(s: var string, x: int64) =
@@ -529,13 +595,14 @@ method unload*(g: Seg) =
   g.nul = @[]; g.ints = @[]; g.flts = @[]; g.codes = @[]; g.dict = @[]; g.vals = @[]
   g.dmap = initTable[string, int32]()
 proc bring(g: Seg, bin: bool) =
-  let s = g.fetch
-  g.decode(bin, s)
-  g.enter(g.size)
+  charger(g, 4096):
+    let s = g.fetch
+    g.decode(bin, s)
+    g.inscrire(g.size)
 proc get*(c: ColData, i: int): Value {.inline.} =
   let g {.cursor.} = c.ch[i shr SegBits]
-  if not g.loaded: g.bring(c.bin)
-  g.hot = true
+  if not pret(g): g.bring(c.bin)
+  chaud(g)
   let j = i and (SegRows - 1)
   if g.nul[j] != 0: return Null
   case c.k
@@ -544,6 +611,38 @@ proc get*(c: ColData, i: int): Value {.inline.} =
   of kFlt: Value(kind: vFloat, f: g.flts[j])
   of kDict: (if c.bin: Value(kind: vBin, s: g.dict[g.codes[j]]) else: Value(kind: vStr, s: g.dict[g.codes[j]]))
   of kVal: g.vals[j]
+var
+  mNul = Value(kind: vNull)
+  mInt = Value(kind: vInt)
+  mBit = Value(kind: vInt, aux: 1)
+  mDT = Value(kind: vDT)
+  mFlt = Value(kind: vFloat)
+  mStr = Value(kind: vStr)
+  mBin = Value(kind: vBin)
+proc emprunter*(c: ColData, i: int, v: var Value) {.inline.} =
+  ## comme get, mais sans compter la référence : la page doit être épinglée (epingler), et v doit être
+  ## remise à zéro par rendreEmprunts avant d'être détruite. Deux cœurs qui lisent la même page ne se gênent pas.
+  let g {.cursor.} = c.ch[i shr SegBits]
+  let j = i and (SegRows - 1)
+  let p = addr v
+  if g.nul[j] != 0: copyMem(p, addr mNul, sizeof(Value)); return
+  case c.k
+  of kInt:
+    copyMem(p, (if c.dt: addr mDT elif c.bit: addr mBit else: addr mInt), sizeof(Value))
+    p.i = g.ints[j]
+  of kFlt: (copyMem(p, addr mFlt, sizeof(Value)); p.f = g.flts[j])
+  of kDict:
+    copyMem(p, (if c.bin: addr mBin else: addr mStr), sizeof(Value))
+    copyMem(addr p.s, unsafeAddr g.dict[g.codes[j]], sizeof(pointer))
+  of kVal: copyMem(p, unsafeAddr g.vals[j], sizeof(Value))
+proc epingler*(c: ColData, sg: int) =
+  ## charge le segment sg et l'empêche de quitter la mémoire, jusqu'à liberer
+  let g {.cursor.} = c.ch[sg]
+  atomicInc g.pins
+  if not pret(g): (try: g.bring(c.bin) except SqlErr as e: (atomicDec g.pins; raise e))
+  chaud(g)
+proc liberer*(c: ColData, sg: int) = atomicDec c.ch[sg].pins
+proc rendreEmprunts*(r: var seq[Value]) = (if r.len > 0: zeroMem(addr r[0], r.len * sizeof(Value)))
 proc code(g: Seg, v: Value): int32 =
   if g.dmap.len == 0 and g.dict.len > 0: (for i, s in g.dict: g.dmap[s[]] = i.int32)
   let k = g.dmap.getOrDefault(v.s[], -1)
@@ -644,10 +743,13 @@ proc lower(p: string, k: string): int =
   a
 proc node(t: Tree, i: int32): Node =
   result = t.nodes[i]
-  if not result.loaded:
-    result.p = result.fetch
-    result.enter(PageSize + 120)
-  result.hot = true
+  if not pret(result):
+    let n = result
+    charger(n, PageSize + 120):
+      n.p = n.fetch
+      n.inscrire(PageSize + 120)
+  chaud(result)
+proc charger*(t: Tree, i: int32) = discard t.node(i)
 proc blank(leaf: bool): string =
   result = newString(PageSize)
   result[0] = (if leaf: '\1' else: '\0')
@@ -878,6 +980,14 @@ proc bulk*(main: bool, ks: var seq[string], shared = false): Tree =
     up = nx
     inc result.height
   result.root = up[0].id
+proc remplissage*(t: Tree): float =
+  ## part utile des pages de l'index
+  var (u, n) = (0, 0)
+  for i in 0 ..< t.nodes.len:
+    if i.int32 in t.free: continue
+    let p = t.node(i.int32).p
+    u += PageSize - p.room - g16(p, 9); inc n
+  if n <= 1: 1.0 else: u / (n * PageSize)
 proc check*(t: Tree): string =
   ## contrôle de cohérence (DBCC CHECKDB) : ordre, bornes, nombre d'entrées
   var n = 0

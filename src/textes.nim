@@ -4,7 +4,18 @@
 import std/[json, strutils, unicode, sets, tables, xmlparser, xmltree, streams, parsexml, strtabs]
 import valeurs
 
+proc likeSimple(s, p: string): bool =
+  ## textes et modèle ASCII, sans crochets : aucune allocation
+  var (si, pi, star, mark) = (0, 0, -1, 0)
+  while si < s.len:
+    if pi < p.len and p[pi] == '%': star = pi; mark = si; inc pi
+    elif pi < p.len and (p[pi] == '_' or toLowerAscii(p[pi]) == toLowerAscii(s[si])): inc si; inc pi
+    elif star >= 0: pi = star + 1; inc mark; si = mark
+    else: return false
+  while pi < p.len and p[pi] == '%': inc pi
+  pi == p.len
 proc likeMatch*(s, p: string, esc: Rune, hasEsc: bool): bool =
+  if not hasEsc and isAscii(s) and isAscii(p) and '[' notin p: return likeSimple(s, p)
   let a = fold(s & "\1").toRunes[0 .. ^2]     # conserve les espaces finaux
   let raw = p.toRunes
   type Pt = object

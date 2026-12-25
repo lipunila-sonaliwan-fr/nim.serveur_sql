@@ -26,7 +26,7 @@ for i in 0 ..< 400_000:
   inc nb
 echo "ordre des clés : ", nb, " couples"
 let f = getTempDir() / "essai.sdb"
-pool.main = openPages(f, true); createDir(f & ".d"); pool.tempDir = f & ".d"; pool.space = newSpace(1); pool.limit = 1 shl 20
+pool.main = openPages(f, true); createDir(f & ".d"); pool.tempDir = f & ".d"; espace = newSpace(1); pool.limit = 1 shl 20
 for tour in 0 .. 11:
   pool.limit = (if tour < 6: 1 shl 20 else: 3 * 8400)
   var refs: HashSet[string]

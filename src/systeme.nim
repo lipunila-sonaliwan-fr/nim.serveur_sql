@@ -78,7 +78,7 @@ iterator tempTbls(): tuple[s: Sess, t: Tbl] =
       vus.add f; file.add f.parent; file.add f.caller
       for t in f.temps.values: yield (x, t)
 proc longName(x: Sess, t: Tbl): string = t.name & repeat('_', max(0, 116 - t.name.len)) & toHex(x.id * 65536 + (t.id and 0xffff), 12)   ## nom unique, comme SQL Server
-proc catalogView*(s: Sess, schema, name: string): Rel =
+proc vueCatalogue(s: Sess, schema, name: string): Rel =
   let db = s.db
   let nm = lc(name)
   proc sid(n: string): Value = (for i, x in db.schemas: (if ciEq(x, n): return iv(i + 1))); iv(1)
@@ -331,10 +331,20 @@ proc catalogView*(s: Sess, schema, name: string): Rel =
     for x in sessions: (if x.tran > 0: result.rows.add @[iv(x.id), iv(x.id), sv("user_transaction"), iv(x.tran), bv(true), sv(x.tranIso), iv(x.undo.len)])
   of "dm_os_sys_info":
     result = mkRel("cpu_count i;physical_memory_kb B;sqlserver_start_time d;committed_kb B;max_workers_count i;scheduler_count i")
-    result.rows.add @[iv(cpuCount()), iv(0), dtv(roundDatetime(srv.started)), iv(pool.used div 1024), iv(512), iv(1)]
+    result.rows.add @[iv(cpuCount()), iv(0), dtv(roundDatetime(srv.started)), iv(pool.used div 1024), iv(512), iv(coeursMax)]
+  of "dm_os_workers":
+    ## fils auxiliaires, créés au premier besoin
+    result = mkRel("worker_id i;scheduler_id i;state")
+    let e = etat()
+    for i in 1 .. e.fils: result.rows.add @[iv(i), iv(i mod coeursMax), sv("AVAILABLE")]
+  of "dm_os_schedulers":
+    result = mkRel("scheduler_id i;cpu_id i;status;is_online b;current_workers_count i;active_workers_count i;work_queue_count B")
+    let e = etat()
+    for i in 0 ..< coeursMax: result.rows.add @[iv(i), iv(i), sv("VISIBLE ONLINE"), bv(true), iv(if i == 0: sessions.len else: int(i <= e.fils)), iv(int(i < e.actifs)), iv(if i == 0: e.attente else: 0)]
   of "configurations":
     result = mkRel("configuration_id i;name;value i;minimum i;maximum i;value_in_use i;description;is_dynamic b;is_advanced b")
     result.rows.add @[iv(1544), sv("max server memory (MB)"), iv(if srv.cfg.bufferMb > 0: srv.cfg.bufferMb else: 2147483647), iv(128), iv(2147483647), iv(if srv.cfg.bufferMb > 0: srv.cfg.bufferMb else: 2147483647), sv("Maximum size of server memory (MB)"), bv(true), bv(true)]
+    result.rows.add @[iv(1539), sv("max degree of parallelism"), iv(coeursMax), iv(0), iv(32767), iv(coeursMax), sv("maximum degree of parallelism"), bv(true), bv(true)]
   of "database_principals", "server_principals", "sysusers", "syslogins":
     result = mkRel("name;principal_id i;sid v?;type c;type_desc;default_schema_name n?;create_date d;is_fixed_role b;is_disabled b;uid i")
     result.rows.add @[sv(if nm == "server_principals": srv.cfg.user else: "dbo"), iv(1), binv("\x01"), sv("S "), sv("SQL_USER"), sv("dbo"), dtv(db.created), bv(false), bv(false), iv(1)]
@@ -482,11 +492,12 @@ proc sysProc(s: Sess, nm: string, args: seq[Arg]): int =
     for o in srv.dbs["tempdb"].objs.values: (if o.k == oTable and o.tbl.glob: r.rows.add @[iv(o.tbl.maker), sv(o.name), sv("globale"), iv(o.tbl.cols.len), iv(o.tbl.ixs.len), iv(o.tbl.live)])
     s.sendRel(r); return 0
   of "sp_debug_attacher", "sp_debug_commande", "sp_debug_point", "sp_debug_source", "sp_debug_evaluer", "sp_debug_etat": return s.debugProc(nm, a)
+  of "sp_atlas_compacter": (s.compacter(nil); return 0)
   of "sp_atlas_stockage":
     ## fichier de données, cache, puis tables et index de la base courante
     let g = mkRel("Fichier x;TailleKo B;PagesLibres B;CacheKo B;CacheLimiteKo B;ElementsEnCache B;PagesLues B;PagesEcrites B;AccesDisque B;Evictions B;PointsDeControle B;JournalKo B;TempKo B")
     let m = pool.main
-    if m != nil: g.rows.add @[sv(m.path), iv(m.n * 8), iv(m.freePages), iv(pool.used div 1024), iv(pool.limit div 1024), iv(cached()), iv(physReads()), iv(m.writes + pool.tWrites), iv(m.ios), iv(pool.evicted), iv(srv.ckpts), iv(srv.walSize div 1024), iv(tempKb())]
+    if m != nil: g.rows.add @[sv(m.path), iv(m.n * 8), iv(m.freePages), iv(pool.used div 1024), iv(pool.limit div 1024), iv(cached()), iv(m.reads + pool.tReads), iv(m.writes + pool.tWrites), iv(m.ios), iv(pool.evicted), iv(srv.ckpts), iv(srv.walSize div 1024), iv(tempKb())]
     s.sendRel(g)
     let r = mkRel("Objet x;Element;Type;Lignes B;Niveaux i?;Pages B;OctetsParLigne f;PartEnCache i")
     for o in s.db.objs.values:
@@ -511,3 +522,9 @@ proc sysProc(s: Sess, nm: string, args: seq[Arg]): int =
     if s.lastTree == nil: raise err(50000, "Aucune exécution mesurée : faites SET STATISTICS TREE ON puis relancez le traitement.")
     s.sendRel(s.adviceRel(s.lastTree)); return 0
   else: return low(int)
+
+proc catalogView*(s: Sess, schema, name: string): Rel =
+  ## les vues du catalogue lisent l'état des autres sessions : celles-ci sont arrêtées à un point sûr pendant ce temps
+  arreter()
+  try: s.vueCatalogue(schema, name)
+  finally: repartir()

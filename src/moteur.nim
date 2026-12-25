@@ -2,8 +2,8 @@
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 ## Moteur d'exécution T-SQL : sessions, expressions, requêtes, instructions.
 import licence, sources
-import std/[cpuinfo, sequtils, tables, sets, strutils, math, hashes, algorithm, unicode, random, json, monotimes, times, os, locks]
-import valeurs, analyse, base, hachage, textes, lignes
+import std/[cpuinfo, sequtils, tables, sets, strutils, math, hashes, algorithm, unicode, random, sysrand, json, monotimes, times, os, locks]
+import valeurs, analyse, base, hachage, textes, lignes, parquet
 export lignes
 
 include annulation
@@ -11,6 +11,7 @@ type
   StatNode* = ref object
     key*, op*, obj*, detail*, access*: string
     line*: int
+    par*: int                 ## fils employés, au plus ; 0 : un seul
     execs*, read*, kept*, outp*, conv*, pages*, phys*: int
     ns*: int64
     calls*: CountTable[string]
@@ -49,6 +50,8 @@ type
     f*: Fn
     t*: SqlType
     nullable*, konst*: bool
+    niv*, col*: int           ## colonne nue : niveau et rang + 1 ; 0 sinon
+    bx*: VarBox               ## variable nue
   VarBox* = ref object
     v*: Value
     t*: SqlType
@@ -160,8 +163,13 @@ type
     cancelReq*, halted*: bool
     inExpr*: int              ## > 0 : code appelé depuis une instruction en cours (fonction, déclencheur)
     lastYield*: MonoTime
+    passe*: bool              ## lot de diagnostic (KILL, vues sys.dm_exec_…) : passe devant les écrivains en attente
+    dop*: int                 ## OPTION (MAXDOP n) de la requête en cours ; 0 : réglage du serveur
+    enInstr*: int             ## instructions imbriquées en cours
+    ddl*: bool                ## la transaction en cours a créé ou supprimé des objets
 
 var sessions*: seq[Sess]
+var portail*: int             ## session qui attend qu'aucune transaction ne soit ouverte ; 0 : aucune
 
 method meta*(k: Sink, cols: seq[RCol]) {.base.} = discard
 method row*(k: Sink, r: Row) {.base.} = discard
@@ -206,18 +214,23 @@ proc sysTypeId*(t: Tid): int
 proc fmtMsg(f: string, a: seq[Value]): string
 proc callProc*(s: Sess, name: seq[string], args: seq[tuple[name: string, v: Value, t: SqlType, box: VarBox]]): int
 
-var epoque*: int                ## change chaque fois que le moteur change de main
-proc prendre*(s: Sess) =
+proc prendre*(s: Sess, partage = false, passe = false) =
   ## reprend le moteur pour cette session ; ses objets temporaires vont dans son espace
-  prendre()
-  inc epoque
-  pool.space = s.space
+  prendreMoteur(partage, passe)
+  espace = s.space
+proc dormir(s: Sess, ms: int) =
+  ## rend le moteur, attend, puis le reprend dans le même mode
+  let m = mode
+  rendreMoteur()
+  if ms > 0: sleep(ms)
+  s.prendre(m == mPartage)
 proc newCtx*(s: Sess): Ctx = Ctx(s: s)
 proc arret(s: Sess) =
   ## arrêt demandé par une autre session : le client reçoit une erreur ordinaire, que TRY n'attrape pas
   s.cancelReq = false; s.halted = true
   raise err(50000, "Exécution arrêtée par une autre session (débogueur ou KILL).")
 proc check(s: Sess) {.inline.} =
+  souffler()
   inc s.tick
   if (s.tick and 4095) == 0 and s.cancelReq: s.arret
   if (s.tick and 4095) == 0 and s.poll != nil and s.poll():
@@ -226,10 +239,10 @@ proc check(s: Sess) {.inline.} =
 
 proc ceder(s: Sess) {.inline.} =
   ## entre deux instructions : laisse passer les sessions en attente, au plus toutes les 5 ms
-  if attente > 0 and s.inExpr == 0:
+  if attendent() and s.inExpr == 0 and not s.passe:
     let t = getMonoTime()
     if (t - s.lastYield).inMilliseconds >= 5:
-      release(big); sleep(1); s.prendre
+      s.dormir(0)
       s.lastYield = getMonoTime()
 # ---------------------------------------------------------------- statistiques
 proc child*(p: StatNode, key, op: string): StatNode =
@@ -251,7 +264,7 @@ template stat*(s: Sess, key, opn, objn: string, body: untyped) =
   else:
     let n {.inject.}: StatNode = nil
     body
-proc physReads*(): int {.inline.} = (if pool.main != nil: pool.main.reads else: 0) + pool.tReads
+proc physReads*(): int {.inline.} = lus       ## pages lues sur disque par ce fil ; les différences donnent celles d'un opérateur
 proc workMem*(): int = (if srv.cfg.workKb > 0: srv.cfg.workKb * 1024 elif pool.limit <= 0: 0 else: max(pool.limit div 4, 1 shl 20))   ## mémoire de travail d'un tri ou d'une jointure ; 0 : sans limite
 proc io(s: Sess, t: Tbl, reads: int, phys = 0) =
   if s.statIo:
@@ -300,7 +313,11 @@ proc findVar*(s: Sess, n: string): VarBox =
 
 include verrous
 include expressions
+const Constats = ["sp_atlas_verrous", "sp_atlas_transactions", "sp_atlas_temporaires", "sp_lock"]       ## état du serveur : répondent sans attendre
+include paralleles
 include requetes
+include partage
+include sauvegarde
 include instructions
 include systeme
 include conseils

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 ## Protocole TDS 7.1 à 7.4 : trames, connexion, lots, RPC, transactions, copie en masse.
-import std/[net, nativesockets, strutils, unicode, tables, locks, os]
+import std/[net, nativesockets, strutils, unicode, tables, os]
 import valeurs, analyse, base, moteur, tdstypes
 export tdstypes
 when defined(windows): import std/winlean else: import std/posix
@@ -154,7 +154,8 @@ proc flushDone(k: TdsSink, more: bool) =
   d[1] = chr(st and 255); d[2] = chr(st shr 8)
   k.c.outb.add d
   k.pend = ""
-  if k.c.outb.len > 32_000_000: k.c.send(false)
+  if k.c.outb.len > 32_000_000:
+    horsMonde: k.c.send(false)
 proc doneTok(k: TdsSink, tok, st, cmd: int, n: int) =
   k.flushDone(true)
   var o = ""
@@ -174,7 +175,8 @@ method meta*(k: TdsSink, cols: seq[RCol]) =
 method row*(k: TdsSink, r: Row) =
   k.c.outb.add '\xD1'
   for i in 0 ..< k.cols.len: k.c.putVal(k.c.outb, r[i], k.cols[i].typ)
-  if k.c.outb.len > 64_000_000: k.c.send(false)
+  if k.c.outb.len > 64_000_000:
+    horsMonde: k.c.send(false)
 method done*(k: TdsSink, count: int, cmd: int) =
   if count == -1: return
   let tok = if k.rpc or k.c.s.nest > 0: 0xFF else: 0xFD
@@ -444,15 +446,28 @@ when defined(windows):
   proc sockShutdown(s: SocketHandle, how: cint): cint {.stdcall, importc: "shutdown", dynlib: "ws2_32.dll".}
 else:
   proc sockShutdown(s: SocketHandle, how: cint): cint {.importc: "shutdown", header: "<sys/socket.h>".}
+proc diagnostic(b: string): bool =
+  ## KILL, sp_who, vues de l'état du serveur, réglages de session : ils doivent répondre même quand un écrivain attend la fin d'une longue lecture
+  var t = newStringOfCap(b.len div 2)
+  for i in countup(0, b.len - 2, 2): (if b[i + 1] == '\0': t.add toLowerAscii(b[i]))
+  let u = t.strip(chars = {'\0' .. ' '})          # l'en-tête du message précède le texte
+  if u.startsWith("set ") or u.startsWith("use "):        # réglages envoyés par les pilotes à la connexion
+    var pur = true
+    for x in ["select", "insert", "update", "delete", "merge", "exec", "while", "create"]: (if x in u: pur = false)
+    if pur: return true
+  for x in ["kill ", "sp_who", "sp_lock", "sp_atlas_verrous", "sp_atlas_transactions", "sp_atlas_temporaires", "dm_exec_", "dm_tran_", "dm_os_", "sysprocesses"]: (if x in t: return true)
 proc serve*(sock: Socket) =
   let c = Conn(sock: sock, ptype: 4, pkt: 4096, ver: 0x74000004'u32)
   let k = TdsSink(c: c)
   c.sink = k
-  prendre()
+  # une connexion n'attend ni la fin d'une longue lecture, ni les écrivains en file : la liste des sessions change monde arrêté
+  prendreMoteur(true, true)
+  arreter()
   let s = newSess(k)
   s.status = "sleeping"
   sessions.add s
-  release(big)
+  repartir()
+  rendreMoteur()
   c.s = s
   s.poll = proc(): bool = c.attention
   s.tuer = proc() {.gcsafe.} = (c.dead = true; discard sockShutdown(sock.getFd, 2))
@@ -474,15 +489,18 @@ proc serve*(sock: Socket) =
         c.outb = o; c.send(true)
         continue
       if m.t == 0x10:
-        s.prendre
-        try: logged = c.login(m.b) finally: release(big)
+        s.prendre(true, true)
+        try: logged = c.login(m.b) finally: rendreMoteur()
         c.send(true)
         if not logged: break
         continue
       if not logged: break
       if m.t == 0x06:
         k.doneTok(0xFD, 0x20, 0, 0); k.flushDone(false); c.send(true); continue
-      s.prendre
+      # requêtes et appels commencent avec les lectures des autres sessions ; chaque instruction décide ensuite (run1)
+      let partage = m.t in [0x01, 0x03] and (m.st and 0x18) == 0
+      s.passe = partage and m.b.len < 20_000 and diagnostic(m.b)
+      s.prendre(partage, s.passe)
       try:
         if (m.st and 0x18) != 0: (let d = s.db; s.resetSess; s.db = d)
         var r = Rdr(b: m.b)
@@ -538,16 +556,18 @@ proc serve*(sock: Socket) =
                 if s.tran > 0: c.envTok(8, id, "", true)
           c.finish(ok)
         else: break
-      finally: release(big)
+      finally: rendreMoteur()
       c.send(true)
   except IOError, OSError, IndexDefect, RangeDefect: discard
   except CatchableError as e: stderr.writeLine "Session ", s.id, " : ", e.msg
-  s.prendre
+  s.prendre(true, true)
   s.closeSess
+  arreter()
   let i = sessions.find(s)
   if i >= 0: sessions.delete i
+  repartir()
   s.frame = nil; s.poll = nil; s.tuer = nil          # tout ce qui touche au cache est libéré sous le verrou
   s.tbls = @[]; s.rowLks = @[]; s.chgs = @[]; s.tmpU = @[]; s.waitOn.t = nil; s.undo.clear; s.imgs = nil; s.idInsert = nil; s.root = nil; s.node = nil; s.lastTree = nil; s.prevTree = nil; s.ridTbl = nil
   c.bulk.t = nil
-  release(big)
+  rendreMoteur()
   sock.close

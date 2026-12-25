@@ -119,7 +119,7 @@ type
     sReturn, sBlock, sTry, sThrow, sRaise, sPrint, sExec, sExecStr, sBegin, sCommit, sRollback, sSave, sWait, sUse,
     sCreateTable, sAlterTable, sDrop, sCreateIndex, sCreateView, sCreateProc, sCreateFunc, sCreateTrig, sCreateSchema,
     sCreateDb, sCreateType, sCreateSeq, sDeclCursor, sOpen, sFetch, sClose, sDealloc, sPartFunc, sPartScheme, sIgnore,
-    sTrigState, sFulltext, sAlterDb, sCheckpoint, sSetCursorVar, sAlterIndex, sGoto, sLabel
+    sTrigState, sFulltext, sAlterDb, sCheckpoint, sSetCursorVar, sAlterIndex, sGoto, sLabel, sBackup, sRestore
   MergeAct* = object
     matched*, bySource*: bool
     cond*: Expr
@@ -166,7 +166,7 @@ type
     i*: int
     src*: ref string
 
-const Reserved = toHashSet(["ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "BEGIN", "BETWEEN", "BREAK", "BY", "CASE", "CHECK", "CLOSE",
+const Reserved = toHashSet(["BACKUP", "RESTORE", "ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "BEGIN", "BETWEEN", "BREAK", "BY", "CASE", "CHECK", "CLOSE",
   "COMMIT", "CONSTRAINT", "CONTINUE", "CREATE", "CROSS", "DEALLOCATE", "DECLARE", "DEFAULT", "DELETE", "DENY", "DESC", "DISTINCT", "DROP", "ELSE",
   "END", "EXCEPT", "EXEC", "EXECUTE", "EXISTS", "FETCH", "FOR", "FROM", "FULL", "GOTO", "GRANT", "GROUP", "HAVING", "IF", "IN", "INNER",
   "INSERT", "INTERSECT", "INTO", "IS", "JOIN", "LEFT", "LIKE", "MERGE", "NOT", "NULL", "OF", "ON", "OPEN", "OPTION", "OR", "ORDER", "OUTER",
@@ -174,7 +174,7 @@ const Reserved = toHashSet(["ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "B
   "TRUNCATE", "UNION", "UNIQUE", "UPDATE", "USE", "VALUES", "VIEW", "WAITFOR", "WHEN", "WHERE", "WHILE", "WITH", "TRAN", "TRANSACTION", "PROCEDURE", "PROC", "THROW", "OUTPUT", "COLLATE", "GO"])
 const StmtStart = toHashSet(["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "DECLARE", "SET", "IF", "WHILE", "BREAK", "CONTINUE", "RETURN",
   "BEGIN", "END", "THROW", "RAISERROR", "PRINT", "EXEC", "EXECUTE", "COMMIT", "ROLLBACK", "SAVE", "WAITFOR", "USE", "CREATE", "ALTER", "DROP", "OPEN",
-  "FETCH", "CLOSE", "DEALLOCATE", "GRANT", "DENY", "REVOKE", "ELSE", "GOTO"])
+  "FETCH", "CLOSE", "DEALLOCATE", "GRANT", "DENY", "REVOKE", "ELSE", "GOTO", "BACKUP", "RESTORE"])
 
 proc tokenize*(src: string): seq[Tok] =
   var i = 0
@@ -1533,7 +1533,33 @@ proc stmt*(p: var Parser): Stmt =
   of "CLOSE": inc p.i; s.k = sClose; s.s = p.anyIdent.toLowerAscii
   of "DEALLOCATE": inc p.i; s.k = sDealloc; s.s = p.anyIdent.toLowerAscii
   of "CHECKPOINT": inc p.i; s.k = sCheckpoint
-  of "GRANT", "DENY", "REVOKE", "DBCC", "BACKUP", "RESTORE", "RECONFIGURE", "KILL", "BULK": s.k = sIgnore; s.s2 = t.u; s.s = p.skipStmt
+  of "BACKUP", "RESTORE":
+    # s2 : genre ; s ou e : base ; es : emplacements ; sets : options
+    inc p.i
+    let res = t.u == "RESTORE"
+    s.k = (if res: sRestore else: sBackup)
+    s.s2 = p.anyIdent.toUpperAscii
+    if s.s2 in ["DATABASE", "LOG", "CERTIFICATE"]:
+      if p.tk.k == tkVar: s.e = p.primary else: s.s = p.anyIdent
+    if p.acc(if res: "FROM" else: "TO"):
+      while true:
+        if not (p.acc("DISK") or p.acc("URL")): p.fail
+        p.need("="); s.es.add p.primary
+        if not p.acc(","): break
+    if p.acc("WITH"):
+      while true:
+        var it = SelItem(alias: p.anyIdent.toUpperAscii)
+        if it.alias == "MOVE": (discard p.primary; p.need("TO"); discard p.primary)
+        elif p.acc("="): it.e = p.primary
+        elif p.isK("("):
+          var d = 0
+          while true:
+            if p.isK("("): inc d elif p.isK(")"): dec d elif p.tk.k == tkEof: p.fail
+            inc p.i
+            if d == 0: break
+        s.sets.add it
+        if not p.acc(","): break
+  of "GRANT", "DENY", "REVOKE", "DBCC", "RECONFIGURE", "KILL", "BULK": s.k = sIgnore; s.s2 = t.u; s.s = p.skipStmt
   else:
     if t.u in Reserved: p.fail
     p.fail

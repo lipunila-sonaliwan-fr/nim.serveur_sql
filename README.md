@@ -245,6 +245,26 @@ Différences avec SQL Server :
 - MERGE verrouille toute la table cible.
 - `FOR SYSTEM_TIME` attend la fin de toute modification en cours sur la table.
 
+## Plusieurs cœurs
+
+- **Sessions simultanées** : les `select`, les variables, les curseurs et le travail dans les tables `#temporaires` de sessions différentes s'exécutent en même temps. Une écriture dans une table permanente passe seule, entre deux groupes de lectures.
+- **Une seule grosse requête** : parcours, filtres, jointures, agrégats exacts, calculs et tris de plus de `seuil_parallele` lignes (20 000) se partagent entre les cœurs libres. L'arbre des volumes indique le nombre de fils.
+- **Même résultat** : lignes, ordre, volumes et erreurs ne dépendent pas du nombre de cœurs. Les sommes de `float`, sensibles à l'ordre des additions, restent sur un seul.
+- **Réglages** : `coeurs` dans `serveur.ini` (`"auto"`, ou un nombre ; `1` : une instruction à la fois), `option (maxdop n)` pour une requête. État : `sys.dm_os_schedulers`, `sys.dm_os_workers`.
+- `kill`, `sp_who`, les connexions et `sp_atlas_verrous` n'attendent plus la fin d'une longue lecture.
+
+## Sauvegarde et recompactage
+
+    backup database Boutique to disk = 'boutique-noel' with init, stats = 10;
+    restore verifyonly from disk = 'boutique-noel';
+    restore database Copie from disk = 'boutique-noel';
+
+- Une sauvegarde est un dossier : un fichier **Parquet** par table, lisible par DuckDB, pandas ou Spark, et `catalogue.parquet` pour tout le reste (index, contraintes, vues, procédures…). Chemins relatifs : clé `dossier_sauvegardes`.
+- Elle se fait serveur en marche et ne contient que des données validées, du même instant. Les écritures dans la base attendent, pas les lectures.
+- `restore` vérifie toutes les sommes de contrôle, puis publie la base d'un coup. `with replace` remplace une base que personne n'utilise ; `with no_checksum` accepte des fichiers modifiés par un autre outil.
+- `restore headeronly` et `restore filelistonly` décrivent une sauvegarde.
+- **Recompactage** de `donnees.sdb` : `bin/serveur --compacter` (serveur arrêté), `exec sp_atlas_compacter` ou `dbcc shrinkdatabase(Base)` (en marche). Sans risque en cas de coupure.
+
 ## Très grosses transactions
 
 Un `UPDATE` ou un `DELETE` peut dépasser de loin la mémoire vive. Rien de ce qu'il produit n'a besoin d'y rester :
@@ -335,11 +355,11 @@ Conseils produits : index manquant (avec le script), filtre non indexable, conve
 
 - **Chiffrement TLS** : mot de passe et données circulent en clair. N'ouvrez pas le port hors d'un réseau de confiance.
 - **Authentification Windows, comptes multiples** : un seul compte, celui de la configuration.
-- **Parallélisme** : une seule instruction s'exécute à la fois, toutes sessions confondues ; une instruction en attente d'un verrou et une boucle cèdent la place. Aucune limite de cœurs n'est imposée, mais un seul cœur travaille.
-- **Réduction du fichier** : l'espace libéré est réutilisé, mais `donnees.sdb` ne rétrécit pas.
+- **Écritures simultanées** : une seule instruction modifie les tables permanentes à la fois. Les lectures des sessions, elles, s'exécutent ensemble (voir « Plusieurs cœurs »).
+- **Sauvegardes** : toujours la base entière ; ni différentielle, ni journal, ni lecture des `.bak` de SQL Server.
 - **Taille d'une table** : 2,1 milliards de lignes au plus.
 - Canaux nommés, mémoire partagée, SQL Browser (nom `serveur\instance`) : utilisez l'adresse et le port.
-- BACKUP/RESTORE (copiez le dossier de données, serveur arrêté), SQL Agent, réplication, serveurs liés, CLR.
+- SQL Agent, réplication, serveurs liés, CLR.
 - CONTAINSTABLE, FREETEXTTABLE, `.modify()`, WHERE CURRENT OF, curseurs côté serveur de l'API, déclencheurs DDL.
 - Plans d'exécution au format de SQL Server Management Studio.
 
@@ -354,6 +374,8 @@ Conseils produits : index manquant (avec le script), filtre non indexable, conve
     python3 tests/debogueur.py               pas à pas, points d'arrêt, pile, évaluation
     python3 tests/console.py                 parcours de la console dans un terminal émulé
     python3 tests/verrous.py                 niveaux d'isolation, verrous, versions, virements simultanés
+    python3 tests/sauvegarde.py              BACKUP, RESTORE, fichiers abîmés, arrêts brutaux, recompactage (DuckDB conseillé)
+    python3 tests/multicoeur.py              1 et 4 fils comparés, lectures et écritures simultanées, KILL
     python3 tests/temporaires.py             tables temporaires par session
     python3 tests/sessions.py                débordements sur disque dans six sessions
     python3 tests/pannes_concurrentes.py 25  arrêts brutaux pendant des transactions simultanées

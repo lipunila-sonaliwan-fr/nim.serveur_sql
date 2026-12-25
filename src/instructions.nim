@@ -14,9 +14,9 @@ type TCtx = ref object
 proc logged(t: Tbl): bool = not (t.isTemp or t.isVar)
 proc undoTo*(s: Sess, pos: int, garde = false) =
   ## garde : ROLLBACK ; les variables table conservent leur contenu
-  let sp0 = pool.souple
-  pool.souple = true                 # annuler doit réussir, même disque plein
-  defer: pool.souple = sp0
+  let sp0 = souple
+  souple = true                 # annuler doit réussir, même disque plein
+  defer: souple = sp0
   while s.undo.len > pos:
     let u = s.undo.pop
     if garde and u.t != nil and u.t.isVar: continue
@@ -56,20 +56,30 @@ proc walValide(s: Sess) =
     writeWal(b)
   s.walFin
 proc beginTran*(s: Sess) =
-  if s.tran == 0: (inc srv.activeTx; s.tranIso = s.isolation)
+  if s.tran == 0 and s.inExpr == 0:      # un RESTORE ou un recompactage attend la fin des transactions : on ne lui en ajoute pas
+    while portail != 0 and portail != s.id and s.inStmt == 0:
+      s.dormir(2)
+      if s.cancelReq: break
+  if s.tran == 0: (atomicInc srv.activeTx; s.tranIso = s.isolation; s.ddl = false)
   inc s.tran
 proc rollbackAll*(s: Sess) =
+  if mode == mPartage:
+    exclusif: s.rollbackAll
+    return
   s.undoTo(0, true)
   s.undo.clear; s.walFin; s.saves.clear
-  if s.tran > 0: dec srv.activeTx
+  if s.tran > 0: atomicDec srv.activeTx
   s.tran = 0; s.doomed = false
   s.unlock
   autoCkpt()
 proc commitAll*(s: Sess) =
+  if mode == mPartage:
+    exclusif: s.commitAll
+    return
   try: s.walValide
   except SqlErr as e: (s.rollbackAll; raise e)
   s.undo.clear; s.saves.clear
-  if s.tran > 0: dec srv.activeTx
+  if s.tran > 0: atomicDec srv.activeTx
   s.tran = 0; s.doomed = false
   s.unlock(true)
   autoCkpt()
@@ -81,14 +91,14 @@ template atomic*(s: Sess, body: untyped) =
   var okk = false
   let solo = s.tran == 0
   inc s.inStmt
-  if solo: inc srv.activeTx          # aucun point de contrôle au milieu d'une instruction
+  if solo: atomicInc srv.activeTx          # aucun point de contrôle au milieu d'une instruction
   try:
     body
     if auto and s.tran == 0: s.walValide
     okk = true
   finally:
     dec s.inStmt
-    if solo: dec srv.activeTx
+    if solo: atomicDec srv.activeTx
     if not okk:
       if s.undo.len >= u0: (s.undoTo(u0); (if auto and s.tran == 0: s.walFin else: s.walCoupe(w0)))
       if auto and s.tran == 0: (s.undo.clear; s.unlock; autoCkpt())
@@ -343,7 +353,7 @@ proc insertRows(s: Sess, t: Tbl, cols: seq[int], types: seq[SqlType], rows: Rows
         v[i] = convertTo(iv(t.lastId), ty(tBig), x.typ)
       elif x.gen == "START": v[i] = convertTo(now, ty(tDateTime2, 0, 0, 7), x.typ)
       elif x.gen == "END": v[i] = dtv(mkTicks(9999, 12, 31, 23, 59, 59, 9999999))
-      elif x.typ.id == tTimestamp: (inc srv.clock; v[i] = convertTo(iv(srv.clock), ty(tBig), ty(tTimestamp, 8)))
+      elif x.typ.id == tTimestamp: (v[i] = convertTo(iv(atomicAddFetch(addr srv.clock, 1, ATOMIC_RELAXED)), ty(tBig), ty(tTimestamp, 8)))
       elif tc.defs[i] != nil: v[i] = coerce(t, i, tc.defs[i](tc.c), x.typ)
       else: discard coerce(t, i, Null, x.typ)
     if idc >= 0:
@@ -433,7 +443,7 @@ proc updateRows(s: Sess, t: Tbl, ids: seq[int32], cols: seq[int], vals: Rows, ty
     tc.c.cur[0] = addr tc.row
     for (i, f) in tc.comp: tc.row[i] = f(tc.c)
     for i, x in t.cols: (if x.gen == "START": tc.row[i] = convertTo(now, ty(tDateTime2, 0, 0, 7), x.typ))
-    if ts >= 0: (inc srv.clock; tc.row[ts] = convertTo(iv(srv.clock), ty(tBig), ty(tTimestamp, 8)))
+    if ts >= 0: (tc.row[ts] = convertTo(iv(atomicAddFetch(addr srv.clock, 1, ATOMIC_RELAXED)), ty(tBig), ty(tTimestamp, 8)))
     if tc.checks.len > 0: s.checkRow(t, tc, "UPDATE")
     var nv: Row
     for i in all: nv.add tc.row[i]
@@ -903,12 +913,14 @@ proc addObj(s: Sess, db: Db, o: Obj) =
   let k = okey(o.schema, o.name)
   let old = db.objs.getOrDefault(k)
   let d = db
+  if d.name != "tempdb": s.ddl = true
   db.objs[k] = o
   s.undo.add Undo(k: uProc, p: proc() = (if old == nil: d.objs.del k else: d.objs[k] = old))
   if d.name != "tempdb": s.wal.wObj(d, o)
 proc delObj(s: Sess, db: Db, k: string) =
   let old = db.objs[k]
   let d = db
+  if d.name != "tempdb": s.ddl = true
   db.objs.del k
   s.undo.add Undo(k: uProc, p: proc() = d.objs[k] = old)
   if d.name != "tempdb": s.wal.add 'o'; s.wal.wS d.name; s.wal.wS k
@@ -925,7 +937,7 @@ proc schemaOk(s: Sess, db: Db, n: string): string =
   if n == "": return "dbo"
   for x in db.schemas: (if ciEq(x, n): return x)
   raise err(2760, "The specified schema name \"" & n & "\" either does not exist or you do not have permission to use it.")
-proc sfx(s: string): string = s & "__" & toHex(rand(0x7fffffff), 8)
+proc sfx(s: string): string = s & "__" & toHex(alea().rand(0x7fffffff), 8)
 proc addIndex(s: Sess, t: Tbl, c: Constr) =
   let x = Index(name: c.name, id: 0)
   x.pk = c.kind == "PK"; x.uq = c.kind == "UQ" and c.name != "" and not c.noncl or c.kind == "UQ"
@@ -1439,7 +1451,9 @@ proc callProc*(s: Sess, name: seq[string], args: seq[Arg]): int =
     let db = s.db
     s.db = r.db
     try: return s.runProc(o, args) finally: s.db = db
-  let r = s.sysProc(nm, args)
+  let r = (if nm in Constats: (block:
+    arreter()                           # l'état des autres sessions est lu monde arrêté
+    try: s.sysProc(nm, args) finally: repartir()) else: s.sysProc(nm, args))
   if r == low(int): raise err(2812, "Could not find stored procedure '" & name.join(".") & "'.", 16, 62)
   r
 
@@ -1497,6 +1511,15 @@ proc handleErr(s: Sess, e: SqlErr, st: Stmt) =
 proc run1(s: Sess, st: Stmt): Flow =
   s.lineNo = st.line
   s.ceder
+  # partagée : avec les lectures des autres sessions ; sinon seule. Rien ne change au milieu d'une requête.
+  let avant = mode
+  if s.inExpr == 0:
+    if s.partageable(st): (if mode == mExclusif: descendre())
+    elif mode == mPartage: monter()
+  inc s.enInstr
+  defer:
+    dec s.enInstr
+    if s.enInstr > 0 and avant == mExclusif and mode == mPartage: monter()
   let ts0 = s.stTs
   s.stTs = srv.cts
   defer: (s.endStmt; s.stTs = ts0)
@@ -1779,7 +1802,7 @@ proc runOne(s: Sess, st: Stmt): Flow =
     while (getMonoTime() - t0).inMilliseconds < ms:
       if s.poll != nil and s.poll(): s.cancel = true; raise err(0, "Annulé par le client", 11)
       if s.cancelReq: s.arret
-      release(big); sleep(min(10, max(1, int(ms - (getMonoTime() - t0).inMilliseconds)))); s.prendre
+      s.dormir(min(10, max(1, int(ms - (getMonoTime() - t0).inMilliseconds))))
   of sUse:
     let d = findDb(st.s)
     if d == nil: raise err(911, "Database '" & st.s & "' does not exist. Make sure that the name is entered correctly.")
@@ -1952,21 +1975,27 @@ proc runOne(s: Sess, st: Stmt): Flow =
         for c in st.cols: (let i = t.colIdx(c); (if i < 0: raise err(1911, "Column name '" & c & "' does not exist in the target table or view.")); t.ftCols.add lc(t.cols[i].name))
       s.logTable(s.resolve(st.name).db, s.findObj(st.name))
   of sCheckpoint: checkpoint()
+  of sBackup: s.doBackup(st)
+  of sRestore: s.doRestore(st)
   of sIgnore:
-    if st.s2 in ["BACKUP", "RESTORE"]:
-      raise err(3013, "BACKUP et RESTORE ne sont pas pris en charge : copiez le dossier de données, serveur arrêté.")
     if st.s2 == "KILL":
       let id = (try: parseInt(strutils.splitWhitespace(st.s)[^1].strip(chars = {';'})) except CatchableError: raise err(102, "Incorrect syntax near 'KILL'.", 15))
       if id == s.id: raise err(6104, "Cannot use KILL to kill your own process.")
-      for x in sessions:
-        if x.id == id and x.tuer != nil:
-          if x.status == "sleeping":    # inactive : sa transaction est annulée tout de suite, sans attendre son client
-            pool.space = x.space
-            try: (if x.tran > 0: x.rollbackAll) finally: pool.space = s.space
-            x.unlock
-          x.cancelReq = true            # active : elle s'arrête au prochain contrôle, puis se ferme
-          x.tuer()
-          return
+      var x: Sess
+      arreter()                         # les autres sessions sont à l'arrêt : leur état peut être lu
+      for y in sessions: (if y.id == id and y.tuer != nil: x = y)
+      let repos = x != nil and x.status == "sleeping"
+      repartir()
+      if x != nil:
+        if repos:                       # inactive : sa transaction est annulée tout de suite, sans attendre son client
+          exclusif:
+            if x.status == "sleeping":
+              espace = x.space
+              try: (if x.tran > 0: x.rollbackAll) finally: espace = s.space
+              x.unlock
+        x.cancelReq = true              # active : elle s'arrête au prochain contrôle, puis se ferme
+        if x.tuer != nil: x.tuer()
+        return
       raise err(6106, "Process ID " & $id & " is not an active process ID.")
     if st.s2 == "DBCC":
       let u = strutils.splitWhitespace(st.s.toUpperAscii.replace("(", " ("))[1 .. ^1].join(" ")
@@ -1992,6 +2021,9 @@ proc runOne(s: Sess, st: Stmt): Flow =
             except SqlErr as e: ko("index '" & x.name & "': " & e.msg)
         s.sink.info(8989, 1, 0, "CHECKDB found 0 allocation errors and " & $bad & " consistency errors in database '" & s.db.name & "' (" & $nt & " tables, " & $nr & " rows).", st.line, "")
         s.sink.done(-1, 0); return
+      if u.startsWith("SHRINKDATABASE") or u.startsWith("SHRINKFILE"):
+        # un seul fichier pour toutes les bases : les deux font la même chose
+        s.compacter(st, court = "TRUNCATEONLY" in u); return
       if u.startsWith("DROPCLEANBUFFERS"):
         checkpoint(); dropClean()
         s.sink.info(2528, 1, 0, "DBCC execution completed. If DBCC printed error messages, contact your system administrator.", st.line, ""); return
@@ -2008,7 +2040,8 @@ proc dropGlobals(s: Sess) =
   let d = srv.dbs["tempdb"]
   var ks: seq[string]
   for k, o in d.objs: (if o.k == oTable and o.tbl.glob and o.tbl.maker == s.id: ks.add k)
-  for k in ks: d.objs.del k
+  if ks.len > 0:
+    exclusif: (for k in ks: d.objs.del k)
 proc closeSess*(s: Sess) =
   if s.tran > 0: s.rollbackAll
   s.unlock
@@ -2026,7 +2059,7 @@ proc resetSess*(s: Sess) =
 proc guarded*(s: Sess, body: proc()): bool =
   ## exécute un lot ; renvoie false si une erreur l'a interrompu
   tryDepth = 0
-  pool.space = s.space
+  espace = s.space
   s.errs = @[]; s.cancel = false; s.halted = false; s.cancelReq = false; s.status = "running"
   s.ioLog.clear
   if s.statsOn: s.root = StatNode(op: "Lot", key: "root", execs: 1); s.node = s.root

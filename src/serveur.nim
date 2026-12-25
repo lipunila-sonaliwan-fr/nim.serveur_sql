@@ -29,18 +29,18 @@ when defined(posix):
   let SC_PHYS {.importc: "_SC_PHYS_PAGES", header: "<unistd.h>", nodecl.}: cint
 
 when defined(linux):
-  # Un seul moteur travaille à la fois : une réserve de mémoire par connexion ne ferait que la disperser.
+  # Une réserve de mémoire par connexion la disperserait ; une seule ferait attendre les cœurs les uns derrière les autres.
   {.emit: """/*INCLUDESECTION*/
 #include <malloc.h>
 """.}
-  proc uneReserve() =
+  proc reserves(n: cint) =
     {.emit: """
 #ifdef __GLIBC__
-    mallopt(M_ARENA_MAX, 1);
+    mallopt(M_ARENA_MAX, `n`);
 #endif
 """.}
 else:
-  proc uneReserve() = discard
+  proc reserves(n: cint) = discard
 
 proc readText(f: string): string =
   result = readFile(f)
@@ -52,10 +52,10 @@ proc runScript(f: string, db: string, quiet: bool): int =
   s.user = srv.cfg.user; s.app = "script"; s.host = "local"
   sessions.add s
   if db != "": s.db = findDb(db)
-  acquire(big)
+  prendreMoteur()
   for b in splitGo(readText(f)): s.runBatch(b)
   s.closeSess
-  release(big)
+  rendreMoteur()
   k.err
 
 proc physMb(): int =
@@ -89,7 +89,7 @@ proc main() =
   var ini = "serveur.ini"
   var scripts: seq[string]
   var db = ""
-  var only, quiet = false
+  var only, quiet, compacte = false
   var ov: seq[(string, string)]
   var i = 1
   while i <= paramCount():
@@ -100,6 +100,7 @@ proc main() =
     of "--base": inc i; db = paramStr(i)
     of "--sans-serveur": only = true
     of "--silencieux": quiet = true
+    of "--compacter": (only = true; compacte = true)
     of "--licence", "--license": (echo Licence; quit 0)
     of "--sources":
       inc i
@@ -108,7 +109,7 @@ proc main() =
       except CatchableError as e: quit "Erreur : " & e.msg, 1
       quit 0
     of "--aide", "-h", "--help":
-      echo "serveur [--config serveur.ini] [--script f.sql]... [--base nom] [--sans-serveur] [--silencieux] [--cle=valeur]... [--licence] [--sources DOSSIER]"
+      echo "serveur [--config serveur.ini] [--script f.sql]... [--base nom] [--sans-serveur] [--silencieux] [--compacter] [--cle=valeur]... [--licence] [--sources DOSSIER]"
       return
     else:
       if a.startsWith("--") and '=' in a: (let p = a[2 .. ^1].split('=', 1); ov.add (p[0], p[1]))
@@ -127,12 +128,23 @@ proc main() =
   if cfg.password == "" and not only: quit "Aucun mot de passe : définissez mot_de_passe dans " & ini & " ou --mot_de_passe=...", 2
   if cfg.dir == "memoire": cfg.dir = ""
   let l = newSocket()
+  if compacte and not dirExists(cfg.dir) and cfg.dir != "": quit "Dossier de données absent : " & cfg.dir, 2
   if not only:
     l.setSockOpt(OptReuseAddr, true)
     l.bindAddr(Port(cfg.port), cfg.host)
-  uneReserve()
+  coeursMax = (let v = g("coeurs", "auto").strip.toLowerAscii; clamp((if v in ["auto", "", "0"]: coeursMachine() else: parseInt(v)), 1, 256))
+  cfg.sauveDir = g("dossier_sauvegardes", "sauvegardes")
+  cfg.seuilPar = max(1, parseInt(g("seuil_parallele", "20000")))
+  reserves(cint(if coeursMax == 1: 1 else: 2 * coeursMax))
   when defined(posix): signal(SIGPIPE, SIG_IGN)      # un client qui coupe ne doit pas arrêter le serveur
   startStorage(cfg)
+  if compacte:
+    if cfg.dir == "": quit "Rien à recompacter : les données sont en mémoire seule.", 2
+    proc mo(n: int): string = formatFloat(n * 8 / 1024, ffDecimal, 1) & " Mo"
+    prendreMoteur()
+    let b = try: recompacter(proc() = discard) except SqlErr as e: quit("Recompactage interrompu, données intactes : " & e.msg, 1)
+    rendreMoteur()
+    echo "donnees.sdb : ", mo(b.avant), " -> ", mo(b.apres), " (", b.mortes, " lignes mortes retirées, ", b.index, " index refaits, ", b.morceaux, " morceaux déplacés)"
   var bad = 0
   for f in scripts: bad += runScript(f, db, quiet)
   if scripts.len > 0 and quiet: echo "Scripts exécutés, ", bad, " erreur(s)"
@@ -140,6 +152,7 @@ proc main() =
   l.listen
   echo Titre, "sonaliwan - compatible TDS, version annoncée ", cfg.version
   echo "- écoute sur ", cfg.host, ":", cfg.port
+  echo "- cœurs employés : ", coeursMax, " sur ", coeursMachine()
   echo "- répertoire des données : ", (if cfg.dir == "": "aucun, mémoire seule" else: absolutePath(cfg.dir))
   if cfg.host notin ["127.0.0.1", "localhost", "::1"]: echo "ATTENTION : écoute réseau sans chiffrement TLS ; mots de passe et données circulent en clair."
   while true:

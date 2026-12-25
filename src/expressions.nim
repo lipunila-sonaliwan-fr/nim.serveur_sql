@@ -31,21 +31,61 @@ proc common*(a, b: SqlType): SqlType =
 proc cls(t: Tid): int =
   if t == tNull: 0 elif t in Nums: 1 elif t in Strs: 2 elif t == tGuid: 5 elif t in Bins: 3 elif t in Dates: 4 else: 6
 
+type Oper = object
+  ## opérande lu sans copie quand c'est une colonne, une constante ou une variable : ni allocation, ni compteur de
+  ## références partagé entre les cœurs
+  k: uint8                      ## 0 : à calculer ; 1 : colonne ; 2 : constante ; 3 : variable
+  l, i: int
+  f: Fn
+  v: Value
+  b: VarBox
+proc oper(a: CE): Oper =
+  result = Oper(f: a.f, v: Null)
+  if a.col > 0: (result.k = 1; result.l = a.niv; result.i = a.col - 1)
+  elif a.bx != nil: (result.k = 3; result.b = a.bx)
+  elif a.konst:
+    try: (result.v = a.f(nil); result.k = 2)
+    except SqlErr, NilAccessDefect: discard      # l'erreur viendra à l'exécution, comme pour toute expression
+proc lire(o: Oper, c: Ctx, t: var Value): ptr Value {.inline.} =
+  case o.k
+  of 1: addr c.cur[o.l][][o.i]
+  of 2: unsafeAddr o.v
+  of 3: addr o.b.v
+  else: (t = o.f(c); addr t)
+type Cles = object
+  ## clés d'un groupe ou d'une jointure, lues sans copie ; valables jusqu'à la ligne suivante
+  o: seq[Oper]
+  t: seq[Value]
+  p: seq[ptr Value]
+proc cles(o: seq[Oper]): Cles = Cles(o: o, t: newSeq[Value](o.len), p: newSeq[ptr Value](o.len))
+proc lire(k: var Cles, c: Ctx): Hash {.inline.} =
+  ## même hachage que hashRow
+  for j in 0 ..< k.o.len:
+    k.p[j] = k.o[j].lire(c, k.t[j])
+    result = result !& hashV(k.p[j][])
+  result = !$result
+proc egales(k: Cles, r: Row): bool {.inline.} =
+  for j in 0 ..< k.p.len: (if not eqV(r[j], k.p[j][]): return false)
+  true
+proc copie(k: Cles): Row =
+  result = newSeqOfCap[Value](k.p.len)
+  for x in k.p: result.add x[]
 proc konstCE(v: Value, t: SqlType): CE = CE(f: (proc(c: Ctx): Value = v), t: t, nullable: v.isNull, konst: true)
 proc castCE*(s: Sess, a: CE, t: SqlType, style = 0, tryIt = false): CE =
   result = CE(t: t, nullable: a.nullable or tryIt, konst: a.konst)
-  let (f, ft) = (a.f, a.t)
+  let (f, ft, oa) = (a.f, a.t, oper(a))
   if a.konst and not tryIt:
     try: return konstCE(convertTo(f(nil), ft, t, style), t)
     except SqlErr, NilAccessDefect: discard
   let nd = s.node
   if tryIt:
     result.f = proc(c: Ctx): Value =
-      try: convertTo(f(c), ft, t, style)
+      var x: Value
+      try: convertTo(oa.lire(c, x)[], ft, t, style)
       except SqlErr: Null
   elif nd != nil and s.statsOn:
-    result.f = proc(c: Ctx): Value = (inc nd.conv; convertTo(f(c), ft, t, style))
-  else: result.f = proc(c: Ctx): Value = convertTo(f(c), ft, t, style)
+    result.f = proc(c: Ctx): Value = (atomicInc nd.conv; var x: Value; convertTo(oa.lire(c, x)[], ft, t, style))
+  else: result.f = proc(c: Ctx): Value = (var x: Value; convertTo(oa.lire(c, x)[], ft, t, style))
 proc same(a, b: SqlType): bool = a.id == b.id and a.len == b.len and a.scale == b.scale and a.prec == b.prec
 proc toT(s: Sess, a: CE, t: SqlType): CE =
   if a.t.id == tNull or same(a.t, t) or t.id in {tNull, tVariant}: (result = a; result.t = t) else: result = s.castCE(a, t)
@@ -124,15 +164,16 @@ proc arith(s: Sess, op: string, a0, b0: CE): CE =
   if op == "+" and (ca == 2 or ca == 0) and (cb == 2 or cb == 0) and (ca == 2 or cb == 2):
     let u = a.t.id in NStrs or b.t.id in NStrs
     let l = if a.t.len < 0 or b.t.len < 0: -1 else: min(a.t.len + b.t.len, (if u: 4000 else: 8000))
-    let (f, g) = (a.f, b.f)
+    let (oa, ob) = (oper(a), oper(b))
     let cut = l > 0 and a.t.len + b.t.len > l
     let noNull = s.concatNullOff
     result = CE(t: ty((if u: tNVarchar else: tVarchar), l), nullable: a.nullable or b.nullable, konst: a.konst and b.konst)
     result.f = proc(c: Ctx): Value =
-      let x = f(c)
-      let y = g(c)
+      var t1, t2: Value
+      let x = oa.lire(c, t1)
+      let y = ob.lire(c, t2)
       if x.kind == vNull or y.kind == vNull:
-        if noNull: return (if x.kind == vNull: (if y.kind == vNull: sv("") else: y) else: x)
+        if noNull: return (if x.kind == vNull: (if y.kind == vNull: sv("") else: y[]) else: x[])
         return Null
       var r = newStringOfCap(x.s[].len + y.s[].len)
       r.add x.s[]; r.add y.s[]
@@ -240,13 +281,18 @@ proc arith(s: Sess, op: string, a0, b0: CE): CE =
     let sc = rt.scale
     let o = op[0]
     let pmax = rt.prec
+    let (oa, ob) = (oper(a), oper(b))
     return CE(t: rt, nullable: nul or op == "/", konst: a.konst and b.konst, f: proc(c: Ctx): Value =
-      let p = f(c)
+      var t1, t2: Value
+      let p = oa.lire(c, t1)
       if p.kind == vNull: return Null
-      let q = g(c)
+      let q = ob.lire(c, t2)
       if q.kind == vNull: return Null
-      let u = if p.kind == vInt: decOf(p.i) else: p.d
-      let v = if q.kind == vInt: decOf(q.i) else: q.d
+      var d1, d2: Dec
+      if p.kind == vInt: d1 = decOf(p.i)
+      if q.kind == vInt: d2 = decOf(q.i)
+      let u {.cursor.} = (if p.kind == vInt: d1 else: p.d)
+      let v {.cursor.} = (if q.kind == vInt: d2 else: q.d)
       let r = case o
         of '+': addDec(u, v)
         of '-': addDec(u, v, true)
@@ -275,19 +321,20 @@ proc unify(s: Sess, a, b: CE, ea, eb: Expr): (CE, CE) =
   if conA: (s.castCE(a, w), b) else: (a, s.castCE(b, w))
 proc cmpCE(s: Sess, op: string, a0, b0: CE, ea: Expr = nil, eb: Expr = nil): CE =
   let (a, b) = s.unify(a0, b0, ea, eb)
-  let (f, g) = (a.f, b.f)
+  let (oa, ob) = (oper(a), oper(b))
   result = CE(t: ty(tBit), nullable: a.nullable or b.nullable, konst: a.konst and b.konst)
   template mk(ii, gen: untyped): Fn =
     (proc(c: Ctx): Value =
-      let x = f(c)
+      var t1, t2: Value
+      let x = oa.lire(c, t1)
       if x.kind == vNull: return Null
-      let y = g(c)
+      let y = ob.lire(c, t2)
       if y.kind == vNull: return Null
       if x.kind == y.kind and x.kind in {vInt, vDT}:
         let p {.inject.} = x.i
         let q {.inject.} = y.i
         return bv(ii)
-      let r {.inject.} = compare(x, y)
+      let r {.inject.} = compare(x[], y[])
       bv(gen))
   result.f = case op
     of "=": mk(p == q, r == 0)
@@ -296,8 +343,8 @@ proc cmpCE(s: Sess, op: string, a0, b0: CE, ea: Expr = nil, eb: Expr = nil): CE 
     of ">": mk(p > q, r > 0)
     of "<=": mk(p <= q, r <= 0)
     of ">=": mk(p >= q, r >= 0)
-    of "<=>": (proc(c: Ctx): Value = bv(eqV(f(c), g(c))))
-    else: (proc(c: Ctx): Value = bv(not eqV(f(c), g(c))))
+    of "<=>": (proc(c: Ctx): Value = (var t1, t2: Value; let x = oa.lire(c, t1); bv(eqV(x[], ob.lire(c, t2)[]))))
+    else: (proc(c: Ctx): Value = (var t1, t2: Value; let x = oa.lire(c, t1); bv(not eqV(x[], ob.lire(c, t2)[]))))
 proc isTrue*(v: Value): bool {.inline.} = v.kind == vInt and v.i != 0
 
 # ---- sous-requêtes, mémorisées selon les valeurs externes utilisées ----
@@ -367,20 +414,20 @@ proc compile*(s: Sess, e: Expr, sc: Scope): CE =
     let k = s.canon(e, sc)
     if k in sc.slots:
       let (i, l) = (sc.slots[k].i, sc.level)
-      return CE(t: sc.slots[k].t, nullable: true, f: proc(c: Ctx): Value = c.cur[l][][i])
+      return CE(t: sc.slots[k].t, nullable: true, niv: l, col: i + 1, f: proc(c: Ctx): Value = c.cur[l][][i])
   case e.k
   of ekLit: return konstCE(e.val, e.typ)
   of ekVar:
     if e.s.startsWith("@@"): return s.compFunc(e, sc)
     let b = s.findVar(e.s)
-    return CE(t: b.t, nullable: true, f: proc(c: Ctx): Value = b.v)
+    return CE(t: b.t, nullable: true, bx: b, f: proc(c: Ctx): Value = b.v)
   of ekCol:
     let r = (if sc == nil: (lvl: -1, idx: -1, c: RCol()) else: sc.resolveCol(e.parts))
     if r.lvl < 0:
       if e.parts.len == 1: raise err(207, "Invalid column name '" & e.parts[0] & "'.")
       raise err(4104, "The multi-part identifier \"" & e.parts.join(".") & "\" could not be bound.")
     let (l, i) = (r.lvl, r.idx)
-    return CE(t: r.c.typ, nullable: r.c.nullable, f: proc(c: Ctx): Value = c.cur[l][][i])
+    return CE(t: r.c.typ, nullable: r.c.nullable, niv: l, col: i + 1, f: proc(c: Ctx): Value = c.cur[l][][i])
   of ekStar: raise err(102, "Incorrect syntax near '*'.", 15)
   of ekSlot: raise err(156, "Incorrect syntax near the keyword 'DEFAULT'.", 15)
   of ekBin:
@@ -411,9 +458,9 @@ proc compile*(s: Sess, e: Expr, sc: Scope): CE =
     let f = s.compile(e.a[0], sc).f
     return CE(t: ty(tBit), nullable: true, f: proc(c: Ctx): Value = (let x = f(c); if x.isNull: Null else: bv(x.i == 0)))
   of ekIsNull:
-    let f = s.compile(e.a[0], sc).f
+    let o = oper(s.compile(e.a[0], sc))
     let n = e.neg
-    return CE(t: ty(tBit), f: proc(c: Ctx): Value = bv((f(c).kind == vNull) != n))
+    return CE(t: ty(tBit), f: proc(c: Ctx): Value = (var t1: Value; bv((o.lire(c, t1).kind == vNull) != n)))
   of ekBetween:
     let x = s.compile(e.a[0], sc)
     let f = s.cmpCE(">=", x, s.compile(e.a[1], sc), e.a[0], e.a[1]).f
@@ -427,14 +474,15 @@ proc compile*(s: Sess, e: Expr, sc: Scope): CE =
       if a.isNull or b.isNull: Null else: bv(not n))
   of ekLike:
     let vs = ty(tNVarchar, -1)
-    let f = s.toT(s.compile(e.a[0], sc), vs).f
-    let g = s.toT(s.compile(e.a[1], sc), vs).f
+    let oa = oper(s.toT(s.compile(e.a[0], sc), vs))
+    let ob = oper(s.toT(s.compile(e.a[1], sc), vs))
     let h = if e.a.len > 2: s.compile(e.a[2], sc).f else: nil
     let n = e.neg
     return CE(t: ty(tBit), nullable: true, f: proc(c: Ctx): Value =
-      let x = f(c)
-      let y = g(c)
-      if x.isNull or y.isNull: return Null
+      var t1, t2: Value
+      let x = oa.lire(c, t1)
+      let y = ob.lire(c, t2)
+      if x[].isNull or y[].isNull: return Null
       var es = Rune(0)
       if h != nil: es = h(c).s[].runeAt(0)
       bv(likeMatch(x.s[], y.s[], es, h != nil) != n))
@@ -479,7 +527,7 @@ proc compile*(s: Sess, e: Expr, sc: Scope): CE =
       if cls(st.id) != cls(xt.id) and cls(st.id) != 0: v = convertTo(v, xt, st)
       if key(@[v]) in r.set: bv(not n) elif r.hasNull: Null else: bv(n))
   of ekExists:
-    e.sel.existe = true
+    if not e.sel.existe: e.sel.existe = true
     let p = s.subPlan(e.sel, sc, false)
     return CE(t: ty(tBit), f: proc(c: Ctx): Value = bv(p(c).rel.rows.len > 0))
   of ekSub:
@@ -772,6 +820,15 @@ proc versionText*(): string =
   ## @@version : le texte choisi dans serveur.ini, sinon celui du produit
   if srv.cfg.texteVersion != "": srv.cfg.texteVersion else: produit("Server", srv.cfg.version)
 
+var aleaRng {.threadvar.}: Rand
+var aleaPret {.threadvar.}: bool
+proc alea(): var Rand =
+  ## générateur propre à chaque fil, amorcé par le système
+  if not aleaPret:
+    var g: array[8, byte]
+    aleaRng = (if urandom(g): initRand(cast[int64](g)) else: initRand())
+    aleaPret = true
+  aleaRng
 proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
   let ses = s
   let n = e.s.toUpperAscii
@@ -1095,7 +1152,7 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
   of "PI": return konstCE(fv(PI), ty(tFloat))
   of "RAND":
     if a.len > 0: (let f = int1(0); return f1(ty(tFloat), f, (var r = initRand(x.i xor 0x5DEECE66D); fv(r.rand(1.0)))))
-    let v = rand(1.0)
+    let v = alea().rand(1.0)
     return CE(t: ty(tFloat), f: proc(c: Ctx): Value = fv(v))
   of "GETDATE", "CURRENT_TIMESTAMP": (let v = dtv(roundDatetime(nowTicks())); return CE(t: ty(tDateTime), f: proc(c: Ctx): Value = v))
   of "GETUTCDATE": (let v = dtv(roundDatetime(nowUtcTicks())); return CE(t: ty(tDateTime), f: proc(c: Ctx): Value = v))
@@ -1180,7 +1237,7 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
   of "NEWID", "NEWSEQUENTIALID":
     return CE(t: ty(tGuid), f: proc(c: Ctx): Value =
       var b = newString(16)
-      for i in 0..15: b[i] = chr(rand(255))
+      for i in 0..15: b[i] = chr(alea().rand(255))
       b[7] = chr((b[7].ord and 0x0f) or 0x40); b[8] = chr((b[8].ord and 0x3f) or 0x80)
       binv(b))
   of "HASHBYTES":

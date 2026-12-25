@@ -6,7 +6,7 @@ import ../src/[valeurs, pages, lignes]
 randomize(7)
 let f = getTempDir() / "essai_tri"
 createDir(f)
-pool.tempDir = f; pool.limit = 3 shl 20; pool.space = newSpace(1)
+pool.tempDir = f; pool.limit = 3 shl 20; espace = newSpace(1)
 for tour in 0 .. 5:
   let n = [500, 1024, 1025, 60_000, 200_000, 90_000][tour]
   let lim = (if tour == 5: 777 else: high(int))
@@ -30,9 +30,9 @@ for tour in 0 .. 5:
   doAssert r[3][0].i == -1 and s2[3][0].i == -2
   s2.setLen 100; s2.edit(99)[0] = iv(5)
   doAssert s2.len == 100 and r[99][0].i != 5 and r.len == min(n, lim)
-  echo n, " lignes, ", runs, " suites, évincés ", pool.evicted, ", écrites ", pool.tWrites, " pages, occupation ", pool.space.work div 1024, " Ko"
-doAssert pool.space.work == 0, $pool.space.work
+  echo n, " lignes, ", runs, " suites, évincés ", pool.evicted, ", écrites ", pool.tWrites, " pages, occupation ", espace.work div 1024, " Ko"
+doAssert espace.work == 0, $espace.work
 doAssert pool.used == 0, $pool.used
-pool.space.close
+espace.close
 doAssert not fileExists(f / "session-1.sdb")
 echo "tri externe : correct"

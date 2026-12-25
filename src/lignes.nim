@@ -3,7 +3,7 @@
 ## Lignes intermédiaires d'une requête : segments de 1 024 lignes, évincés sur disque quand le cache est plein.
 ## Tri externe par fusion et répartition par hachage reposent dessus.
 import std/[algorithm]
-import valeurs, pages
+import valeurs, pages, coeurs
 
 const
   LB = 10
@@ -11,7 +11,6 @@ const
 type
   RSeg = ref object of PagedObj
     rows: seq[Row]
-    pins: int
   RowsObj = object
     sg: seq[RSeg]
     n: int
@@ -22,10 +21,8 @@ type
 proc rowCost*(r: Row): int =
   result = 40 + 16 * r.len
   for v in r: (if v.kind in {vStr, vBin}: result += v.s[].len + 24 elif v.kind == vDec: result += 40)
-proc unpin(g: RSeg) =
-  dec g.pins
-  if g.pins <= 0: g.pinned = false
-proc pin(g: RSeg) = (inc g.pins; g.pinned = true)
+proc unpin(g: RSeg) {.inline.} = atomicDec g.pins
+proc pin(g: RSeg) {.inline.} = atomicInc g.pins
 proc `=destroy`(r: RowsObj) =
   if r.ja >= 0 and r.ja < r.sg.len and r.sg[r.ja] != nil: r.sg[r.ja].unpin
   if r.jb >= 0 and r.jb < r.sg.len and r.sg[r.jb] != nil: r.sg[r.jb].unpin
@@ -59,7 +56,7 @@ method encode*(g: RSeg): string =
     result.wI g.rows[i].len
     for j in 0 ..< g.rows[i].len: result.wT g.rows[i][j]
 method unload*(g: RSeg) = g.rows = @[]
-proc bring(g: RSeg) =
+proc relire(g: RSeg): int =
   var r = Rd(s: g.fetch)
   var b = 0
   let n = r.rI.int
@@ -71,7 +68,9 @@ proc bring(g: RSeg) =
     b += x.rowCost
     rows.add x
   g.rows = rows
-  g.enter(b)
+  b
+proc bring(g: RSeg) =
+  charger(g, LN * 64): g.inscrire(g.relire)
 
 # ---------------------------------------------------------------- conteneur
 proc newRows*(): Rows = Rows(ja: -1, jb: -1)
@@ -87,8 +86,9 @@ proc seg(r: Rows, j: int) =
   if j == r.ja: return
   if j == r.jb: (swap(r.ja, r.jb); return)
   let g = r.sg[j]
-  if not g.loaded: g.bring
-  g.pin; g.hot = true
+  g.pin                       # d'abord épinglé, puis chargé : il ne peut plus repartir
+  if not pret(g): (try: g.bring except SqlErr as e: (g.unpin; raise e))
+  chaud(g)
   if r.jb >= 0 and r.sg[r.jb] != nil: r.sg[r.jb].unpin
   r.jb = r.ja; r.ja = j
 proc at*(r: Rows, i: int): ptr Row {.inline.} =
@@ -131,6 +131,15 @@ proc add*(r: var Rows, x: sink Row) =
     else: r.own(j).rows.add x
   inc r.n
   if k == LN - 1: r.seal(r.sg[^1])
+proc lire*(r: Rows, i: int): Row =
+  ## copie d'une ligne d'un conteneur que d'autres sessions peuvent lire en même temps
+  let g = r.sg[i shr LB]
+  g.pin
+  try:
+    if not pret(g): g.bring
+    chaud(g)
+    result = g.rows[i and (LN - 1)]
+  finally: g.unpin
 iterator items*(r: Rows): lent Row =
   for i in 0 ..< r.len: yield r.at(i)[]
 iterator pairs*(r: Rows): tuple[key: int, val: Row] =
@@ -161,6 +170,47 @@ proc setLen*(r: Rows, k: int) =
   r.sg.setLen last
   r.n = k
   if (k and (LN - 1)) != 0: r.own(last - 1).rows.setLen(k and (LN - 1))
+proc joindre*(r: var Rows, x: Rows) =
+  ## ajoute les lignes de x, qui est consommé ; ses segments pleins passent tels quels si r finit sur un segment plein
+  if x.len == 0: return
+  if r == nil or r.n == 0: (r = x; return)
+  if (r.n and (LN - 1)) == 0:
+    if x.ja >= 0: (x.sg[x.ja].unpin; x.ja = -1)
+    if x.jb >= 0: (x.sg[x.jb].unpin; x.jb = -1)
+    for g in x.sg: r.sg.add g
+    r.n += x.n; r.size += x.size
+    x.sg = @[]; x.n = 0; x.size = 0
+  else: (for i in 0 ..< x.len: r.add x.take(i))
+proc reserver*(n: int): Rows =
+  ## n lignes vides, à remplir par poser puis sceller ; hors du cache d'ici là
+  result = newRows()
+  result.n = n
+  for j in 0 ..< (n + LN - 1) shr LB:
+    let g = RSeg(loaded: true, rows: newSeq[Row](min(LN, n - j shl LB)))
+    g.owner(true)
+    result.sg.add g
+proc poser*(r: Rows, a: int, x: Rows) =
+  ## déplace les lignes de x à partir du rang a ; plusieurs fils peuvent remplir des tranches distinctes
+  for i in 0 ..< x.len: r.sg[(a + i) shr LB].rows[(a + i) and (LN - 1)] = x.take(i)
+proc sceller*(r: Rows, a, b: int) =
+  ## inscrit au cache les segments pleins parmi a ..< b
+  for j in a ..< b:
+    let g = r.sg[j]
+    if g.rows.len < LN: continue
+    var c = 200
+    for x in g.rows: c += x.rowCost
+    atomicInc r.size, c
+    g.dirty = true
+    g.enter(c)
+proc segments*(r: Rows): int = (if r == nil: 0 else: r.sg.len)
+proc jeter*(r: Rows, a, b: int) =
+  ## rend les segments a ..< b, dont plus personne n'a besoin ; à terminer par oublier
+  for j in a ..< b: (if r.sg[j] != nil: (r.drop(j)))
+proc oublier*(r: Rows) = (r.sg = @[]; r.n = 0; r.size = 0; r.ja = -1; r.jb = -1)
+proc epingleRien*(r: Rows) =
+  if r.ja >= 0: (r.sg[r.ja].unpin; r.ja = -1)
+  if r.jb >= 0: (r.sg[r.jb].unpin; r.jb = -1)
+proc seul*(r: Rows): bool = r != nil and isUniqueRef(r)
 proc slice*(r: Rows, a: int): Rows = (for i in a ..< r.len: result.add r.at(i)[])
 converter toRows*(s: sink seq[Row]): Rows =
   result = newRows()
@@ -171,13 +221,15 @@ proc cmpKeys*(a, b: Row, desc: openArray[bool]): int =
   for j in 0 ..< desc.len:
     result = compare(a[j], b[j])
     if result != 0: return (if desc[j]: -result else: result)
-proc sortSeq(rows, keys: var seq[Row], desc: seq[bool], lim: int) =
+type Trieur* = proc(ix: var seq[int32], cmp0: proc(a, b: int32): int)       ## trie des rangs, éventuellement sur plusieurs cœurs
+proc sortSeq(rows, keys: var seq[Row], desc: seq[bool], lim: int, tri: Trieur) =
   var ix = newSeq[int32](rows.len)
   for i in 0 ..< rows.len: ix[i] = i.int32
   let k = addr keys
-  ix.sort(proc(a, b: int32): int =
+  let cmp0 = proc(a, b: int32): int =
     result = cmpKeys(k[][a], k[][b], desc)
-    if result == 0: result = cmp(a, b))
+    if result == 0: result = cmp(a, b)
+  if tri != nil: tri(ix, cmp0) else: ix.sort(cmp0)
   let n = min(lim, rows.len)
   var o, p = newSeqOfCap[Row](n)
   for i in 0 ..< n: (o.add move rows[ix[i]]; p.add move keys[ix[i]])
@@ -206,7 +258,7 @@ proc merge(rs: seq[tuple[r, k: Rows]], desc: seq[bool], lim: int): tuple[r, k: R
     inc pos[q]
     if pos[q] >= rs[q].r.len: (h[0] = h[^1]; h.setLen h.len - 1)
     if h.len > 0: down(0)
-proc sortRows*(rows, keys: var Rows, desc: seq[bool], work: int, lim = high(int)): int {.discardable.} =
+proc sortRows*(rows, keys: var Rows, desc: seq[bool], work: int, lim = high(int), tri: Trieur = nil): int {.discardable.} =
   ## trie rows selon keys (les deux sont réordonnés). work : mémoire de travail, 0 = sans limite.
   ## Renvoie le nombre de suites écrites (0 : tri en mémoire).
   let n = rows.len
@@ -215,7 +267,7 @@ proc sortRows*(rows, keys: var Rows, desc: seq[bool], work: int, lim = high(int)
   var a, b: seq[Row]
   if work == 0 or tot <= work:
     for i in 0 ..< n: (a.add rows.take(i); b.add keys.take(i))
-    sortSeq(a, b, desc, lim)
+    sortSeq(a, b, desc, lim, tri)
     rows = newRows(); keys = newRows()
     for i in 0 ..< a.len: (rows.add move a[i]; keys.add move b[i])
     return
@@ -223,7 +275,7 @@ proc sortRows*(rows, keys: var Rows, desc: seq[bool], work: int, lim = high(int)
   var sz = 0
   proc flush(a, b: var seq[Row]) =
     if a.len == 0: return
-    sortSeq(a, b, desc, lim)
+    sortSeq(a, b, desc, lim, tri)
     var (r, k) = (newRows(), newRows())
     for i in 0 ..< a.len: (r.add move a[i]; k.add move b[i])
     runs.add (r, k)

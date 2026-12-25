@@ -368,7 +368,7 @@ proc parseDT*(txt: string, off: var int): int64 =
   mkTicks(y, m, d, h, mi, sec, frac)
 
 # ---------------------------------------------------------------- texte / collation (insensible à la casse, sensible aux accents)
-proc isAscii(s: string): bool =
+proc isAscii*(s: string): bool =
   for c in s: (if c.ord >= 128: return false)
   true
 proc rtrimLen(s: string): int =
@@ -781,6 +781,14 @@ proc compare*(a, b: Value): int =
   if a.kind == vStr: return compare(convertTo(a, ty(tVarchar, -1), (if b.kind == vInt: ty(tBig) elif b.kind == vDec: ty(tDec, 0, 38, 10) elif b.kind == vBin: ty(tGuid) else: ty(tDateTime2, 0, 0, 7))), b)
   if b.kind == vStr: return -compare(b, a)
   cmp(ord(a.kind), ord(b.kind))
+proc hashTexte(s: string): Hash =
+  ## identique pour deux textes égaux à la casse et aux espaces finaux près ; sans allocation pour l'ASCII
+  var h = 0xcbf29ce484222325'u64
+  template suite(c: char) = h = (h xor c.uint64) * 0x100000001b3'u64
+  if isAscii(s): (for i in 0 ..< rtrimLen(s): suite(toLowerAscii(s[i])))
+  else: (for c in fold(s): suite(c))
+  h = (h xor (h shr 32)) * 0xff51afd7ed558ccd'u64
+  cast[Hash](h xor (h shr 29))
 proc hashV*(v: Value): Hash =
   case v.kind
   of vNull: Hash(7)
@@ -798,7 +806,7 @@ proc hashV*(v: Value): Hash =
       let u = uint64(l[1]) shl 32 or uint64(l[0])
       hash(if r.neg: cast[int64](not u + 1) else: cast[int64](u))
     else: hash(r.toFloat)
-  of vStr: hash(fold(v.s[]))
+  of vStr: hashTexte(v.s[])
   of vBin: hash(v.s[])
 proc hashRow*(r: openArray[Value]): Hash =
   for v in r: result = result !& hashV(v)

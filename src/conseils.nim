@@ -29,7 +29,7 @@ proc treeRel*(s: Sess, root: StatNode): Rel =
     for k, c in n.calls: fn.add k & (if c > 0: " x" & $c else: "")
     r.rows.add @[iv(me), (if par == 0: Null else: iv(par)), iv(lv), sv(repeat("  ", lv) & (if lv > 0: "|-- " else: "") & n.op & (if n.obj != "": " " & n.obj else: "")), sv(n.op), sN(n.obj), sN(n.access), (if n.line > 0: iv(n.line) else: Null), iv(n.execs), iv(n.read), iv(n.kept), iv(n.outp), iv(n.pages), iv(n.conv),
       iv(total(n, proc(x: StatNode): int = x.read)), iv(total(n, proc(x: StatNode): int = x.pages)), iv(total(n, proc(x: StatNode): int = x.conv)),
-      iv(total(n, proc(x: StatNode): int = (if x.access != "": x.kept else: 0))), iv(total(n, proc(x: StatNode): int = (if "Aggregate" in x.op or "Distinct" in x.op: x.read else: 0))), iv(total(n, proc(x: StatNode): int = (if x.op == "Compute Scalar": x.outp else: 0))), iv(total(n, proc(x: StatNode): int = x.phys)), sN(origin(n)), sN(fn.join(", ")), sN(n.detail), ms(n.ns), ms(n.ns - kn)]
+      iv(total(n, proc(x: StatNode): int = (if x.access != "": x.kept else: 0))), iv(total(n, proc(x: StatNode): int = (if "Aggregate" in x.op or "Distinct" in x.op: x.read else: 0))), iv(total(n, proc(x: StatNode): int = (if x.op == "Compute Scalar": x.outp else: 0))), iv(total(n, proc(x: StatNode): int = x.phys)), sN(origin(n)), sN(fn.join(", ")), sN(n.detail & (if n.par > 1: (if n.detail == "": "" else: " ; ") & $n.par & " fils" else: "")), ms(n.ns), ms(n.ns - kn)]
     for k in n.kids: go(k, me, lv + 1)
   go(root, 0, 0)
   r

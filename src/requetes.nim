@@ -314,8 +314,11 @@ proc enCours(s: Sess, q: Select): bool =
   for t in q.frm: (if s.go(t): return true)
   s.enCours(q.l) or s.enCours(q.r)
 proc refreshView*(s: Sess, o: Obj) =
+  if s.stampOf(o.st.sel) == o.stamp: return
+  if mode == mPartage:
+    exclusif: s.refreshView(o)
+    return
   let st = s.stampOf(o.st.sel)
-  if st == o.stamp: return
   let r = s.viewRel(o, initHashSet[string]())
   o.tbl.initData
   for x in r.rows: discard o.tbl.rawAdd(x)
@@ -683,17 +686,32 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
     if ix == nil and eqc.len > 0 and t.live > 32:
       var k = ""
       for e in eqc: k.add $e.c & ","
-      let p = t.probes.getOrDefault(k) + 1
-      t.probes[k] = p
-      if k in t.autoIx or p > 2:
-        if k notin t.autoIx:
-          let a = Index(name: "(index temporaire)", id: -1)
-          for e in eqc: a.keys.add (e.c, false)
-          t.autoIx[k] = a
-        ix = t.autoIx[k]; auto = true; pre = ix.keys.len
+      prendreIndex()
+      try:
+        let p = t.probes.getOrDefault(k) + 1
+        t.probes[k] = p
+        if k in t.autoIx or p > 2:
+          if k notin t.autoIx:
+            let a = Index(name: "(index temporaire)", id: -1)
+            for e in eqc: a.keys.add (e.c, false)
+            t.autoIx[k] = a
+          ix = t.autoIx[k]; auto = true; pre = ix.keys.len
+      finally: rendreIndex()
     var row = newSeq[Value](un.cols.len)
     var read, kept = 0
     let nm = un.map.len
+    # colonnes lues par les prédicats, puis les autres, seulement pour les lignes retenues
+    var tot, tard: seq[int]
+    block:
+      var vus = newSeq[bool](nm)
+      for p in preds:
+        deepExpr(p, proc(x: Expr) =
+          if x.k == ekStar: (for i in 0 ..< nm: vus[i] = true)
+          else:
+            let r = sc.resolveCol(x.parts, strict = false)
+            if r.lvl == level and r.idx >= 0 and r.idx < nm: vus[r.idx] = true)
+      for i in 0 ..< nm: (if vus[i]: tot.add i else: tard.add i)
+    let purs = sures(preds)
     var acc = ""
     var rgLo, rgHi: string
     var hasRg = false
@@ -713,11 +731,13 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
         if not parVisite: discard            # lue plus bas, avec toutes les lignes modifiées
         elif s.visible(t, r, lec.ts, imv) and passe(imv, r): (inc kept; res.rows.add row; (if garde: pris.add r.int32))
       elif not (lec.saute and t.rowBlk(r, s.id, lec.m) != 0):
-        for i in 0 ..< nm: row[i] = t.data[un.map[i]].get(r)
+        for i in tot: row[i] = t.data[un.map[i]].get(r)
         if un.rid: row[nm] = iv(r)
         var ok = true
         for f in fs: (if not f(c).isTrue: (ok = false; break))
-        if ok: inc kept; res.rows.add row
+        if ok:
+          for i in tard: row[i] = t.data[un.map[i]].get(r)
+          inc kept; res.rows.add row
         if ok and suivi or lec.k == lecSerie: pris.add r.int32
     var essais = 0
     while true:
@@ -734,7 +754,7 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
             s.attendre(t, -1, lec.m, proc(): int =
               for r, g in t.chg:
                 if g.who == s.id: continue
-                if g.ix >= 0 and passe(g.im[g.ix], r) or t.alive[r] and passe(t.getRow(r), r): return g.who
+                if g.ix >= 0 and passe(g.im.lire(g.ix), r) or t.alive[r] and passe(t.getRow(r), r): return g.who
               0, lec.presse)
       let speciaux = lec.k == lecVersion and (t.vers.len > 0 or t.anc.len > 0 or (t.chg.len > 0 or t.mass != nil) and t.autres(s.id))
       # le chemin d'accès trouve-t-il encore les lignes modifiées ? Oui si aucune n'a disparu ni changé de clé.
@@ -748,11 +768,63 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
       var imv: Row
       let suivi = garde or t.rl.len > 0 and lec.k == lecValide
       c.cur[level] = addr row
+      let libre = purs and lim == 0 and not speciaux and not suivi and lec.k != lecSerie and not lec.saute
+      proc aPlusieurs(total: int, rangs: ptr seq[int32]): bool =
+        ## parcours réparti sur plusieurs cœurs ; faux : à faire ici, ligne par ligne
+        if not libre: return false
+        if total < 512: return false
+        let dop = s.degre(total)
+        let pas = if rangs == nil: SegRows else: 1024
+        var sorties = newSeq[Rows](nbMorceaux(dop, total, pas))
+        let ps = addr sorties
+        var lues = 0
+        let pl = addr lues
+        let travail = proc(w: Ouvrier, m, a, b: int) =
+          var row = newSeq[Value](un.cols.len)
+          let cc = w.c
+          cc.cur[level] = addr row
+          var o: Rows
+          var lu = 0
+          var seg = -1
+          var tenus: seq[int]             # colonnes dont le segment est épinglé : leurs valeurs sont lues sans copie
+          proc quitter() =
+            for x in tenus: t.data[x].liberer(seg)
+            tenus.setLen 0
+          try:
+            for i in a ..< b:
+              let r = (if rangs == nil: i else: rangs[][i].int)
+              if rangs == nil and not t.alive[r]: continue
+              inc lu
+              w.verifier
+              if (r shr SegBits) != seg:
+                quitter()
+                seg = r shr SegBits
+                for i in tot: (t.data[un.map[i]].epingler(seg); tenus.add un.map[i])
+              for i in tot: t.data[un.map[i]].emprunter(r, row[i])
+              if un.rid: row[nm] = iv(r)
+              var ok = true
+              for f in fs: (if not f(cc).isTrue: (ok = false; break))
+              if ok:
+                if tard.len > 0 and tenus.len == tot.len:       # les autres colonnes ne sont chargées que si une ligne est retenue
+                  for i in tard: (t.data[un.map[i]].epingler(seg); tenus.add un.map[i])
+                for i in tard: t.data[un.map[i]].emprunter(r, row[i])
+                o.add row
+          finally:
+            rendreEmprunts(row)
+            quitter()
+          ps[][m] = o
+          atomicInc pl[], lu
+        let k = s.repartirLignes(c, dop, total, travail, pas)
+        if k == 0: return false
+        res.rows = s.reunir(sorties, k)
+        read = lues; kept = res.rows.len
+        if n != nil: n.par = max(n.par, k)
+        true
       acc = ""
       if ix != nil:
         var nul = false
         for j in 0 ..< pre: (for e in eqc: (if e.c == ix.keys[j].c: (let v = e.f.f(c); (if v.isNull: nul = true); kv.add v; break)))
-        inc ix.seeks
+        atomicInc ix.seeks
         acc = (if auto: "Index temporaire (seek)" elif ix.clustered: "Clustered Index Seek" else: "Index Seek") & (if rng: " (plage)" else: "")
         if triee and pre == 0 and not rng: acc = (if ix.clustered: "Clustered Index Scan" else: "Index Scan")
         if t.onTree(ix):
@@ -792,7 +864,8 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
               for r in ix.tree.scan(x, y): rs.add r
               rgLo = x; rgHi = y; hasRg = true
             if rs.len > 64: rs.sort       # ordre physique : chaque segment n'est chargé qu'une fois
-            for r in rs:
+            if rs.len == 0 or not aPlusieurs(rs.len, addr rs):
+             for r in rs:
               visit(r.int)
               if lim > 0 and kept >= lim: break
         elif not nul:
@@ -804,7 +877,7 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
         if (lo.c >= 0 or hi.c >= 0) and t.live > 200:
           for x in t.ixs: (if not x.column and not x.disabled and x.filter == nil and x.keys.len > 0 and not t.onTree(x) and not x.keys[0].desc and (x.keys[0].c == lo.c or x.keys[0].c == hi.c): rx = x)
         if rx != nil:
-          inc rx.seeks
+          atomicInc rx.seeks
           acc = (if rx.clustered: "Clustered Index Seek (plage)" else: "Index Seek (plage)")
           let k = rx.keys[0].c
           let rows = t.sortedRows(rx)
@@ -829,9 +902,10 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
         else:
           var cs = false
           var cl = false
-          for x in t.ixs: (if x.column: (cs = true; inc x.scans)); (if x.clustered: (cl = true; inc x.scans))
+          for x in t.ixs: (if x.column: (cs = true; atomicInc x.scans)); (if x.clustered: (cl = true; atomicInc x.scans))
           acc = (if cs: "Columnstore Index Scan" elif cl: "Clustered Index Scan" else: "Table Scan")
-          for r in 0 ..< t.alive.len:
+          if not aPlusieurs(t.alive.len, nil):
+           for r in 0 ..< t.alive.len:
             if not t.alive[r]: continue
             visit(r)
             if lim > 0 and kept >= lim: break
@@ -923,19 +997,18 @@ proc hashJoin(s: Sess, l, r: Rel, eq: seq[tuple[a, b: Expr, ns: bool]], rest: se
   if jk in {jRight, jFull}: (for i, k in ks: (if k < l.cols.len: result.cols[i].nullable = true))
   let res = result
   s.stat("join" & label, (if eq.len > 0: "Hash Match" else: "Nested Loops"), label):
-    var fl, fr: seq[Fn]
+    var fl, fr: seq[Oper]
     var ns: seq[bool]
     for e in eq:
       var (x, y) = s.unify(s.compile(e.a, sl), s.compile(e.b, sr), e.a, e.b)
-      fl.add x.f; fr.add y.f; ns.add e.ns
+      fl.add oper(x); fr.add oper(y); ns.add e.ns
     var fx: seq[Fn]
     for e in rest: fx.add s.compile(e, sa).f
     var tmp = newSeq[Value](all.len)
     var tested = 0
     var parts = 0
     let nl = l.cols.len
-    proc emit(x, y: ptr Row): bool =
-      inc tested
+    proc emettre(c: Ctx, tmp: var Row, sortie: var Rows, x, y: ptr Row): bool =
       if fx.len > 0:
         for q in 0 ..< nl: tmp[q] = x[][q]
         for q in nl ..< tmp.len: tmp[q] = y[][q - nl]
@@ -943,29 +1016,33 @@ proc hashJoin(s: Sess, l, r: Rel, eq: seq[tuple[a, b: Expr, ns: bool]], rest: se
         for f in fx: (if not f(c).isTrue: return false)
       var o = newSeqOfCap[Value](ks.len)
       for k in ks: o.add (if k < nl: x[][k] else: y[][k - nl])
-      res.rows.add o
+      sortie.add o
       true
-    proc nullRow(x, y: ptr Row) =
+    proc emit(x, y: ptr Row): bool = (inc tested; emettre(c, tmp, res.rows, x, y))
+    proc seule(sortie: var Rows, x, y: ptr Row) =
       var o = newSeqOfCap[Value](ks.len)
       for k in ks: o.add (if k < nl: (if x != nil: x[][k] else: Null) else: (if y != nil: y[][k - nl] else: Null))
-      res.rows.add o
-    proc keyOf(fs: seq[Fn], k: var Row): bool =
+      sortie.add o
+    proc nullRow(x, y: ptr Row) = seule(res.rows, x, y)
+    let pures = eq.allIt(it.a.sure and it.b.sure) and sures(rest)
+    proc cleOk(k: Cles): bool =
       ## faux si une clé est nulle (aucune égalité possible)
-      result = true
-      for q, f in fs: (k[q] = f(c); (if k[q].isNull and not ns[q]: result = false))
+      for q in 0 ..< k.p.len: (if k.p[q].kind == vNull and not ns[q]: return false)
+      true
     proc hashed(lr, rr: Rows, depth: int) =
       let work = workMem()
       let need = (if jk == jInner: min(lr.bytes + lr.len * 60, rr.bytes + rr.len * 60) else: rr.bytes + rr.len * 60)
       if work > 0 and need > work and depth < 4 and min(lr.len, rr.len) > 0:
         # les deux côtés sont répartis selon le hachage de la clé ; chaque paire se joint ensuite seule
         let np = clamp(need * 3 div (2 * work) + 1, 2, 64)
-        proc split(x: Rows, fs: seq[Fn]): seq[Rows] =
+        proc split(x: Rows, fs: seq[Oper]): seq[Rows] =
           result = newSeq[Rows](np)
-          var k = newSeq[Value](fs.len)
+          var k = cles(fs)
           for i in 0 ..< x.len:
             s.check
             c.cur[level] = x.at(i)
-            let p = (if keyOf(fs, k): int((cast[uint64](hashRow(k)) * 0x9E3779B97F4A7C15'u64 shr (8 + depth * 11)) mod np.uint64) else: 0)
+            let h = k.lire(c)
+            let p = (if cleOk(k): int((cast[uint64](h) * 0x9E3779B97F4A7C15'u64 shr (8 + depth * 11)) mod np.uint64) else: 0)
             result[p].add x.take(i)
         let whole = rr.len
         var (lp, rp) = (split(lr, fl), split(rr, fr))
@@ -983,27 +1060,69 @@ proc hashJoin(s: Sess, l, r: Rel, eq: seq[tuple[a, b: Expr, ns: bool]], rest: se
       var heads = initTable[Hash, int32](max(16, b.len))
       var next = newSeq[int32](b.len)
       var kb = newSeq[Row](b.len)
+      var kc = cles(fb)
       for i in 0 ..< b.len:
         s.check
         c.cur[level] = b.at(i)
-        var k = newSeq[Value](fb.len)
+        let h = kc.lire(c)
         next[i] = -1
-        if not keyOf(fb, k): continue
-        let h = hashRow(k)
-        kb[i] = k
+        if not cleOk(kc): continue
+        kb[i] = kc.copie
         next[i] = heads.getOrDefault(h, -1); heads[h] = i.int32
-      var k = newSeq[Value](fp.len)
-      for i in 0 ..< p.len:
+      var fait = 0
+      let dop = (if pures: s.degre(p.len) else: 1)
+      if dop > 1:
+        var sorties = newSeq[Rows](nbMorceaux(dop, p.len))
+        let (ps, ph, pn, pk, pm) = (addr sorties, addr heads, addr next, addr kb, addr rm)
+        var vus = 0
+        let pv = addr vus
+        var copies = newSeq[seq[Row]](dop)      # petit côté : une copie par fil, sinon tous compteraient les mêmes références
+        let pco = addr copies
+        let petite = b.len <= 4096
+        fait = s.repartirLignes(c, dop, p.len, proc(w: Ouvrier, m, a, z: int) =
+          let (vp, vb) = (p.share, b.share)
+          var k = cles(fp)
+          let mien = addr pco[][w.k]
+          if petite and mien[].len == 0: (for i in 0 ..< b.len: mien[].add vb.at(i)[].clone)
+          var tmp = newSeq[Value](all.len)
+          var o: Rows
+          var essais = 0
+          for i in a ..< z:
+            w.verifier
+            let x = vp.at(i)
+            w.c.cur[level] = x
+            var trouve = false
+            let h = k.lire(w.c)
+            if cleOk(k):
+              var j = ph[].getOrDefault(h, -1)
+              while j >= 0:
+                if k.egales(pk[][j]):
+                  inc essais
+                  let y = (if petite: addr mien[][j] else: vb.at(j.int))
+                  if (if swap: emettre(w.c, tmp, o, y, x) else: emettre(w.c, tmp, o, x, y)):
+                    trouve = true
+                    if pm[].len > 0: pm[][j] = true
+                j = pn[][j]
+            if not trouve and jk in {jLeft, jFull}: seule(o, x, nil)
+          ps[][m] = o
+          atomicInc pv[], essais)
+        if fait > 0:
+          var o = s.reunir(sorties, fait)
+          res.rows.joindre(o)
+          tested += vus
+          if n != nil: n.par = max(n.par, fait)
+        elif rm.len > 0: (for x in rm.mitems: x = false)
+      var k = cles(fp)
+      for i in (if fait > 0: p.len else: 0) ..< p.len:
         s.check
         let x = p.at(i)
         c.cur[level] = x
         var m = false
-        if keyOf(fp, k):
-          var j = heads.getOrDefault(hashRow(k), -1)
+        let h = k.lire(c)
+        if cleOk(k):
+          var j = heads.getOrDefault(h, -1)
           while j >= 0:
-            var ok = true
-            for q in 0 ..< k.len: (if not eqV(k[q], kb[j][q]): (ok = false; break))
-            if ok and (if swap: emit(b.at(j.int), x) else: emit(x, b.at(j.int))):
+            if k.egales(kb[j]) and (if swap: emit(b.at(j.int), x) else: emit(x, b.at(j.int))):
               m = true
               if rm.len > 0: rm[j] = true
             j = next[j]
@@ -1090,7 +1209,7 @@ proc indexJoin(s: Sess, l: Rel, un: Unit, ix: Index, eq: seq[tuple[a, b: Expr, n
     for e in own & rest: fx.add s.compile(e, sa).f
     var tmp = newSeq[Value](all.len)
     var read = 0
-    inc ix.seeks
+    atomicInc ix.seeks
     let garde = lec.k != lecLibre and (lec.m != lkS or lec.tenu)
     var pris: seq[int32]
     var essais = 0
@@ -1108,10 +1227,50 @@ proc indexJoin(s: Sess, l: Rel, un: Unit, ix: Index, eq: seq[tuple[a, b: Expr, n
           for i in 0 ..< l.rows.len: (c.cur[level] = l.rows.at(i); var k: Row; (for f in fk: k.add f(c)); cles.incl key(k))
           proc vise(im: Row): bool = (var k: Row; (for j in 0 ..< fk.len: k.add im[ix.keys[j].c]); key(k) in cles)
           s.attendre(t, -1, lec.m, proc(): int =
-            for r, g in t.chg: (if g.who != s.id and (g.ix >= 0 and vise(g.im[g.ix]) or t.alive[r] and vise(t.getRow(r))): return g.who)
+            for r, g in t.chg: (if g.who != s.id and (g.ix >= 0 and vise(g.im.lire(g.ix)) or t.alive[r] and vise(t.getRow(r))): return g.who)
             0, lec.presse)
       let suivi = garde or t.rl.len > 0 and lec.k == lecValide
-      for i in 0 ..< l.rows.len:
+      var fait = 0
+      let dop = (if not suivi and not lec.saute and eq.allIt(it.a.sure and it.b.sure) and sures(own) and sures(rest): s.degre(l.rows.len) else: 1)
+      if dop > 1:
+        t.build(ix)
+        var sorties = newSeq[Rows](nbMorceaux(dop, l.rows.len))
+        var lues = 0
+        let (ps, pl) = (addr sorties, addr lues)
+        fait = s.repartirLignes(c, dop, l.rows.len, proc(w: Ouvrier, m, a, b: int) =
+          let v = l.rows.share
+          let cc = w.c
+          var tmp = newSeq[Value](all.len)
+          var k = newSeq[Value](fk.len)
+          var o: Rows
+          var lu = 0
+          for i in a ..< b:
+            w.verifier
+            let x = v.at(i)
+            cc.cur[level] = x
+            var nul = false
+            for j in 0 ..< fk.len: (k[j] = fk[j](cc); (if k[j].isNull: nul = true))
+            if nul: continue
+            for q in 0 ..< l.cols.len: tmp[q] = x[][q]
+            for rr in t.seek(ix, k):
+              inc lu
+              for q in 0 ..< un.map.len: tmp[l.cols.len + q] = t.data[un.map[q]].get(rr)
+              if un.rid: tmp[^1] = iv(rr)
+              cc.cur[level] = addr tmp
+              var ok = true
+              for f in fx: (if not f(cc).isTrue: (ok = false; break))
+              if ok:
+                var z = newSeqOfCap[Value](ks.len)
+                for q in ks: z.add tmp[q]
+                o.add move z
+              cc.cur[level] = x
+          ps[][m] = o
+          atomicInc pl[], lu)
+        if fait > 0:
+          res.rows = s.reunir(sorties, fait)
+          read = lues
+          if n != nil: n.par = max(n.par, fait)
+      for i in (if fait > 0: l.rows.len else: 0) ..< l.rows.len:
         s.check
         let x = l.rows.at(i)
         c.cur[level] = x
@@ -1275,7 +1434,24 @@ proc filter(s: Sess, r: Rel, preds: seq[Expr], parent: Scope, level: int, c0: Ct
   s.stat("filter" & label & $(if preds.len > 0: preds[0].pos else: 0), "Filter", label):
     var fs: seq[Fn]
     for p in preds: fs.add s.compile(p, sc).f
-    if s.dry == 0:
+    let dop = (if sures(preds): s.degre(r.rows.len) else: 1)
+    var fait = 0
+    if dop > 1:
+      var sorties = newSeq[Rows](nbMorceaux(dop, r.rows.len))
+      let ps = addr sorties
+      fait = s.repartirLignes(c, dop, r.rows.len, proc(w: Ouvrier, m, a, b: int) =
+        let v = r.rows.share
+        var o: Rows
+        for i in a ..< b:
+          w.verifier
+          let x = v.at(i)
+          w.c.cur[level] = x
+          var ok = true
+          for f in fs: (if not f(w.c).isTrue: (ok = false; break))
+          if ok: o.add x[]
+        ps[][m] = o)
+      if fait > 0: (res.rows = s.reunir(sorties, fait); (if n != nil: n.par = max(n.par, fait)))
+    if s.dry == 0 and fait == 0:
       for i in 0 ..< r.rows.len:
         s.check
         c.cur[level] = r.rows.at(i)
@@ -1296,6 +1472,7 @@ type
     f, f2: float
     d: Dec
     v: Value
+    ou: int                     ## MIN, MAX sur plusieurs cœurs : rang de la ligne retenue
     set: HashSet[VKey]
     strs: seq[tuple[k: Row, s: ref string]]
     ov: Rows                    ## valeurs DISTINCT qui n'ont pas tenu en mémoire
@@ -1303,6 +1480,7 @@ type
     e: Expr
     k: string
     f: Fn
+    o: Oper
     t, rt: SqlType
     ord: seq[Fn]
     sep: string
@@ -1320,7 +1498,8 @@ proc aggType(fn: string, t: SqlType): SqlType =
   of "MIN", "MAX": t
   of "STRING_AGG": (if t.id in NStrs: ty(tNVarchar, (if t.len < 0: -1 else: 4000)) else: ty(tVarchar, (if t.len < 0: -1 else: 8000)))
   else: ty(tFloat)
-var accMem, accLim: int            ## mémoire des ensembles DISTINCT de l'agrégat en cours ; limite 0 = aucune
+var accMem {.threadvar.}: int            ## mémoire des ensembles DISTINCT de l'agrégat en cours
+var accLim {.threadvar.}: int            ## sa limite ; 0 = aucune
 proc accAdd(a: var Acc, d: AggDef, v: Value, c: Ctx, uniq = false) =
   if v.isNull: return
   if d.e.dist and not uniq and d.e.s notin ["MIN", "MAX"]:
@@ -1412,6 +1591,7 @@ proc findWins(e: Expr, acc: var seq[Expr]) =
 proc mkAgg(s: Sess, e: Expr, sc: Scope): AggDef =
   result = AggDef(e: e)
   let star = e.a.len == 0 or e.a[0].k == ekStar
+  var ce0: CE
   if star: result.f = (proc(c: Ctx): Value = iv(1)); result.t = ty(tInt)
   else:
     var ce = s.compile(e.a[0], sc)
@@ -1420,8 +1600,103 @@ proc mkAgg(s: Sess, e: Expr, sc: Scope): AggDef =
       result.sep = s.compile(e.a[1], sc).f(newCtx(s)).s[]
       for o in e.ord: result.ord.add s.compile(o.e, sc).f
     if ce.t.id == tBit and e.s in ["SUM", "AVG"]: raise err(8117, "Operand data type bit is invalid for " & e.s.toLowerAscii & " operator.")
-    result.f = ce.f; result.t = ce.t
+    result.f = ce.f; result.t = ce.t; ce0 = ce
   result.rt = aggType(e.s, result.t)
+  if not star: result.o = oper(ce0) else: result.o = Oper(f: result.f)
+
+proc lecteur(keys: seq[CE], on: seq[bool]): Cles =
+  ## une clé absente de l'ensemble de regroupement en cours vaut NULL
+  var o: seq[Oper]
+  for j, k in keys: o.add (if on[j]: oper(k) else: Oper(k: 2, v: Null))
+  cles(o)
+type Groupes = ref object
+  idx: RIx
+  ks: seq[Row]
+  accs: seq[seq[Acc]]
+  prem: seq[int]              ## rang de la première ligne du groupe
+  mem: int
+proc agregerEnsemble(s: Sess, src: Rows, c: Ctx, level: int, keys: seq[CE], defs: seq[AggDef], on: seq[bool], one: bool, work: int, res: Rel,
+    finir: proc(k: var Row, a: var seq[Acc])): int =
+  ## chaque fil agrège ses morceaux ; les groupes sont ensuite réunis, dans l'ordre de leur première ligne
+  let dop = s.degre(src.len)
+  if dop < 2: return 0
+  var gs = newSeq[Groupes](dop)
+  var sens: seq[int]
+  var ops: seq[Oper]
+  for d in defs:
+    ops.add d.o
+    sens.add (if d.f == nil: 0 elif d.e.s == "MAX": 1 elif d.e.s == "MIN": -1 elif d.e.s notin ["COUNT", "COUNT_BIG"]: 4 elif d.o.k == 0 and (d.e.a.len == 0 or d.e.a[0].k == ekStar): 2 else: 3)
+  let pg = addr gs
+  result = s.repartirLignes(c, dop, src.len, proc(w: Ouvrier, m, a, b: int) =
+    if pg[][w.k] == nil: pg[][w.k] = Groupes(idx: initRIx())
+    let g = pg[][w.k]
+    if one and g.ks.len == 0: (g.ks.add newSeq[Value](keys.len); g.accs.add newSeq[Acc](defs.len); g.prem.add a)
+    let v = src.share
+    let n0 = g.ks.len
+    var kc = lecteur(keys, on)
+    var vt: Value
+    for i in a ..< b:
+      w.verifier
+      w.c.cur[level] = v.at(i)
+      var gi = 0
+      if not one:
+        gi = g.idx.lookup(kc.lire(w.c), q, kc.egales(g.ks[q]))
+        if gi < 0:
+          var k = kc.copie
+          gi = g.ks.len
+          g.mem += k.rowCost + defs.len * sizeof(Acc) + 64
+          g.ks.add move k; g.accs.add newSeq[Acc](defs.len); g.prem.add i
+          if work > 0 and g.mem > work div dop: abandonner()       # trop de groupes : le traitement par partitions s'en charge
+      let ac = addr g.accs[gi]
+      for j in 0 ..< sens.len:
+        let x = addr ac[][j]
+        case sens[j]
+        of 0: discard                         # GROUPING
+        of 1, -1:                             # MAX, MIN : la première des valeurs égales l'emporte
+          let y = ops[j].lire(w.c, vt)
+          if y.kind != vNull:
+            if x.n == 0 or compare(y[], x.v) * sens[j] > 0: (x.v = y[]; x.ou = i)
+            inc x.n
+        of 2: inc x.n                         # COUNT(*)
+        of 3: (if ops[j].lire(w.c, vt).kind != vNull: inc x.n)
+        else: (let d {.cursor.} = defs[j]; x[].accAdd(d, ops[j].lire(w.c, vt)[], w.c))
+    if m < dop and g.ks.len - n0 > (b - a) div 2 and b - a > 256: abandonner()     # presque autant de groupes que de lignes : rien à gagner
+    )
+  if result == 0: return
+  var g: Groupes
+  try:
+    for x in gs:
+      if x == nil: continue
+      if g == nil: (g = x; continue)
+      for i in 0 ..< x.ks.len:
+        var gi = 0
+        if not one:
+          gi = g.idx.lookup(hashRow(x.ks[i]), q, eqRow(g.ks[q], x.ks[i]))
+          if gi < 0:
+            g.ks.add move x.ks[i]; g.accs.add move x.accs[i]; g.prem.add x.prem[i]
+            continue
+        if x.prem[i] < g.prem[gi]: (g.prem[gi] = x.prem[i]; g.ks[gi] = move x.ks[i])
+        for j, d in defs:
+          let (p, y) = (addr g.accs[gi][j], addr x.accs[i][j])
+          if y.n == 0: continue
+          case d.e.s
+          of "MIN", "MAX":
+            let z = (if p.v.isNull: (if d.e.s == "MIN": -1 else: 1) else: compare(y.v, p.v))
+            if (if d.e.s == "MIN": z < 0 else: z > 0) or z == 0 and y.ou < p.ou: (p.v = y.v; p.ou = y.ou)
+          of "CHECKSUM_AGG": p.i = p.i xor y.i
+          of "SUM", "AVG":
+            let r = p.i +% y.i
+            if ((p.i xor r) and (y.i xor r)) < 0: return 0
+            p.i = r
+            if y.d != nil: p.d = (if p.d == nil: y.d else: addDec(p.d, y.d))
+          else: discard
+          p.n += y.n
+  except SqlErr: return 0
+  if g == nil: return 0
+  var ordre = newSeq[int32](g.ks.len)
+  for i in 0 ..< ordre.len: ordre[i] = i.int32
+  ordre.sort(proc(a, b: int32): int = cmp(g.prem[a], g.prem[b]))
+  for i in ordre: finir(g.ks[i], g.accs[i])
 
 proc groupBy(s: Sess, q: Select, r: Rel, aggs: seq[Expr], sc: Scope, c: Ctx, level: int): tuple[r: Rel, sc: Scope] =
   let g = Scope(parent: sc.parent, level: level, grouped: true, base: sc, slots: initTable[string, tuple[i: int, t: SqlType]]())
@@ -1443,6 +1718,9 @@ proc groupBy(s: Sess, q: Select, r: Rel, aggs: seq[Expr], sc: Scope, c: Ctx, lev
   let res = Rel()
   let work = workMem()
   var spilt = 0
+  # sur plusieurs cœurs : seulement les agrégats dont les morceaux se réunissent sans changer le moindre chiffre
+  let fusible = q.group.sures and defs.allIt(not it.e.dist and (it.e.a.len == 1 and it.e.a[0].k == ekStar or it.e.a.sures) and
+    (it.e.s in ["COUNT", "COUNT_BIG", "MIN", "MAX", "CHECKSUM_AGG", "GROUPING", "GROUPING_ID"] or it.e.s in ["SUM", "AVG"] and it.t.id in Ints + Decs))
   s.stat("agg" & $q.pos, (if keys.len == 0: "Stream Aggregate" else: "Hash Match (Aggregate)"), ""):
     var sets = q.groupSets
     if sets.len == 0: sets = @[q.group]
@@ -1451,6 +1729,18 @@ proc groupBy(s: Sess, q: Select, r: Rel, aggs: seq[Expr], sc: Scope, c: Ctx, lev
       for e in st: (let k = kcan.find(s.canon(e, sc)); (if k >= 0: on[k] = true))
       let one = st.len == 0
       let last = st == sets[^1]
+      proc finir(k: var Row, a: var seq[Acc]) =
+        ## valeurs finales d'un groupe
+        var o = move k
+        for j, d in defs:
+          if d.e.s == "GROUPING": o.add iv(int(not on[kcan.find(s.canon(d.e.a[0], sc))]))
+          elif d.e.s == "GROUPING_ID":
+            var m = 0
+            for x in d.e.a: m = m * 2 + int(not on[kcan.find(s.canon(x, sc))])
+            o.add iv(m)
+          else: (a[j].accFlush(d, c); o.add a[j].accEnd(d))
+        a = @[]
+        res.rows.add move o
       proc run(src: Rows, depth: int) =
         ## les groupes nouveaux qui ne tiennent plus en mémoire partent dans des partitions, traitées ensuite
         const NP = 16
@@ -1459,6 +1749,8 @@ proc groupBy(s: Sess, q: Select, r: Rel, aggs: seq[Expr], sc: Scope, c: Ctx, lev
         var accs: seq[seq[Acc]]
         var mem = 0
         var parts: seq[Rows]
+        var kc = lecteur(keys, on)
+        var vt: Value
         let (m0, l0) = (accMem, accLim)
         accMem = 0; accLim = (if one: work else: work div 2)
         if one and depth == 0: ks.add newSeq[Value](keys.len); accs.add newSeq[Acc](defs.len)
@@ -1467,36 +1759,33 @@ proc groupBy(s: Sess, q: Select, r: Rel, aggs: seq[Expr], sc: Scope, c: Ctx, lev
           c.cur[level] = src.at(i)
           var gi = 0
           if not one:
-            var k = newSeq[Value](keys.len)
-            for j in 0 ..< keys.len: (if on[j]: k[j] = keys[j].f(c))
-            let h = hashRow(k)
+            let h = kc.lire(c)
             if work > 0 and mem + accMem > work and depth < 5:
-              gi = idx.find(h, q, eqRow(ks[q], k))
+              gi = idx.find(h, q, kc.egales(ks[q]))
               if gi < 0:
                 if parts.len == 0: (parts = newSeq[Rows](NP); spilt += NP)
                 parts[int((cast[uint64](h) * 0x9E3779B97F4A7C15'u64 shr (7 + depth * 9)) mod NP)].add src.at(i)[]
                 if last or depth > 0: src.done(i)
                 continue
             else:
-              gi = idx.lookup(h, q, eqRow(ks[q], k))
-              if gi < 0: gi = ks.len; mem += k.rowCost + defs.len * sizeof(Acc) + 64; ks.add move k; accs.add newSeq[Acc](defs.len)
-          for j, d in defs: (if d.f != nil: accs[gi][j].accAdd(d, d.f(c), c))
+              gi = idx.lookup(h, q, kc.egales(ks[q]))
+              if gi < 0:
+                var k = kc.copie
+                gi = ks.len; mem += k.rowCost + defs.len * sizeof(Acc) + 64; ks.add move k; accs.add newSeq[Acc](defs.len)
+          let ac = addr accs[gi]
+          for j in 0 ..< defs.len:
+            let d {.cursor.} = defs[j]
+            if d.f != nil: ac[][j].accAdd(d, d.o.lire(c, vt)[], c)
           if last or depth > 0: src.done(i)
-        for gi in 0 ..< ks.len:
-          var o = move ks[gi]
-          for j, d in defs:
-            if d.e.s == "GROUPING": o.add iv(int(not on[kcan.find(s.canon(d.e.a[0], sc))]))
-            elif d.e.s == "GROUPING_ID":
-              var m = 0
-              for x in d.e.a: m = m * 2 + int(not on[kcan.find(s.canon(x, sc))])
-              o.add iv(m)
-            else: (accs[gi][j].accFlush(d, c); o.add accs[gi][j].accEnd(d))
-          accs[gi] = @[]
-          res.rows.add move o
+        for gi in 0 ..< ks.len: finir(ks[gi], accs[gi])
         accMem = m0; accLim = l0
         ks = @[]; accs = @[]; idx = initRIx()
         for p in parts.mitems: (let x = p; p = nil; (if x.len > 0: run(x, depth + 1)))
-      if s.dry == 0: run(r.rows, 0)
+      if s.dry == 0:
+        let k = (if fusible: s.agregerEnsemble(r.rows, c, level, keys, defs, on, one, work, res, finir) else: 0)
+        if k == 0: run(r.rows, 0)
+        elif n != nil: n.par = max(n.par, k)
+        if k > 1 and last: s.liberer(r.rows, k)
     if n != nil:
       n.read += r.rows.len; n.outp += res.rows.len
       var gt, at: seq[string]
@@ -1530,13 +1819,29 @@ proc windows(s: Sess, wins: seq[Expr], r: Rel, sc: Scope, c: Ctx, level: int) =
         for p in ov.part: (fs.add s.compile(p, sc).f; desc.add false)
         for o in ov.ord: (fs.add s.compile(o.e, sc).f; desc.add o.desc)
         keys = newRows()
-        for i in 0 ..< cnt:
+        var fait = 0
+        let dop = (if sures(ov.part) and ov.ord.allIt(it.e.sure): s.degre(cnt) else: 1)
+        if dop > 1:
+          var sorties = newSeq[Rows](nbMorceaux(dop, cnt))
+          let ps = addr sorties
+          fait = s.repartirLignes(c, dop, cnt, proc(w: Ouvrier, m, a, b: int) =
+            let v = r.rows.share
+            var o: Rows
+            for i in a ..< b:
+              w.verifier
+              w.c.cur[level] = v.at(i)
+              var x = newSeqOfCap[Value](nk)
+              for f in fs: x.add f(w.c)
+              o.add move x
+            ps[][m] = o)
+          if fait > 0: (keys = s.reunir(sorties, fait); (if n != nil: n.par = max(n.par, fait)))
+        for i in (if fait > 0: cnt else: 0) ..< cnt:
           s.check
           c.cur[level] = r.rows.at(i)
           var x = newSeqOfCap[Value](nk)
           for f in fs: x.add f(c)
           keys.add x
-        if nk > 0: sortRows(r.rows, keys, desc, workMem())
+        if nk > 0: sortRows(r.rows, keys, desc, workMem(), tri = s.trieur)
         now = gk
       proc eqK(i, j, a, b: int): bool =
         let (x, y) = (keys.at(i), keys.at(j))
@@ -1714,11 +2019,11 @@ proc describe(s: Sess, q: Select, sc: Scope): seq[RCol] =
   try: s.execSelect(q, sc, newCtx(s)).cols
   finally: dec s.dry; s.statsOn = st
 
-proc sortBy(rows, keys: var Rows, ord: seq[OrdItem], lim = high(int)): int {.discardable.} =
+proc sortBy(s: Sess, rows, keys: var Rows, ord: seq[OrdItem], lim = high(int)): int {.discardable.} =
   ## les lignes et leurs clés sont réordonnées ; renvoie le nombre de suites passées par le disque
   var d: seq[bool]
   for o in ord: d.add o.desc
-  sortRows(rows, keys, d, workMem(), lim)
+  sortRows(rows, keys, d, workMem(), lim, s.trieur)
 proc topOf(s: Sess, q: Select, parent: Scope): int =
   ## nombre de lignes utiles après le tri, s'il est connu d'avance
   result = high(int)
@@ -1856,7 +2161,15 @@ proc recursive(s: Sess, d: CteDef, c: Ctx) =
     cur = nx
   d.rel = all
 
+proc maxdop(o: string): int =
+  ## OPTION (MAXDOP n) ; 0 : non précisé
+  let m = strutils.splitWhitespace(o)
+  let i = m.find("MAXDOP")
+  if i >= 0 and i + 1 < m.len: (try: result = max(0, parseInt(m[i + 1])) except ValueError: discard)
 proc execSelect*(s: Sess, q: Select, parent: Scope, c: Ctx, top = false): Rel =
+  let dop0 = s.dop
+  defer: s.dop = dop0
+  if q.options != "" and s.dop == 0: s.dop = maxdop(q.options)
   var parent = parent
   if q.ctes.len > 0:
     let base = Scope(level: lvl(parent), parent: parent)
@@ -1913,7 +2226,7 @@ proc execSelect*(s: Sess, q: Select, parent: Scope, c: Ctx, top = false): Rel =
         else: fs.add s.compile((if o.e.k == ekCol: Expr(k: ekCol, parts: @[o.e.parts[^1]]) else: o.e), sc).f
       var ks: Rows
       for i in 0 ..< res.rows.len: (c.cur[level] = res.rows.at(i); var k: Row; (for f in fs: k.add f(c)); ks.add k)
-      s.stat("sort", "Sort", ""): sortBy(res.rows, ks, q.ord, s.topOf(q, parent))
+      s.stat("sort", "Sort", ""): s.sortBy(res.rows, ks, q.ord, s.topOf(q, parent))
     s.cutRows(q, result, nil, parent)
     return
   let level = lvl(parent) + 1
@@ -2049,7 +2362,7 @@ proc execSelect*(s: Sess, q: Select, parent: Scope, c: Ctx, top = false): Rel =
       for i, o in ords: fo.add (if ordOut[i] >= 0: outs[ordOut[i]].f else: s.compile(o.e, sc).f)
       for i in 0 ..< rel.rows.len: (c.cur[level] = rel.rows.at(i); var k: Row; (for f in fo: k.add f(c)); ks.add k)
       var rr = rel.rows
-      sortBy(rr, ks, ords, s.topOf(q, parent))
+      s.sortBy(rr, ks, ords, s.topOf(q, parent))
       rel = Rel(cols: rel.cols, rows: rr)
     if q.top != nil or q.offset != nil: s.cutRows(q, rel, nil, parent)
     var fs: seq[Fn]
@@ -2087,7 +2400,32 @@ proc execSelect*(s: Sess, q: Select, parent: Scope, c: Ctx, top = false): Rel =
     let nd = s.node
     var simple = true
     for it in items: (if it.e.k notin {ekCol, ekSlot, ekLit}: simple = false)
-    if s.dry == 0:
+    var fait = 0
+    let dop = (if items.allIt(it.e.sure) and ords.allIt(it.e.sure): s.degre(limit) else: 1)
+    if dop > 1:
+      let nb = nbMorceaux(dop, limit)
+      var sorties, cles = newSeq[Rows](nb)
+      let (ps, pc) = (addr sorties, addr cles)
+      fait = s.repartirLignes(c, dop, limit, proc(w: Ouvrier, m, a, b: int) =
+        let v = rel.rows.share
+        var r, k: Rows
+        for i in a ..< b:
+          w.verifier
+          w.c.cur[level] = v.at(i)
+          var o = newSeqOfCap[Value](outs.len)
+          for x in outs: o.add x.f(w.c)
+          if fo.len > 0:
+            var kk = newSeqOfCap[Value](fo.len)
+            for x in fo: kk.add (if x.o >= 0: o[x.o] else: x.f(w.c))
+            k.add move kk
+          r.add move o
+        ps[][m] = r; pc[][m] = k)
+      if fait > 0:
+        s.liberer(rel.rows, fait)
+        res.rows = s.reunir(sorties, fait)
+        if fo.len > 0: ks = s.reunir(cles, fait)
+        if n != nil: n.par = max(n.par, fait)
+    if s.dry == 0 and fait == 0:
       res.rows = newRows()
       for i in 0 ..< limit:
         s.check
@@ -2116,7 +2454,7 @@ proc execSelect*(s: Sess, q: Select, parent: Scope, c: Ctx, top = false): Rel =
       if n != nil: n.read += n0; n.outp += res.rows.len; n.kept += n0 - res.rows.len; (if np > 0: n.detail = $np & " partitions sur disque")
   if ords.len > 0:
     s.stat("sort" & $q.pos, "Sort", ""):
-      let runs = sortBy(res.rows, ks, ords, s.topOf(q, parent))
+      let runs = s.sortBy(res.rows, ks, ords, s.topOf(q, parent))
       if n != nil:
         n.read += res.rows.len; n.outp += res.rows.len
         var pt: seq[string]

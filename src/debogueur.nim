@@ -48,7 +48,7 @@ proc dbgPause(s: Sess, d: Dbg, why: string) =
     if d.req != nil: s.dbgServe(d); continue
     if s.poll != nil and s.poll(): (d.paused = false; s.status = was; s.cancel = true; raise err(0, "Annulé par le client", 11))
     if not sessions.anyIt(it.id == d.ctl): (d.on = false; d.paused = false; break)      # contrôleur parti : on reprend
-    release(big); sleep(2); s.prendre
+    s.dormir(2)
   s.status = was
   if d.stop:
     d.stop = false; d.mode = dRun; s.arret
@@ -140,7 +140,7 @@ proc debugProc(s: Sess, nm: string, a: proc(i: int, n: string): string): int =
     while not q.done:
       if not d.paused or not sessions.anyIt(it == t): raise err(50000, "La session déboguée a repris son exécution.")
       if s.poll != nil and s.poll(): (s.cancel = true; raise err(0, "Annulé par le client", 11))
-      release(big); sleep(1); s.prendre
+      s.dormir(1)
     if q.err != "": raise err(50000, q.err)
     for r in q.rels: s.sendRel(r)
   of "sp_debug_etat":
@@ -150,7 +150,7 @@ proc debugProc(s: Sess, nm: string, a: proc(i: int, n: string): string): int =
     let t0 = getMonoTime()
     while not d.paused and t.status != "sleeping" and (getMonoTime() - t0).inMilliseconds < w:
       if s.poll != nil and s.poll(): break
-      release(big); sleep(2); s.prendre
+      s.dormir(2)
     let r = mkRel("Etat;Motif x;Module x;Ligne i;Position i;Fin i;Profondeur i;Texte x;Erreur x;Transactions i;LignesTouchees B;DernierNumero B;DerniereErreur i;EtatCurseur i")
     let f = t.frame
     let st = f.st

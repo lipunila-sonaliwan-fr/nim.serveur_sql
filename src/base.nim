@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 ## Stockage en colonnes, index, catalogue, journal (WAL), transactions et verrous de table.
-import std/[tables, strutils, hashes, algorithm, os, sets, locks, times]
-import valeurs, analyse, pages, lignes
-export pages
+import std/[tables, strutils, hashes, algorithm, os, sets, times]
+import valeurs, analyse, pages, lignes, coeurs
+export pages, coeurs
 when defined(posix): import std/posix
 when defined(windows): import std/winlean
 
@@ -145,6 +145,8 @@ type
     workKb*: int              ## mémoire d'un tri ou d'une jointure ; 0 = le quart du cache
     tempMb*: int              ## espace temporaire par session ; 0 = sans limite
     tempDirs*: seq[string]
+    sauveDir*: string         ## dossier des sauvegardes, pour un chemin relatif
+    seuilPar*: int            ## lignes à partir desquelles un opérateur se répartit sur plusieurs cœurs
   Server* = ref object
     cfg*: Config
     dbs*: OrderedTable[string, Db]
@@ -168,19 +170,10 @@ type
 
 var
   srv*: Server
-  big*: Lock                    ## verrou global du moteur (une instruction à la fois)
   compileHook*: proc(t: Tbl, e: Expr): proc(r: Row): Value
 
-initLock(big)
-var attente*: int               ## sessions qui attendent le moteur
-proc prendre*() =
-  ## prend le moteur en signalant l'attente, pour qu'une boucle longue cède la place
-  atomicInc attente
-  acquire(big)
-  atomicDec attente
-
 proc lc*(s: string): string {.inline.} = toLowerAscii(s)
-proc newId*(): int = inc srv.nextId; srv.nextId
+proc newId*(): int = atomicInc(srv.nextId)
 
 # ---------------------------------------------------------------- colonnes
 proc colKind(t: SqlType): ColK =
@@ -236,13 +229,13 @@ proc rowKey(t: Tbl, ix: Index, row: int): string =
 proc ixHash(t: Tbl, ix: Index, row: int): Hash =
   for k in ix.keys: result = result !& hashV(t.data[k.c].get(row))
   result = !$result
-proc ixAdd(t: Tbl, ix: Index, row: int) =
-  if not ix.built: return
+proc ixMettre(t: Tbl, ix: Index, row: int) =
   if ix.tree != nil: ix.tree.insert(t.rowKey(ix, row)); return
   let h = t.ixHash(ix, row)
   while ix.next.len <= row: ix.next.add -1
   ix.next[row] = ix.heads.getOrDefault(h, -1)
   ix.heads[h] = row.int32
+proc ixAdd(t: Tbl, ix: Index, row: int) {.inline.} = (if ix.built: t.ixMettre(ix, row))
 proc ixDel(t: Tbl, ix: Index, row: int) =
   if not ix.built: return
   if ix.tree != nil: ix.tree.delete(t.rowKey(ix, row)); return
@@ -254,20 +247,26 @@ proc ixDel(t: Tbl, ix: Index, row: int) =
     while r >= 0:
       if ix.next[r] == row.int32: ix.next[r] = ix.next[row]; break
       r = ix.next[r]
-proc build*(t: Tbl, ix: Index) =
-  if ix.built or ix.column: return
+proc batir(t: Tbl, ix: Index) =
   ix.heads = initTable[Hash, int32](); ix.next = @[]; ix.tree = nil
   if t.onTree(ix):
     var ks = newSeqOfCap[string](t.live)
     for r in 0 ..< t.alive.len: (if t.alive[r]: ks.add t.rowKey(ix, r))
     ix.tree = bulk(t.durable, ks, t.common)
-    ix.built = true
     return
   ix.heads = initTable[Hash, int32](max(16, t.live))
   ix.next = newSeqOfCap[int32](t.alive.len)
-  ix.built = true
   for r in 0 ..< t.alive.len:
-    if t.alive[r]: t.ixAdd(ix, r)
+    if t.alive[r]: t.ixMettre(ix, r)
+proc build*(t: Tbl, ix: Index) =
+  ## construit l'index à sa première utilisation ; un seul fil s'en charge
+  if atomicLoadN(addr ix.built, ATOMIC_ACQUIRE) or ix.column: return
+  prendreIndex()
+  try:
+    if not ix.built:
+      t.batir(ix)
+      atomicStoreN(addr ix.built, true, ATOMIC_RELEASE)
+  finally: rendreIndex()
 proc inTree*(t: Tbl, ix: Index, row: int): bool = (let k = t.rowKey(ix, row); (for r in ix.tree.scan(k, k): return true))
 proc bornes*(t: Tbl, ix: Index, pre: openArray[Value], lo, hi: Value): tuple[ok: bool, a, b: string] =
   ## B+tree : égalité sur les premières colonnes, puis intervalle facultatif sur la suivante (bornes nulles = absentes).
@@ -327,7 +326,10 @@ proc density*(t: Tbl, ix: Index, m: int): float =
     tot += c; inc k
   if k == 0: 1.0 else: tot / k
 proc sortedRows*(t: Tbl, ix: Index): lent seq[int32] =
-  if ix.sver != t.ver or ix.sorted.len == 0:
+  if atomicLoadN(addr ix.sver, ATOMIC_ACQUIRE) != t.ver or ix.sorted.len == 0:
+   prendreIndex()
+   try:
+    if ix.sver == t.ver and ix.sorted.len > 0: return ix.sorted
     ix.sorted = newSeqOfCap[int32](t.live)
     for r in 0 ..< t.alive.len: (if t.alive[r]: ix.sorted.add r.int32)
     var ks: seq[tuple[d: ColData, desc: bool]]
@@ -336,20 +338,21 @@ proc sortedRows*(t: Tbl, ix: Index): lent seq[int32] =
       for k in ks:
         result = compare(k.d.get(a), k.d.get(b))
         if result != 0: return (if k.desc: -result else: result))
-    ix.sver = t.ver
+    atomicStoreN(addr ix.sver, t.ver, ATOMIC_RELEASE)
+   finally: rendreIndex()
   ix.sorted
 
 # ---------------------------------------------------------------- journal
 proc wB(s: var string, b: bool) = s.add (if b: '\1' else: '\0')
 proc rB(r: var Rd): bool = (result = r.s[r.i] == '\1'; inc r.i)
-proc rFlags(r: var Rd, d: Db) =
+proc rFlags*(r: var Rd, d: Db) =
   let b = r.s[r.i].ord; inc r.i
   d.rcsi = (b and 1) != 0; d.snap = (b and 2) != 0
   if b != 0: srv.versions = true
 proc wT(s: var string, t: SqlType) = s.wI ord(t.id); s.wI t.len; s.wI t.prec; s.wI t.scale
 proc rT(r: var Rd): SqlType = (result.id = Tid(r.rI); result.len = r.rI.int; result.prec = r.rI.int; result.scale = r.rI.int)
 proc wL*(s: var string, l: seq[string]) = s.wI l.len; (for x in l: s.wS x)
-proc rL(r: var Rd): seq[string] = (for _ in 1 .. r.rI: result.add r.rS)
+proc rL*(r: var Rd): seq[string] = (for _ in 1 .. r.rI: result.add r.rS)
 proc wE(s: var string, e: Expr) = s.wS (if e == nil: "" else: e.text)
 proc rE(r: var Rd): Expr = (let x = r.rS; if x != "": result = parseExprStr(x))
 
@@ -401,7 +404,7 @@ proc wObj*(s: var string, db: Db, o: Obj) =
   s.wI o.bounds.len; (for b in o.bounds: s.wV b); s.wB o.right; s.wS o.pf
   s.wB(o.tbl != nil and o.k in {oTable, oView, oType})
   if o.tbl != nil and o.k in {oTable, oView, oType}: s.wTbl o.tbl
-proc rObj(r: var Rd): tuple[db: string, o: Obj] =
+proc rObj*(r: var Rd): tuple[db: string, o: Obj] =
   result.db = r.rS
   let o = Obj(id: r.rI.int, k: ObjK(r.rI))
   o.schema = r.rS; o.name = r.rS; o.text = r.rS; o.parent = r.rS; o.disabled = r.rB
@@ -422,13 +425,13 @@ proc initData*(t: Tbl) =
   for c in t.cols: t.data.add t.colFor(c.typ)
   t.alive = Bits(); t.live = 0; inc t.ver
   for x in t.ixs: x.dropIx
-proc memCheck(t: Tbl, v: openArray[Value]) =
+proc memCheck*(t: Tbl, v: openArray[Value]) =
   if t.memOpt:
     var b = 24'i64
     for x in v: b += 16 + (if x.kind in {vStr, vBin}: x.s[].len else: 0)
     if srv.cfg.memOltpMb > 0 and srv.memOltp + b > srv.cfg.memOltpMb.int64 * 1048576:
       raise err(41805, "There is insufficient memory in the resource pool 'default' to run this operation on memory-optimized tables. See 'http://go.microsoft.com/fwlink/?LinkID=614951' for more information.")
-    srv.memOltp += b; t.bytes += b
+    discard atomicAddFetch(addr srv.memOltp, b, ATOMIC_RELAXED); t.bytes += b
 proc rawAdd*(t: Tbl, v: openArray[Value]): int =
   t.memCheck(v)
   for c in 0 ..< t.cols.len: t.data[c].add v[c]
@@ -479,7 +482,7 @@ proc frame(b: string): string =
 const
   WalMagic = "SQLNIM02"         ## version du format du journal
   DbMagic = "SQLNIMDB"
-  DbVersion = 1
+  DbVersion* = 1
 proc vacuum*(t: Tbl) =
   ## retire les lignes mortes ; renumérote les lignes, donc reconstruit les index
   if t.live == t.alive.len: return
@@ -629,8 +632,63 @@ proc checkpoint*() =
     for c in t.data: (for g in c.ch: pf.markLoc g.loc)
     for x in t.ixs: (if x.tree != nil: (for q in x.tree.nodes: pf.markLoc q.loc)))
   pf.freed
+type Bilan* = object
+  avant*, apres*, libres*: int   ## pages du fichier ; pages libres avant
+  mortes*, index*, morceaux*, tours*: int
+proc recompacter*(entre: proc()): Bilan =
+  ## range donnees.sdb et le raccourcit, sur place. Moteur pour soi seul, aucune transaction ouverte.
+  ## Rien n'est écrit par-dessus une page encore citée : les pages de la fin sont recopiées dans les trous du début, puis
+  ## un point de contrôle publie leur nouvelle place. Une coupure à tout moment laisse la base dans son dernier état publié.
+  ## `entre` est appelé entre deux tours, base cohérente : il peut laisser passer les autres sessions.
+  let pf = pool.main
+  if pf == nil: return
+  result.avant = pf.n
+  checkpoint()
+  result.libres = pf.freePages
+  var bilan = addr result
+  eachTbl(proc(t: Tbl) =
+    var refaire: seq[Index]
+    if t.live < t.alive.len:
+      for x in t.ixs: (if x.built and x.tree != nil: refaire.add x)
+      bilan.mortes += t.alive.len - t.live
+      t.vacuum
+    else:
+      for x in t.ixs: (if x.built and x.tree != nil and x.tree.nodes.len > 8 and x.tree.remplissage < 0.7: (refaire.add x; x.dropIx))
+    for x in refaire: (t.build(x); inc bilan.index))
+  defer: pf.groupe = 0
+  checkpoint()
+  var mieux = high(int)
+  var rates = 0
+  for tour in 1 .. 60:
+    let but = pf.n - pf.freePages
+    let fin = pf.derniere + 1
+    if fin <= but + max(2, but div 200): break
+    if fin < mieux: (mieux = fin; rates = 0)
+    else:
+      # les écritures groupées ne trouvent plus de trou à leur taille : on les fait plus petites
+      inc rates
+      if pf.groupe == PageSize and rates > 2: break
+      pf.groupe = (if pf.groupe == 0: 16 * PageSize elif pf.groupe > PageSize: pf.groupe div 4 else: PageSize)
+    inc bilan.tours
+    let s0 = bilan.morceaux
+    proc loin(l: Loc): bool = l.off > 0 and (l.off + l.len + 3) div PageSize >= but
+    eachTbl(proc(t: Tbl) =
+      for c in t.data:
+        for i, g in c.ch:
+          if g.inMain and g.loc.loin: (discard c.get(i shl SegBits); g.dirty = true; inc bilan.morceaux)
+      for x in t.ixs:
+        if x.built and x.tree != nil:
+          for i, q in x.tree.nodes: (if q.inMain and q.loc.loin: (x.tree.charger(i.int32); q.dirty = true; inc bilan.morceaux))
+      for i, l in t.alive.locs: (if l.loin: (t.alive.dirty[i] = true; inc bilan.morceaux)))
+    checkpoint()
+    if bilan.morceaux == s0 and rates > 0: break
+    entre()
+  pf.raccourcir
+  sync(pf.f, srv.cfg.fsync)
+  result.apres = pf.n
 proc autoCkpt*() =
   ## la validation est déjà acquise : un point de contrôle manqué n'est pas une erreur pour le client
+  if mode == mPartage: return            # une instruction partagée n'a rien écrit dans le journal
   if srv.wal == nil or srv.activeTx > 0 or not srv.plein and srv.walSize <= max(srv.cfg.checkpointMb.int64 * 1048576, srv.ckptDes): return
   srv.plein = false
   try: checkpoint()
@@ -826,7 +884,7 @@ else:
 proc startStorage*(cfg: Config) =
   var fresh, old = false
   pool.limit = cfg.bufferMb * 1048576
-  pool.space = nil
+  espace = nil
   pool.shared = newSpace(0)
   srv = Server(cfg: cfg, started: nowTicks(), nextId: 1000, nextSess: 50, cts: 1)
   if cfg.dir != "":

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 # ---- verrous de lignes, d'intervalles et de tables ; versions de lignes ----
-# Une seule session exécute le moteur à la fois. Un verrou sert donc entre deux instructions, ou pendant une
+# Une seule session modifie les données à la fois ; les lectures s'exécutent ensemble (coeurs.nim). Un verrou sert donc entre deux instructions, ou pendant une
 # attente. Principe d'une lecture : on cherche d'abord les conflits, on attend s'il y en a (en rendant le
 # moteur), puis on lit tout d'un trait. Un lecteur n'attend une ligne modifiée par autrui que si son image
 # d'avant ou son image actuelle satisfait ses prédicats.
@@ -26,7 +26,8 @@ type
 
 proc prive*(t: Tbl): bool {.inline.} = t.isVar or t.isTemp and not t.glob     ## table visible d'une seule session
 proc dbOf(t: Tbl): Db =
-  if t.db == nil:
+  if t.db == nil and mode == mPartage: (for d in srv.dbs.values: (for o in d.objs.values: (if o.tbl == t: return d)))
+  elif t.db == nil:
     for d in srv.dbs.values: (for o in d.objs.values: (if o.tbl == t: (t.db = d; return d)))
   t.db
 proc versioned(t: Tbl): bool =
@@ -68,6 +69,9 @@ proc attendre(s: Sess, t: Tbl, row: int, m: LkMode, blk: proc(): int, presse = f
   var b = blk()
   if b == 0: return false
   result = true
+  if mode == mPartage:                 # la file d'attente des verrous est commune
+    exclusif: discard s.attendre(t, row, m, blk, presse)
+    return true
   let t0 = getMonoTime()
   let lim = if presse: 0 else: s.lockTimeout
   let was = s.status
@@ -84,7 +88,7 @@ proc attendre(s: Sess, t: Tbl, row: int, m: LkMode, blk: proc(): int, presse = f
       if lim >= 0 and (getMonoTime() - t0).inMilliseconds >= lim: raise err(1222, "Lock request time out period exceeded.", 16, 51)
       if s.poll != nil and s.poll(): (s.cancel = true; raise err(0, "Annulé par le client", 11))
       if s.cancelReq: s.arret
-      release(big); sleep(2); s.prendre
+      s.dormir(2)
       b = blk()
   finally:
     srv.waits.del s.id
@@ -119,7 +123,7 @@ proc escalade(s: Sess, t: Tbl, m: LkMode) =
     if t.versioned:                    # les images passent dans un ensemble évinçable
       if t.mass == nil: t.mass = images()
       t.mass.who = s.id
-      for r, g in t.chg: (if g.who == s.id: t.mass.put(r, g.ix >= 0, (if g.ix >= 0: g.im[g.ix] else: @[])))
+      for r, g in t.chg: (if g.who == s.id: t.mass.put(r, g.ix >= 0, (if g.ix >= 0: g.im.lire(g.ix) else: @[])))
       t.chg.clear; t.nOld = 0
     else:                              # les images d'avant ne servent plus : la table entière est bloquée
       t.chg.clear; t.nOld = 0; t.noImg = s.id
@@ -203,6 +207,11 @@ proc purge(s: Sess) =
     for r in ks: t.vers.del r
   srv.nVers = n; srv.nextPurge = 2 * n + 1000
 proc unlock(s: Sess, commit = false) =
+  if mode == mPartage:                 # rien à rendre après une instruction partagée, sauf exception
+    if s.tbls.len + s.chgs.len + s.rowLks.len > 0:
+      exclusif: s.unlock(commit)
+    s.snapTs = 0
+    return
   if commit and srv.versions and (s.chgs.len > 0 or s.tbls.len > 0): inc srv.cts
   let utile = commit and srv.versions and s.oldestSnap != high(int64)      # quelqu'un peut-il encore demander l'état d'avant ?
   for (t, r) in s.chgs:
@@ -241,14 +250,15 @@ proc unlock(s: Sess, commit = false) =
 proc endStmt(s: Sess) =
   ## fin d'instruction : les verrous U posés pour chercher des lignes, sans suite, sont rendus
   if s.tmpU.len > 0 and s.inExpr == 0:
-    for (t, r) in s.tmpU:
-      var vide = false
-      t.rl.withValue(r, l):
-        if l.x == s.id.int32 and not l.xm:
-          l.x = 0
-          t.nlk[s.id] = t.nlk.getOrDefault(s.id) - 1
-          vide = l.s.len == 0
-      if vide: t.rl.del r
+    exclusif:
+      for (t, r) in s.tmpU:
+        var vide = false
+        t.rl.withValue(r, l):
+          if l.x == s.id.int32 and not l.xm:
+            l.x = 0
+            t.nlk[s.id] = t.nlk.getOrDefault(s.id) - 1
+            vide = l.s.len == 0
+        if vide: t.rl.del r
     s.tmpU = @[]
   if s.tran == 0 and s.inExpr == 0 and s.inStmt == 0 and s.tbls.len > 0: s.unlock
 
@@ -336,7 +346,7 @@ proc visible(s: Sess, t: Tbl, r: int, ts: int64, img: var Row): bool =
         if q != 0:
           prend(m.im, (if q > 0: q - 1 else: -1))
           break
-  if result: img = (if actuelle: t.getRow(r) else: src[ix])
+  if result: img = (if actuelle: t.getRow(r) else: src.lire(ix))
 proc derniere(t: Tbl, r: int): int64 =
   ## dernière validation connue de la ligne
   t.vers.withValue(r.int32, l): result = l[^1].ts
@@ -354,7 +364,7 @@ proc findStable(s: Sess, t: Tbl, cols: seq[int], v: Row, sauf = -1): seq[int] =
     res = t.findRows(cols, v)
     if t.prive: return 0
     for r in res: (if r != sauf: (let b = t.rowBlk(r, s.id, lkS); (if b != 0: return b)))
-    if t.nOld > 0 and t.autres(s.id): (for r, g in t.chg: (if g.who != s.id and g.ix >= 0 and t.cleEgale(g.im[g.ix], cols, v): return g.who))
+    if t.nOld > 0 and t.autres(s.id): (for r, g in t.chg: (if g.who != s.id and g.ix >= 0 and t.cleEgale(g.im.lire(g.ix), cols, v): return g.who))
     0
   s.attendre(t, -1, lkS, blk)
   res

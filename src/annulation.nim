@@ -10,17 +10,17 @@ type
     cs: seq[seq[int]]
     ps: seq[proc()]             ## annulations de structure, en mémoire
     sp*: TempSpace
-var nSpace: int
+var nSpace: int              ## numéro d'ordre des fichiers temporaires ; incrément atomique
 template dans*(sp: TempSpace, body: untyped) =
   ## les objets temporaires créés par body vont dans cet espace
-  let avant = pool.space
-  pool.space = sp
+  let avant = espace
+  espace = sp
   try: body
-  finally: pool.space = avant
+  finally: espace = avant
 proc ownSpace*(genre: string): TempSpace =
-  inc nSpace
-  result = newSpace(nSpace)
-  if result.path != "": result.path = pool.tempDir / (genre & "-" & $nSpace & ".sdb")
+  let k = atomicInc nSpace
+  result = newSpace(k)
+  if result.path != "": result.path = pool.tempDir / (genre & "-" & $k & ".sdb")
 proc len*(u: UndoLog): int {.inline.} = u.rows.len
 proc add*(u: var UndoLog, x: sink Undo) =
   if u.sp == nil: u.sp = ownSpace("annulation")
@@ -63,7 +63,7 @@ proc put*(m: ImgSet, r: int, has: bool, img: Row) =
     while m.ix.len <= r: m.ix.add iv(0)
     m.ix.put(r, iv(if has: m.im.len else: -1))
   inc m.n
-proc img*(m: ImgSet, q: int): Row = m.im[q - 1]
+proc img*(m: ImgSet, q: int): Row = m.im.lire(q - 1)
 proc jeter*(m: ImgSet) = (m.im = nil; m.ix = nil; m.sp.close)
 iterator lignes*(m: ImgSet): int32 =
   for r in 0 ..< m.ix.len: (if m.quoi(r) != 0: yield r.int32)
