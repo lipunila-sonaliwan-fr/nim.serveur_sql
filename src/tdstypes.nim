@@ -4,21 +4,7 @@
 import std/[strutils, unicode]
 import valeurs
 
-const Cp1252 = [0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178]
-proc toCp*(s: string): string =
-  var a = true
-  for c in s: (if c.ord >= 128: (a = false; break))
-  if a: return s
-  for r in runes(s):
-    let c = r.int
-    if c < 128 or (c >= 160 and c < 256): result.add chr(c)
-    else:
-      let k = Cp1252.find(c)
-      result.add (if k >= 0: chr(128 + k) else: '?')
-proc fromCp*(s: string): string =
-  for ch in s:
-    let c = ch.ord
-    if c < 128: result.add ch elif c < 160: result.add $Rune(Cp1252[c - 128]) else: result.add $Rune(c)
+proc fromCp*(s: string): string = de1252(s)
 proc u16*(s: string): string =
   result = newStringOfCap(s.len * 2)
   for r in runes(s):
@@ -44,6 +30,7 @@ proc usvar*(s: var string, x: string) = (let u = u16(x); let n = min(u.len, 8000
 type Rdr* = ref object
   b*: string
   i*: int
+  udtCourt*: bool                     ## paramètre : UDT_INFO sans longueur
   more*: proc(): bool {.closure.}     ## ajoute le paquet suivant à b (lecture au fil de l'eau)
 proc nb*(r: Rdr, n: int): string =
   while n >= 0 and r.i + n > r.b.len and r.more != nil and r.more(): discard
@@ -97,6 +84,19 @@ proc rdType*(r: Rdr, tv: var seq[tuple[n: string, t: SqlType]]): SqlType =
   of 0x2B: ty(tDTO, 0, 0, r.n(1))
   of 0x62: (discard r.n(4); ty(tVariant))
   of 0xF3: ty(tTable)
+  of 0xF4: ty(tJson)
+  of 0xF5: (let n = r.n(2); let b = r.n(1); ty(tVector, max(0, n - 8) div (if b == 1: 2 else: 4), 0, b))
+  of 0xF0:
+    # type CLR : en COLMETADATA, longueur et nom d'assemblage ; en paramètre, le nom seul
+    var nom = ""
+    if r.udtCourt: (discard r.bv8; discard r.bv8; nom = r.bv8)
+    else:
+      discard r.n(2); discard r.bv8; discard r.bv8; nom = r.bv8
+      discard r.nb(r.n(2) * 2)
+    case nom.toLowerAscii
+    of "geography": ty(tGeog)
+    of "geometry": ty(tGeom)
+    else: raise err(2715, "Type CLR " & nom & " non pris en charge.")
   else: raise err(2715, "Type TDS 0x" & toHex(k, 2) & " non pris en charge.")
 proc sgn*(x: int, n: int): int64 = (if n == 8: x.int64 else: (let b = 1'i64 shl (8 * n - 1); (x.int64 xor b) - b))
 proc rdRaw*(b: string, t: SqlType): Value =
@@ -124,7 +124,11 @@ proc rdRaw*(b: string, t: SqlType): Value =
     x += r.n(3).int64 * TicksDay
     if t.id == tDTO: return Value(kind: vDto, i: x, aux: sgn(r.n(2), 2).int16)
     dtv(x)
-  of tGuid, tBinary, tVarbinary, tImage, tTimestamp: binv(b)
+  of tGuid, tBinary, tVarbinary, tImage, tTimestamp, tGeog, tGeom: binv(b)
+  of tVector:
+    if b.len < 8 or b[0] != '\xA9': raise err(42210, "The vector header is not valid.")
+    binv(b[8 .. ^1])
+  of tJson: sv(b)
   of tVarchar, tChar, tText: sv(fromCp(b))
   else: sv(from16(b))
 proc rdVal*(r: Rdr, t: SqlType, fixed: bool, inRow = false): Value =
@@ -138,8 +142,11 @@ proc rdVal*(r: Rdr, t: SqlType, fixed: bool, inRow = false): Value =
     if n == 0: return Null
     return rdRaw(r.nb(n), t)
   case t.id
-  of tVarchar, tChar, tNVarchar, tNChar, tVarbinary, tBinary, tXml:
-    if t.len < 0 or t.id == tXml:
+  of tVector:
+    let k = r.n(2)
+    if k == 65535: Null else: rdRaw(r.nb(k), t)
+  of tVarchar, tChar, tNVarchar, tNChar, tVarbinary, tBinary, tXml, tJson, tGeog, tGeom:
+    if t.len < 0 or t.id in {tXml, tJson, tGeog, tGeom}:
       let n = r.nb(8)
       if n == "\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF": return Null
       var b = ""
@@ -181,6 +188,13 @@ proc rdVal*(r: Rdr, t: SqlType, fixed: bool, inRow = false): Value =
       of 0xA7, 0xAF: ty(tVarchar)
       of 0xA5, 0xAD: ty(tVarbinary)
       of 0x24: ty(tGuid)
+      of 0x3C: ty(tMoney)
+      of 0x7A: ty(tSmallMoney)
+      of 0x3A: ty(tSmallDT)
+      of 0x28: ty(tDate)
+      of 0x29: ty(tTime, 0, 0, pr[0].ord)
+      of 0x2A: ty(tDateTime2, 0, 0, pr[0].ord)
+      of 0x2B: ty(tDTO, 0, 0, pr[0].ord)
       else: ty(tNVarchar)))
   else:
     let k = r.n(1)

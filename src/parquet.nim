@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
-## Fichiers Apache Parquet, en Nim pur : colonnes simples (sans imbrication), pages v1, dictionnaires, Snappy, CRC-32.
+## Fichiers Apache Parquet, en Nim pur : colonnes simples (sans imbrication), pages v1, dictionnaires, Snappy, CRC-32 ; en lecture aussi pages v2, Gzip, Zstandard et LZ4.
 ## Écrit ce que DuckDB, pandas, Spark ou Excel relisent ; relit ses propres fichiers et ceux de ces outils tant qu'ils
 ## emploient ces mêmes codages (c'est leur réglage par défaut).
 import std/[tables, os, strutils]
+import compression
 
 type
   PqErr* = object of CatchableError
@@ -19,6 +20,7 @@ type
     unit*: PqU
     bits*: int
     signed*, opt*: bool
+    i96: bool                   ## date et heure sur 96 bits (anciens fichiers Spark, Impala, Hive), rendue en microsecondes
   Lot* = object                 ## une colonne d'un groupe de lignes ; seules les valeurs non nulles sont dans ints, flts ou strs
     n*: int
     nul*: seq[bool]             ## vide : aucune valeur nulle
@@ -133,6 +135,98 @@ proc comprimer*(s: string): string =
       else: (i += rate shr 5; inc rate)       # données incompressibles : on avance de plus en plus vite
     result.litteral(s, lit, fin - lit)
     debut = fin
+type Huff = object
+  n: array[16, int]
+  s: seq[int]
+proc huff(l: openArray[int]): Huff =
+  for x in l: inc result.n[x]
+  result.n[0] = 0
+  var o: array[16, int]
+  for i in 1 .. 14: o[i + 1] = o[i] + result.n[i]
+  result.s = newSeq[int](l.len)
+  for i, x in l: (if x != 0: (result.s[o[x]] = i; inc o[x]))
+const
+  LBase* = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+  LSup* = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+  DBase* = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+  DSup* = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+proc gunzip*(s: string, a, b, attendu: int): string =
+  ## décompression Gzip (RFC 1951 et 1952)
+  template mal() = raise newException(PqErr, "données Gzip illisibles")
+  if b - a < 18 or s[a] != '\x1f' or s[a + 1] != '\x8b' or s[a + 2] != '\x08': mal()
+  let dr = s[a + 3].ord
+  var i = a + 10
+  if (dr and 4) != 0: i += 2 + s[i].ord + 256 * s[i + 1].ord
+  for k in [8, 16]:
+    if (dr and k) != 0:
+      while i < b and s[i] != '\0': inc i
+      inc i
+  if (dr and 2) != 0: i += 2
+  var tampon, nb = 0
+  var r = newStringOfCap(attendu)
+  proc bits(n: int): int =
+    while nb < n:
+      if i >= b: raise newException(PqErr, "données Gzip tronquées")
+      tampon = tampon or (s[i].ord shl nb); inc i; nb += 8
+    result = tampon and ((1 shl n) - 1)
+    tampon = tampon shr n; nb -= n
+  proc lire(h: Huff): int =
+    var code, prem, k = 0
+    for l in 1 .. 15:
+      code = code or bits(1)
+      let c = h.n[l]
+      if code - c < prem: return h.s[k + code - prem]
+      k += c; prem = (prem + c) shl 1; code = code shl 1
+    raise newException(PqErr, "données Gzip illisibles")
+  var dernier = false
+  while not dernier:
+    dernier = bits(1) == 1
+    let genre = bits(2)
+    case genre
+    of 0:
+      tampon = 0; nb = 0
+      if i + 4 > b: mal()
+      let n = s[i].ord + 256 * s[i + 1].ord
+      i += 4
+      if i + n > b: mal()
+      r.add s[i ..< i + n]; i += n
+    of 3: mal()
+    else:
+      var hl, hd: Huff
+      if genre == 1:
+        var l: array[288, int]
+        for k in 0 .. 287: l[k] = (if k < 144: 8 elif k < 256: 9 elif k < 280: 7 else: 8)
+        var d: array[30, int]
+        for x in d.mitems: x = 5
+        hl = huff(l); hd = huff(d)
+      else:
+        let (nl, nd, nc) = (bits(5) + 257, bits(5) + 1, bits(4) + 4)
+        var c: array[19, int]
+        for k in 0 ..< nc: c[[16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15][k]] = bits(3)
+        let hc = huff(c)
+        var l: seq[int]
+        while l.len < nl + nd:
+          let x = lire(hc)
+          if x < 16: (l.add x; continue)
+          if x == 16 and l.len == 0: mal()
+          let v = (if x == 16: l[^1] else: 0)
+          for _ in 1 .. (if x == 16: 3 + bits(2) elif x == 17: 3 + bits(3) else: 11 + bits(7)): l.add v
+        if l.len != nl + nd: mal()
+        hl = huff(l[0 ..< nl]); hd = huff(l[nl .. ^1])
+      while true:
+        let x = lire(hl)
+        if x < 256: r.add chr(x)
+        elif x == 256: break
+        else:
+          if x > 285: mal()
+          let n = LBase[x - 257] + bits(LSup[x - 257])
+          let y = lire(hd)
+          if y > 29: mal()
+          let d = DBase[y] + bits(DSup[y])
+          if d > r.len or r.len + n > attendu: mal()
+          for _ in 1 .. n: r.add r[r.len - d]
+  if r.len != attendu: mal()
+  r
 proc decomprimer*(s: string, a, b, attendu: int): string =
   var i = a
   template octet(): int = (if i >= b: ko("page Snappy tronquée"); let q = s[i].ord; inc i; q)
@@ -561,6 +655,7 @@ proc ouvrir*(chemin: string): PqLu =
       of 11 .. 14: (c.l = lInt; c.signed = false; c.bits = 8 shl (ct - 11).int)
       of 15 .. 18: (c.l = lInt; c.bits = 8 shl (ct - 15).int)
       else: discard
+    if c.t == pI96: (c.i96 = true; c.t = pI64; c.l = lTimestamp; c.unit = uUs)
     if c.t == pFixed and c.len notin 1 .. 65536: ko("longueur fixe illisible : " & nom)
     result.cols.add c
   var tot = 0'i64
@@ -597,6 +692,15 @@ proc deplat(c: PqCol, s: string, a, b, n: int, l: var Lot) =
       copyMem(addr x, unsafeAddr s[i + 4 * k], 4)
       l.ints.add (if c.l == lInt and not c.signed: int64(cast[uint32](x)) else: x.int64)
   of pI64:
+    if c.i96:
+      juste(12 * n)
+      for k in 0 ..< n:
+        var ns: int64
+        var j: int32                     # nanosecondes du jour, puis jour julien
+        copyMem(addr ns, unsafeAddr s[i + 12 * k], 8)
+        copyMem(addr j, unsafeAddr s[i + 12 * k + 8], 4)
+        l.ints.add (j.int64 - 2440588) * 86_400_000_000 + ns div 1000
+      return
     juste(8 * n)
     let k = l.ints.len
     l.ints.setLen k + n
@@ -627,12 +731,98 @@ proc deplat(c: PqCol, s: string, a, b, n: int, l: var Lot) =
       i += m
     if i != b: ko("page de longueur inattendue")
   of pI96: ko("type INT96 non pris en charge")
+proc ecarts(s: string, i: var int, b, n: int): seq[int64] =
+  ## DELTA_BINARY_PACKED : la première valeur, puis des blocs d'écarts serrés au bit près
+  template mal() = ko("page d'écarts illisible")
+  proc u(i: var int): uint64 =
+    var d = 0
+    while true:
+      if i >= b or d > 63: mal()
+      let c = s[i].uint64
+      inc i
+      result = result or ((c and 127) shl d)
+      if c < 128: return
+      d += 7
+  proc z(i: var int): int64 = (let x = u(i); cast[int64](x shr 1) xor -cast[int64](x and 1))
+  let (bloc, mini, total) = (u(i), u(i), u(i))
+  var v = z(i)
+  if bloc == 0 or bloc > 1 shl 20 or mini == 0 or mini > 512 or bloc mod mini != 0 or (bloc div mini) mod 8 != 0 or total != n.uint64: mal()
+  let par = int(bloc div mini)
+  result = newSeqOfCap[int64](n)
+  if n > 0: result.add v
+  while result.len < n:
+    let mn = z(i)
+    let lg = i
+    i += mini.int
+    if i > b: mal()
+    for m in 0 ..< mini.int:
+      if result.len >= n: break
+      let w = s[lg + m].ord
+      if w > 64 or par div 8 * w > b - i: mal()
+      for k in 0 ..< par:
+        if result.len >= n: break
+        var x = 0'u64
+        var (o, fait) = (k * w, 0)
+        while fait < w:                    # octet par octet
+          let pris = min(8 - (o and 7), w - fait)
+          x = x or (((s[i + o shr 3].uint64 shr (o and 7)) and ((1'u64 shl pris) - 1)) shl fait)
+          o += pris; fait += pris
+        v = cast[int64](cast[uint64](v) + cast[uint64](mn) + x)
+        result.add v
+      i += par div 8 * w
+proc codee(c: PqCol, s: string, a, b, n, code: int, l: var Lot) =
+  ## codages de Parquet 2 : écarts (5), textes à longueurs groupées (6), textes à début commun (7), octets répartis (9)
+  var i = a
+  case code
+  of 5:
+    if c.t notin {pI32, pI64} or c.i96: ko("codage inattendu")
+    for v in ecarts(s, i, b, n):
+      l.ints.add (if c.t == pI64: v elif c.l == lInt and not c.signed: int64(cast[uint32](v)) else: cast[int32](cast[uint32](v and 0xFFFFFFFF)).int64)
+  of 6, 7:
+    if c.t notin {pBytes, pFixed}: ko("codage inattendu")
+    let com = (if code == 7: ecarts(s, i, b, n) else: newSeq[int64](n))
+    let lg = ecarts(s, i, b, n)
+    var av = ""
+    for k in 0 ..< n:
+      if lg[k] < 0 or lg[k] > b - i or com[k] < 0 or com[k] > av.len: ko("page de textes illisible")
+      var q: ref string
+      new q
+      q[] = av[0 ..< com[k].int]
+      q[].add s[i ..< i + lg[k].int]
+      if c.t == pFixed and q[].len != c.len: ko("page de textes illisible")
+      i += lg[k].int
+      if code == 7: av = q[]
+      l.strs.add q
+  of 9:
+    let w = (case c.t
+      of pI32, pF32: 4
+      of pI64, pF64: 8
+      of pFixed: c.len
+      else: 0)
+    if w == 0 or w * n != b - a: ko("page de longueur inattendue")
+    var r = newString(w * n)
+    for k in 0 ..< n: (for j in 0 ..< w: r[k * w + j] = s[a + j * n + k])
+    c.deplat(r, 0, r.len, n, l)
+  else: ko("codage de page non pris en charge")
 proc lireColonne*(p: PqLu, g, ci: int): Lot =
   ## décode une colonne d'un groupe de lignes, en vérifiant le CRC de chaque page
   let c = p.cols[ci]
   let k = p.groupes[g].cols[ci]
   let nom = p.chemin.extractFilename & ", colonne " & c.name
-  if k.codec notin [0, 1]: ko("compression non prise en charge (seulement Snappy ou aucune) : " & nom)
+  if k.codec notin [0, 1, 2, 5, 6, 7]: ko("compression " & (case k.codec
+    of 3: "LZO"
+    of 4: "Brotli"
+    else: "inconnue") & " non prise en charge (Zstandard, LZ4, Snappy, Gzip ou aucune) : " & nom)
+  proc deplie(s: string, a, b, attendu: int): string =
+    if attendu < 0: ko("page illisible : " & nom)
+    try:
+      case k.codec
+      of 2: gunzip(s, a, b, attendu)
+      of 5: lz4Ancien(s, a, b, attendu)
+      of 6: zstd(s, a, b, attendu)
+      of 7: lz4Brut(s, a, b, attendu)
+      else: decomprimer(s, a, b, attendu)
+    except DecErr as e: ko(e.msg & " : " & nom)
   var f: File
   if not open(f, p.chemin, fmRead): ko("fichier illisible : " & nom)
   defer: f.close
@@ -650,7 +840,7 @@ proc lireColonne*(p: PqLu, g, ci: int): Lot =
     r.i = b
     if h.de(4) != nil and cast[uint32](h.ent(4).int32) != crc32(s, a, b): ko("somme de contrôle fausse, fichier abîmé : " & nom)
     if t == 2:
-      let u = (if k.codec == 1: decomprimer(s, a, b, brut.int) else: s[a ..< b])
+      let u = (if k.codec > 0: deplie(s, a, b, brut.int) else: s[a ..< b])
       c.deplat(u, 0, u.len, h.de(7).ent(1).int, d)
       continue
     if t notin [0'i64, 3]: continue
@@ -665,10 +855,10 @@ proc lireColonne*(p: PqLu, g, ci: int): Lot =
       let (nd, nr) = (e.ent(5).int, e.ent(6).int)
       if nd < 0 or nr < 0 or nd + nr > b - a: ko("page illisible : " & nom)
       if c.opt: df = unRle(s, a + nr, a + nr + nd, 1, n)
-      if k.codec == 1 and e.ent(7, 1) == 1: u = decomprimer(s, a + nd + nr, b, brut.int - nd - nr)
+      if k.codec > 0 and e.ent(7, 1) == 1: u = deplie(s, a + nd + nr, b, brut.int - nd - nr)
       else: u = s[a + nd + nr ..< b]
     else:
-      u = (if k.codec == 1: decomprimer(s, a, b, brut.int) else: s[a ..< b])
+      u = (if k.codec > 0: deplie(s, a, b, brut.int) else: s[a ..< b])
       if c.opt:
         if u.len < 4: ko("page tronquée : " & nom)
         var m: uint32
@@ -696,5 +886,6 @@ proc lireColonne*(p: PqLu, g, ci: int): Lot =
     of 3:
       if c.t != pBool: ko("codage non pris en charge : " & nom)
       if nv > 0: (for x in unRle(u, i + 4, u.len, 1, nv): result.ints.add x.int64)
+    of 5, 6, 7, 9: c.codee(u, i, u.len, nv, e.ent(if v2: 4 else: 2).int, result)
     else: ko("codage de page non pris en charge : " & nom)
     fait += n

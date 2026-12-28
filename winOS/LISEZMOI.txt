@@ -1,0 +1,5 @@
+OpenSSL pour Windows
+
+Placez ici libcrypto-3-x64.dll et libssl-3-x64.dll (ou -1_1-x64).
+Même version pour les deux, et même processeur que le programme.
+Nécessaire pour chiffrer : Windows ne fournit pas OpenSSL.

@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 ## Protocole TDS 7.1 à 7.4 : trames, connexion, lots, RPC, transactions, copie en masse.
-import std/[net, nativesockets, strutils, unicode, tables, os]
-import valeurs, analyse, base, moteur, tdstypes
+import std/[net, nativesockets, strutils, unicode, tables, os, monotimes, times]
+import valeurs, analyse, base, moteur, tdstypes, tls
 export tdstypes
 when defined(windows): import std/winlean else: import std/posix
 
 type
   Conn* = ref object
-    sock*: Socket
+    net: Canal            ## la connexion, en clair ou chiffrée
+    loginSeul: bool       ## TLS ne couvre que l'identification
     s*: Sess
     outb*: string
     ptype: int
@@ -17,6 +18,8 @@ type
     ver*: uint32          ## version demandée par le client
     sink: TdsSink
     dead: bool
+    json: bool            ## le client a demandé le type json (sinon : nvarchar(max))
+    vect: int             ## 1 : vecteurs de float32 ; 2 : aussi de float16 (sinon : varchar(max))
     bulk: tuple[t: Tbl, cols: seq[string]]
   TdsSink* = ref object of Sink
     c {.cursor.}: Conn
@@ -24,6 +27,7 @@ type
     pend: string          ## DONE en attente (indicateur « suite » inconnu)
     pendSt: int
     rpc: bool
+    sansMeta: bool
 
 # ---- envoi ----
 proc send(c: Conn, last: bool) =
@@ -42,11 +46,12 @@ proc send(c: Conn, last: bool) =
     if fin: break
   c.outb = (if i >= c.outb.len: "" else: c.outb[i .. ^1])
   if o.len > 0:
-    try: c.sock.send(o)
-    except OSError: c.dead = true
+    try: c.net.envoyer(o)
+    except OSError, TlsErr: c.dead = true
 
 # ---- types ----
 const Colla = "\x0C\x04\xD0\x00\x00"
+proc natif(c: Conn, t: SqlType): bool = c.vect > t.scale
 proc tinfo(c: Conn, t: SqlType): string =
   let old = c.ver < 0x73000000'u32
   case t.id
@@ -73,6 +78,15 @@ proc tinfo(c: Conn, t: SqlType): string =
     let n = if t.len < 0 or t.id == tImage: 65535 else: max(1, t.len)
     (if t.id in {tBinary, tTimestamp}: "\xAD" else: "\xA5") & chr(n and 255) & chr(n shr 8)
   of tXml: "\xF1\x00"
+  of tJson: (if c.json: "\xF4" else: c.tinfo(ty(tNVarchar, -1)))
+  of tVector:
+    if c.natif(t): (let n = 8 + t.len * (if t.scale == 1: 2 else: 4); "\xF5" & chr(n and 255) & chr(n shr 8) & chr(t.scale))
+    else: c.tinfo(ty(tVarchar, -1))
+  of tGeog, tGeom:
+    var o = "\xF0\xFF\xFF"
+    o.bvar c.s.db.name; o.bvar "sys"; o.bvar t.baseName
+    o.usvar "Microsoft.SqlServer.Types.Sql" & (if t.id == tGeog: "Geography" else: "Geometry") & ", Microsoft.SqlServer.Types, Version=11.0.0.0, Culture=neutral, PublicKeyToken=89845dcd8080cc91"
+    o
   of tDate: (if old: c.tinfo(ty(tNVarchar, 10)) else: "\x28")
   of tTime: (if old: c.tinfo(ty(tNVarchar, 16)) else: "\x29" & chr(t.scale))
   of tDateTime2: (if old: c.tinfo(ty(tNVarchar, 27)) else: "\x2A" & chr(t.scale))
@@ -120,6 +134,17 @@ proc putVal(c: Conn, o: var string, v: Value, t0: SqlType) =
     if not v.isNull: v = sv(toStr(v, t))
     t = ty(tNVarchar, 34)
   case t.id
+  of tJson:
+    if not c.json: c.putVal(o, v, ty(tNVarchar, -1))
+    elif v.isNull: o.add "\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF"
+    else: o.plp v.s[]
+  of tVector:
+    if not c.natif(t): c.putVal(o, (if v.isNull: v else: sv(toStr(v, t))), ty(tVarchar, -1))
+    elif v.isNull: o.add "\xFF\xFF"
+    else:
+      o.le v.s[].len + 8, 2
+      o.add "\xA9\x01"; o.le t.len, 2; o.add chr(t.scale); o.add "\0\0\0"; o.add v.s[]
+  of tGeog, tGeom: (if v.isNull: o.add "\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF" else: o.plp v.s[])
   of tVarchar, tChar, tNVarchar, tNChar, tVarbinary, tBinary, tText, tNText, tImage, tTimestamp, tXml, tTable, tCursor:
     let mx = t.len < 0 or t.id in {tText, tNText, tImage, tXml} or (t.id == tNVarchar and t.len > 4000)
     if v.isNull:
@@ -166,12 +191,33 @@ method meta*(k: TdsSink, cols: seq[RCol]) =
   k.flushDone(true)
   k.cols = cols
   let c = k.c
+  if k.sansMeta: (c.outb.add "\x81\xFF\xFF"; return)
   c.outb.add '\x81'; c.outb.le cols.len, 2
   for x in cols:
     c.outb.le 0, (if c.ver >= 0x72000000'u32: 4 else: 2)
-    c.outb.le (if x.nullable: 1 else: 0) or 8 or (if x.ident: 0x10 else: 0), 2
+    c.outb.le (if x.nullable: 1 else: 0) or (if k.tablesDe.len > 0 and (x.tbl == nil or x.ob == 0): 0 elif k.tablesDe.len > 0: 4 else: 8) or (if x.ident: 0x10 else: 0), 2
     c.outb.add c.tinfo(x.typ)
     c.outb.bvar x.name
+  if k.tablesDe.len > 0:
+    # curseur de l'API : TABNAME et COLINFO disent au pilote quelle colonne de quelle table il peut modifier
+    var o = ""
+    for t in k.tablesDe:
+      let p = (var q = initParser(t.nom); q.qname)
+      o.add chr(p.len); (for x in p: o.usvar x)
+    c.outb.add '\xA4'; c.outb.le o.len, 2; c.outb.add o
+    o = ""
+    for i, x in cols:
+      var j = -1
+      for q, t in k.tablesDe: (if j < 0 and x.tbl == t.t and x.ob in 1 .. t.t.cols.len: j = q)
+      o.add chr((i + 1) and 255); o.add chr(j + 1)
+      if j < 0: (o.add (if x.hidden: '\x14' else: '\x04'); continue)
+      let base = k.tablesDe[j].t.cols[x.ob - 1]
+      var cle = false
+      for ix in k.tablesDe[j].t.ixs: (if ix.pk: (for y in ix.keys: (if y.c == x.ob - 1: cle = true)))
+      let autre = base.name != x.name
+      o.add chr((if cle: 8 else: 0) or (if autre: 0x20 else: 0))
+      if autre: o.bvar base.name
+    c.outb.add '\xA5'; c.outb.le o.len, 2; c.outb.add o
 method row*(k: TdsSink, r: Row) =
   k.c.outb.add '\xD1'
   for i in 0 ..< k.cols.len: k.c.putVal(k.c.outb, r[i], k.cols[i].typ)
@@ -204,35 +250,25 @@ method flushOut*(k: TdsSink) =
     let o = k.c.outb
     k.c.outb = ""
     inc k.c.seqn
-    try: k.c.sock.send(chr(k.c.ptype) & "\0" & chr((o.len + 8) shr 8) & chr((o.len + 8) and 255) & chr((k.c.s.id shr 8) and 255) & chr(k.c.s.id and 255) & chr(k.c.seqn and 255) & "\0" & o)
-    except OSError: k.c.dead = true
+    try: k.c.net.envoyer(chr(k.c.ptype) & "\0" & chr((o.len + 8) shr 8) & chr((o.len + 8) and 255) & chr((k.c.s.id shr 8) and 255) & chr(k.c.s.id and 255) & chr(k.c.seqn and 255) & "\0" & o)
+    except OSError, TlsErr: k.c.dead = true
 method env*(k: TdsSink, what: int, a, b: string) = k.c.envTok(what, a, b)
 
-proc recvN(c: Conn, n: int): string =
-  result = newString(n)
-  var k = 0
-  while k < n:
-    let g = c.sock.recv(addr result[k], n - k)
-    if g <= 0: raise newException(IOError, "fermée")
-    k += g
 proc readMsg(c: Conn): tuple[t, st: int, b: string] =
   while true:
-    let h = c.recvN(8)
+    let h = c.net.recevoir(8)
     let l = (h[2].ord shl 8) or h[3].ord
     if l < 8 or l > 65535: raise newException(IOError, "trame invalide")
     result.t = h[0].ord
     result.st = result.st or h[1].ord
-    result.b.add c.recvN(l - 8)
+    result.b.add c.net.recevoir(l - 8)
     if (h[1].ord and 1) != 0: break
     if result.b.len > 1_500_000_000: raise newException(IOError, "message trop long")
 proc attention(c: Conn): bool =
   ## annulation demandée pendant l'exécution ?
-  var fds = @[c.sock.getFd]
-  if selectRead(fds, 0) <= 0: return false
-  var b: array[8, char]
-  when defined(windows): (let g = recv(c.sock.getFd, addr b[0], 8, MSG_PEEK.cint)) else: (let g = posix.recv(c.sock.getFd, addr b[0], 8, MSG_PEEK.cint))
-  if g == 0: c.dead = true; return true
-  g > 0 and b[0] == '\x06'
+  let b = c.net.apercu
+  if b == -2: c.dead = true; return true
+  b == 0x06
 proc tranEnv(c: Conn, was: int) =
   if was == 0 and c.s.tran > 0: c.envTok(8, "\x01\x00\x00\x00" & chr(c.s.id and 255) & "\x00\x00\x00", "", true)
   elif was > 0 and c.s.tran == 0: c.envTok(9, "", "\x01\x00\x00\x00" & chr(c.s.id and 255) & "\x00\x00\x00", true)
@@ -276,12 +312,18 @@ proc doRpc(c: Conn, r: Rdr) =
         of 13: "sp_prepexec"
         of 14: "sp_prepexecrpc"
         of 15: "sp_unprepare"
+        of 1: "sp_cursor"
         of 2: "sp_cursoropen"
+        of 3: "sp_cursorprepare"
+        of 4: "sp_cursorexecute"
+        of 5: "sp_cursorprepexec"
+        of 6: "sp_cursorunprepare"
+        of 8: "sp_cursoroption"
         of 7: "sp_cursorfetch"
         of 9: "sp_cursorclose"
         else: "sp_cursor_" & $id)
     else: nm = from16(r.nb(k * 2))
-    discard r.n(2)
+    c.sink.sansMeta = (r.n(2) and 2) != 0 and nm == "sp_cursorfetch"        # le client connaît déjà les colonnes et n'en veut pas de nouvelles
     var args: seq[Arg]
     var boxes: seq[VarBox]
     while r.i < r.b.len and r.b[r.i] notin {'\xFF', '\x80'}:
@@ -289,6 +331,7 @@ proc doRpc(c: Conn, r: Rdr) =
       let st = r.n(1)
       let k0 = r.b[r.i].ord
       var tv: seq[tuple[n: string, t: SqlType]]
+      r.udtCourt = true
       let t = r.rdType(tv)
       let fixed = k0 in [0x1F, 0x30, 0x32, 0x34, 0x38, 0x7F, 0x3B, 0x3E, 0x3C, 0x7A, 0x3D, 0x3A]
       let b = VarBox(t: t, v: Null)
@@ -324,7 +367,8 @@ proc doRpc(c: Conn, r: Rdr) =
       for i, a in args: (if a.box != nil and a.box.tbl == nil: result.add (a.name, a.box.v, a.box.t))
     s.lastSql = nm
     s.frame.vars = initTable[string, VarBox]()
-    let ok = s.guarded(proc() =
+    let t0 = getMonoTime()
+    var ok = s.guarded(proc() =
       case nm.toLowerAscii.split('.')[^1]
       of "sp_prepare", "sp_prepexec":
         inc s.nextPrep
@@ -346,12 +390,12 @@ proc doRpc(c: Conn, r: Rdr) =
         for x in args.mitems: (if x.name in ["@stmt", "@statement", "@params", "@parameters"]: x.name = "")
         ret = s.callProc(@["sp_executesql"], args)
       else:
-        if nm.toLowerAscii.startsWith("sp_cursor"): raise err(50000, "Curseurs serveur (API) non pris en charge : utilisez un curseur client (jeu de résultats par défaut).")
         var p = initParser(nm)
         ret = s.callProc(p.qname, args))
+    if auditActif(): ok = s.auditerFin("RCM", (if ciEq(nm, "sp_executesql"): s.lastSql else: nm), ok, (getMonoTime() - t0).inMicroseconds)
     c.tranEnv(was)
     c.finish(ok, true, ret, outsOf())
-    c.sink.rpc = false
+    c.sink.rpc = false; c.sink.sansMeta = false
     if r.i < r.b.len and c.outb.len > 0:
       # d'autres RPC suivent : le dernier DONEPROC doit annoncer une suite
       let p = c.outb.len - (if c.ver >= 0x72000000'u32: 13 else: 9)
@@ -405,6 +449,16 @@ proc login(c: Conn, b: string): bool =
   c.ver = b[4].uint32 or (b[5].uint32 shl 8) or (b[6].uint32 shl 16) or (b[7].uint32 shl 24)
   let ps = b[8].ord or (b[9].ord shl 8)
   if ps in 512..32767: c.pkt = ps
+  # extensions demandées : types json (0x0D) et vector (0x0E)
+  var ext = ""
+  if (b[27].ord and 0x10) != 0 and b.len > 60:
+    proc n32(i: int): int = (if i + 4 <= b.len: b[i].ord or (b[i + 1].ord shl 8) or (b[i + 2].ord shl 16) or (b[i + 3].ord shl 24) else: 0)
+    var i = n32(b[56].ord or (b[57].ord shl 8))
+    while i > 0 and i + 5 < b.len and b[i] != '\xFF':
+      let (id, n) = (b[i].ord, n32(i + 1))
+      if id == 0x0D and n >= 1 and b[i + 5].ord >= 1: (c.json = true; ext.add "\x0D\x01\0\0\0\x01")
+      elif id == 0x0E and n >= 1 and b[i + 5].ord >= 1: (c.vect = min(2, b[i + 5].ord); ext.add "\x0E\x01\0\0\0" & chr(c.vect))
+      i += 5 + max(0, n)
   let s = c.s
   s.host = from16(fld(36)); s.user = from16(fld(40)); s.app = from16(fld(48))
   var pw = fld(44)
@@ -412,18 +466,32 @@ proc login(c: Conn, b: string): bool =
   let lang = from16(fld(64))
   let dbn = from16(fld(68))
   let cfg = srv.cfg
-  if not (ciEq(s.user, cfg.user) and from16(pw) == cfg.password):
+  let essai = s.connexion(from16(pw))
+  if not essai.ok:
+    s.auditerConnexion(false, essai.motif)
+    stderr.writeLine "Connexion refusée : ", net(s.user), " depuis ", s.adresse, " (", essai.motif, ")"
     c.sink.info(18456, 1, 14, "Login failed for user '" & s.user & "'.", 1, "")
     c.sink.doneTok(0xFD, 2, 0, 0); c.sink.flushDone(false)
     return false
+  if dbn == "" and not s.estSysadmin:            # base par défaut du compte ; à défaut, master
+    let d = findDb(baseDefaut(s.user))
+    if d != nil and s.accede(d): s.db = d
   if dbn != "":
     let d = findDb(dbn)
-    if d == nil:
+    if d == nil or not s.accede(d):
+      s.auditerConnexion(false, "base inaccessible : " & dbn)
       c.sink.info(4060, 1, 11, "Cannot open database \"" & dbn & "\" requested by the login. The login failed.", 1, "")
       c.sink.info(18456, 1, 14, "Login failed for user '" & s.user & "'.", 1, "")
       c.sink.doneTok(0xFD, 2, 0, 0); c.sink.flushDone(false)
       return false
     s.db = d
+  if not s.tirerLogon:
+    s.auditerConnexion(false, "refusée par un déclencheur LOGON")
+    stderr.writeLine "Connexion refusée : ", net(s.user), " depuis ", s.adresse, " (déclencheur LOGON)"
+    c.sink.info(17892, 1, 14, "Logon failed for login '" & s.user & "' due to trigger execution.", 1, "")
+    c.sink.doneTok(0xFD, 2, 0, 0); c.sink.flushDone(false)
+    return false
+  s.auditerConnexion(true, "")
   if lang != "": s.lang = lang; (if lang.toLowerAscii.startsWith("fr"): (s.datefirst = 1; jourDabord = true))
   c.envTok(1, s.db.name, "master")
   c.sink.info(5701, 2, 0, "Changed database context to '" & s.db.name & "'.", 1, "")
@@ -439,6 +507,7 @@ proc login(c: Conn, b: string): bool =
   let bd = parseInt(p[2])
   a.add chr(parseInt(p[0])); a.add chr(parseInt(p[1])); a.add chr(bd shr 8); a.add chr(bd and 255)
   c.outb.add '\xAD'; c.outb.le a.len, 2; c.outb.add a
+  if ext != "": (c.outb.add '\xAE'; c.outb.add ext; c.outb.add '\xFF')
   c.sink.doneTok(0xFD, 0, 0, 0); c.sink.flushDone(false)
   true
 
@@ -456,39 +525,78 @@ proc diagnostic(b: string): bool =
     for x in ["select", "insert", "update", "delete", "merge", "exec", "while", "create"]: (if x in u: pur = false)
     if pur: return true
   for x in ["kill ", "sp_who", "sp_lock", "sp_atlas_verrous", "sp_atlas_transactions", "sp_atlas_temporaires", "dm_exec_", "dm_tran_", "dm_os_", "sysprocesses"]: (if x in t: return true)
+var tlsServeur*: Contexte      ## nil : le serveur ne chiffre pas
+proc noterChiffre(s: Sess, t: string) =
+  ## d'autres sessions lisent ce texte (sys.dm_exec_connections) : il change monde arrêté
+  prendreMoteur(true, true)
+  arreter()
+  s.chiffre = t
+  repartir()
+  rendreMoteur()
+proc prelogin(c: Conn, b: string) =
+  ## Annonce la version et négocie le chiffrement. Le client dit ce qu'il veut (0 : identification seulement, 1 : tout,
+  ## 2 : rien, 3 : tout, exigé), le serveur répond, puis la poignée de main TLS suit dans des paquets 0x12.
+  var veut = 2
+  var i = 0
+  while i + 5 <= b.len and b[i] != '\xFF':
+    let o = (b[i + 1].ord shl 8) or b[i + 2].ord
+    if b[i] == '\1' and o < b.len: veut = b[o].ord and 0x7F
+    i += 5
+  let exige = srv.cfg.tls == "obligatoire"
+  let rep = (
+    if c.net.chiffre != "": 1                       # mode strict : tout est déjà chiffré
+    elif tlsServeur == nil: 2
+    elif exige: (if veut == 1: 1 else: 3)
+    elif veut in [1, 3]: 1
+    elif veut == 0: 0
+    else: 2)
+  let v = srv.cfg.version.split('.')
+  let bd = parseInt(v[2])
+  let ver = chr(parseInt(v[0])) & chr(parseInt(v[1])) & chr(bd shr 8) & chr(bd and 255) & "\0\0"
+  var o = ""
+  var off = 5 * 4 + 1
+  for (t, l) in [(0, 6), (1, 1), (2, 1), (4, 1)]: (o.add chr(t); o.add chr(off shr 8); o.add chr(off and 255); o.add chr(l shr 8); o.add chr(l and 255); off += l)
+  o.add '\xFF'; o.add ver; o.add chr(rep); o.add '\0'; o.add '\0'
+  c.outb = o; c.send(true)
+  if c.net.chiffre != "" or rep == 2: return
+  if veut == 2: (c.dead = true; return)             # chiffrement exigé, client qui ne sait pas faire
+  c.net.accepterTls(tlsServeur, dansTds = true)
+  c.loginSeul = rep == 0
+  c.s.noterChiffre(if c.loginSeul: "" else: c.net.chiffre)
 proc serve*(sock: Socket) =
-  let c = Conn(sock: sock, ptype: 4, pkt: 4096, ver: 0x74000004'u32)
+  let c = Conn(net: nouveauCanal(sock), ptype: 4, pkt: 4096, ver: 0x74000004'u32)
   let k = TdsSink(c: c)
   c.sink = k
   # une connexion n'attend ni la fin d'une longue lecture, ni les écrivains en file : la liste des sessions change monde arrêté
+  let adresse = (try: sock.getPeerAddr[0] except OSError: "")
   prendreMoteur(true, true)
   arreter()
   let s = newSess(k)
   s.status = "sleeping"
+  s.adresse = adresse
+  s.poll = proc(): bool = c.attention
+  s.tuer = proc() {.gcsafe.} = (c.dead = true; discard sockShutdown(sock.getFd, 2))
   sessions.add s
   repartir()
   rendreMoteur()
   c.s = s
-  s.poll = proc(): bool = c.attention
-  s.tuer = proc() {.gcsafe.} = (c.dead = true; discard sockShutdown(sock.getFd, 2))
   var logged = false
   try:
+    if tlsServeur != nil and c.net.premierOctet == 0x16:
+      # TDS 8, mode strict : TLS d'abord, TDS ensuite
+      c.net.accepterTls(tlsServeur, dansTds = false)
+      s.noterChiffre(c.net.chiffre)
     while not c.dead:
       let m = c.readMsg
       if c.dead: break
       c.seqn = 0
       if m.t == 0x12:
-        # prélogin : le chiffrement TLS n'est pas proposé
-        let v = srv.cfg.version.split('.')
-        let bd = parseInt(v[2])
-        let ver = chr(parseInt(v[0])) & chr(parseInt(v[1])) & chr(bd shr 8) & chr(bd and 255) & "\0\0"
-        var o = ""
-        var off = 5 * 4 + 1
-        for (t, l) in [(0, 6), (1, 1), (2, 1), (4, 1)]: (o.add chr(t); o.add chr(off shr 8); o.add chr(off and 255); o.add chr(l shr 8); o.add chr(l and 255); off += l)
-        o.add '\xFF'; o.add ver; o.add '\2'; o.add '\0'; o.add '\0'
-        c.outb = o; c.send(true)
+        c.prelogin(m.b)
         continue
       if m.t == 0x10:
+        if srv.cfg.tls == "obligatoire" and c.net.chiffre == "": break      # jamais d'identification en clair
+        if c.loginSeul: (c.net.quitterTls; c.loginSeul = false)
+        besoins = default(Besoins)
         s.prendre(true, true)
         try: logged = c.login(m.b) finally: rendreMoteur()
         c.send(true)
@@ -498,8 +606,9 @@ proc serve*(sock: Socket) =
       if m.t == 0x06:
         k.doneTok(0xFD, 0x20, 0, 0); k.flushDone(false); c.send(true); continue
       # requêtes et appels commencent avec les lectures des autres sessions ; chaque instruction décide ensuite (run1)
-      let partage = m.t in [0x01, 0x03] and (m.st and 0x18) == 0
-      s.passe = partage and m.b.len < 20_000 and diagnostic(m.b)
+      let partage = m.t in [0x01, 0x03, 0x0E] and (m.st and 0x18) == 0
+      s.passe = partage and m.t != 0x0E and m.b.len < 20_000 and diagnostic(m.b)
+      besoins = default(Besoins)
       s.prendre(partage, s.passe)
       try:
         if (m.st and 0x18) != 0: (let d = s.db; s.resetSess; s.db = d)
@@ -514,6 +623,7 @@ proc serve*(sock: Socket) =
               var p = initParser(sql.strip[11 .. ^1])
               let t = s.findTbl(p.qname)
               if t == nil: raise err(208, "Invalid object name.")
+              s.exigeInsertion(t)
               c.bulk = (t, @[]))
             c.finish(ok)
           else:
@@ -558,16 +668,21 @@ proc serve*(sock: Socket) =
         else: break
       finally: rendreMoteur()
       c.send(true)
-  except IOError, OSError, IndexDefect, RangeDefect: discard
+  except TlsErr as e: stderr.writeLine "Session ", s.id, " : ", e.msg
+  except IOError, OSError, IndexDefect, RangeDefect:
+    when defined(tracer): (if getCurrentException() of Defect: stderr.writeLine getCurrentException().msg & "\n" & getCurrentException().getStackTrace)
   except CatchableError as e: stderr.writeLine "Session ", s.id, " : ", e.msg
+  besoins = default(Besoins)
   s.prendre(true, true)
+  if logged: s.auditerDepart
   s.closeSess
   arreter()
   let i = sessions.find(s)
   if i >= 0: sessions.delete i
   repartir()
+  if s.prepare != "": (s.poll = nil; s.tuer = nil; rendreMoteur(); c.net.fermer; return)      # sa transaction promise lui survit
   s.frame = nil; s.poll = nil; s.tuer = nil          # tout ce qui touche au cache est libéré sous le verrou
-  s.tbls = @[]; s.rowLks = @[]; s.chgs = @[]; s.tmpU = @[]; s.waitOn.t = nil; s.undo.clear; s.imgs = nil; s.idInsert = nil; s.root = nil; s.node = nil; s.lastTree = nil; s.prevTree = nil; s.ridTbl = nil
+  s.tbls = @[]; s.rowLks = @[]; s.chgs = @[]; s.tmpU = @[]; s.waitOn.t = nil; s.undo.clear; s.imgs = @[]; s.idInsert = nil; s.root = nil; s.node = nil; s.lastTree = nil; s.prevTree = nil; s.ridTbl = nil
   c.bulk.t = nil
   rendreMoteur()
-  sock.close
+  c.net.fermer

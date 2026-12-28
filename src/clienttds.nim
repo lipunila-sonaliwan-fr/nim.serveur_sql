@@ -2,7 +2,7 @@
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 ## Client TDS 7.4 en Nim pur : connexion SQL, lots, résultats au fil de l'eau, annulation.
 import std/[net, nativesockets, strutils]
-import valeurs, tdstypes
+import valeurs, tdstypes, tls
 
 const NullCell* = "\x00"            ## cellule NULL
 type
@@ -17,8 +17,11 @@ type
     msg*, prc*: string
     line*, num*, sev*: int
     n*: int64
+  ColBrut* = tuple[nom: string, t: SqlType, nul: bool]
   Client* = ref object
-    sock: Socket
+    attente*: proc() {.closure.}     ## appelé avant la lecture de chaque paquet
+    brut*: proc(cols: seq[ColBrut], x: sink Row) {.closure.}      ## s'il est donné, reçoit les colonnes, puis les lignes en valeurs typées
+    net*: Canal                     ## la connexion, en clair ou chiffrée
     r: Rdr
     pkt: int
     last: bool                      ## dernier paquet du message reçu
@@ -29,23 +32,16 @@ type
     cols*: seq[Kol]
     rows*: seq[seq[string]]
 
-proc fd*(c: Client): int = int(c.sock.getFd)
-proc recvN(c: Client, n: int): string =
-  result = newString(n)
-  var k = 0
-  while k < n:
-    let g = c.sock.recv(addr result[k], n - k)
-    if g <= 0: raise newException(IOError, "connexion fermée par le serveur")
-    k += g
 proc packet(c: Client): bool =
   ## lit un paquet ; faux si le message est terminé
   if c.last: return false
-  let h = c.recvN(8)
+  if c.attente != nil: c.attente()
+  let h = c.net.recevoir(8)
   let n = (h[2].ord shl 8) or h[3].ord
   if n < 8: raise newException(IOError, "paquet TDS invalide")
   c.last = (h[1].ord and 1) != 0
   if c.r.i > 1_000_000: (c.r.b = c.r.b[c.r.i .. ^1]; c.r.i = 0)
-  c.r.b.add c.recvN(n - 8)
+  c.r.b.add c.net.recevoir(n - 8)
   true
 proc sendMsg(c: Client, typ: int, b: string) =
   var i = 0
@@ -58,14 +54,13 @@ proc sendMsg(c: Client, typ: int, b: string) =
     o.add b[i ..< i + k]
     i += k; inc id
     if fin: break
-  c.sock.send(o)
+  c.net.envoyer(o)
   c.r = Rdr(); c.last = false
   let cc = c
   c.r.more = proc(): bool = cc.packet
-proc sendAttention*(fd: int) =
+proc sendAttention*(net: Canal) =
   ## annulation ; peut être appelée d'un autre fil d'exécution
-  var p = "\x06\x01\x00\x08\x00\x00\x01\x00"
-  discard nativesockets.send(SocketHandle(fd), addr p[0], p.len.cint, 0.cint)
+  try: net.envoyer("\x06\x01\x00\x08\x00\x00\x01\x00") except CatchableError: discard
 
 proc numeric(t: SqlType): bool = t.id in Nums and t.id != tBit
 proc readTokens(c: Client) =
@@ -96,20 +91,31 @@ proc readTokens(c: Client) =
       let n = r.n(2)
       cols = @[]
       var ks: seq[Kol]
+      var bs: seq[ColBrut]
       if n != 0xFFFF:
         for _ in 1 .. n:
-          discard r.n(4); discard r.n(2)
+          discard r.n(4)
+          let nul = (r.n(2) and 1) != 0
           let q = typeAt()
           cols.add q
-          ks.add Kol(name: r.bv8, typ: q.t.typeName, num: q.t.numeric)
-        c.sink(Ev(k: evMeta, cols: ks))
+          bs.add (r.bv8, q.t, nul)
+          ks.add Kol(name: bs[^1].nom, typ: q.t.typeName, num: q.t.numeric)
+        if c.brut != nil: c.brut(bs, @[]) else: c.sink(Ev(k: evMeta, cols: ks))
     of 0xD1:
+      if c.brut != nil:
+        var x = newSeqOfCap[Value](cols.len)
+        for q in cols: x.add r.rdVal(q.t, q.fixed, true)
+        c.brut(@[], x); continue
       var o = newSeqOfCap[string](cols.len)
       for q in cols: o.add cell(r.rdVal(q.t, q.fixed, true), q.t)
       batch.add o
       if batch.len >= 256: flush()
     of 0xD2:
       let m = r.nb((cols.len + 7) div 8)
+      if c.brut != nil:
+        var x = newSeqOfCap[Value](cols.len)
+        for i, q in cols: x.add (if (m[i div 8].ord and (1 shl (i and 7))) != 0: Null else: r.rdVal(q.t, q.fixed, true))
+        c.brut(@[], x); continue
       var o = newSeqOfCap[string](cols.len)
       for i, q in cols: o.add (if (m[i div 8].ord and (1 shl (i and 7))) != 0: NullCell else: cell(r.rdVal(q.t, q.fixed, true), q.t))
       batch.add o
@@ -176,24 +182,49 @@ proc query*(c: Client, sql: string): seq[Res] =
     else: discard)
   if er != "": raise newException(ValueError, er)
   rs
-proc connect*(host: string, port: int, user, pwd, db: string, app = "Console SQL Nim"): Client =
+var
+  tlsMode* = "auto"                 ## auto : chiffrer si possible ; non ; exige ; strict (TDS 8)
+  tlsConfiance*: bool               ## exige, strict : accepter le certificat sans le vérifier
+  tlsCertificat*: string            ## seul certificat accepté (fichier PEM)
+  tlsCtx: Contexte                  ## créé par la première connexion, partagé ensuite
+proc connect*(host: string, port: int, user, pwd, db: string, app = "Console SQL Nim", modeTls = "", confianceTls = false): Client =
+  ## modeTls vide : le réglage général ; sinon auto, exige ou strict, pour cette connexion
+  let tlsMode = (if modeTls == "": tlsMode else: modeTls)
+  let tlsConfiance = (if modeTls == "": tlsConfiance else: confianceTls)
   let c = Client(pkt: 4096)
-  c.sock = newSocket()
-  c.sock.connect(host, Port(port), 8000)
-  c.sock.setSockOpt(OptNoDelay, true, level = 6)
-  # prélogin : cette console ne chiffre pas
+  let sock = newSocket()
+  sock.connect(host, Port(port), 8000)
+  sock.setSockOpt(OptNoDelay, true, level = 6)
+  c.net = nouveauCanal(sock)
+  let ferme = tlsMode in ["exige", "strict"]        # l'utilisateur refuse une connexion en clair
+  let sait = tlsMode != "non" and (ferme or tlsPresent())
+  var ctx = (if modeTls == "": tlsCtx else: nil)
+  if sait and ctx == nil:
+    ctx = contexteClient(ferme and not tlsConfiance and tlsCertificat == "")
+    if modeTls == "": tlsCtx = ctx
+  proc negocier(dansTds: bool) =
+    c.net.demanderTls(ctx, host, dansTds)
+    if tlsCertificat != "" and not c.net.memeCertificat(tlsCertificat): raise newException(IOError, "le certificat du serveur n'est pas celui de " & tlsCertificat)
+  if tlsMode == "strict": negocier(false)
   var o = ""
   var off = 5 * 2 + 1
   for (t, l) in [(0, 6), (1, 1)]: (o.add chr(t); o.add chr(off shr 8); o.add chr(off and 255); o.add chr(l shr 8); o.add chr(l and 255); off += l)
-  o.add "\xFF\x0F\x00\x07\xD0\x00\x00\x02"
+  o.add "\xFF\x0F\x00\x07\xD0\x00\x00"
+  o.add (if sait: '\1' else: '\2')                  # 1 : tout chiffrer, 2 : ne sait pas chiffrer
   c.sendMsg(0x12, o)
   while c.packet: discard
   let b = c.r.b
+  var rep = 2
   var i = 0
   while i + 4 < b.len and b[i] != '\xFF':
     let q = (b[i+1].ord shl 8) or b[i+2].ord
-    if b[i].ord == 1 and q < b.len and b[q].ord in [1, 3]: raise newException(IOError, "Ce serveur exige une connexion chiffrée (TLS), que cette console ne sait pas établir.")
+    if b[i].ord == 1 and q < b.len: rep = b[q].ord
     i += 5
+  if c.net.chiffre == "":
+    if rep in [1, 3]:
+      if not sait: raise newException(IOError, "ce serveur exige une connexion chiffrée" & (if tlsMode == "non": "" else: ", et OpenSSL est introuvable (dossier " & DossierOs & ")"))
+      negocier(true)
+    elif ferme: raise newException(IOError, "le serveur ne propose pas de connexion chiffrée")
   # login7
   var fx, vr = ""
   proc fld(x: string) =
@@ -217,4 +248,4 @@ proc connect*(host: string, port: int, user, pwd, db: string, app = "Console SQL
   let q = c.query("select @@spid, db_name()")
   c.spid = parseInt(q[0].rows[0][0]); c.db = q[0].rows[0][1]
   c
-proc close*(c: Client) = (try: c.sock.close except CatchableError: discard)
+proc close*(c: Client) = (try: c.net.fermer except CatchableError: discard)

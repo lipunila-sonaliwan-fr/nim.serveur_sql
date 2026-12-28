@@ -65,7 +65,6 @@ proc effacerSauvegarde(d: string) =
   for k, f in walkDir(d): removeFile(f)
   removeDir(d)
 
-proc mkRel(spec: string): Rel
 proc sendRel*(s: Sess, r: Rel, cmd = 0xC1)
 
 # ---------------------------------------------------------------- types
@@ -99,7 +98,7 @@ proc colPq(c: ColInfo, d: ColData, alive: Bits): PqCol =
         if v.i < (Epoque - 106000) * TicksDay or v.i > (Epoque + 106000) * TicksDay: loin = true
       if fin: (if loin: (result.l = lNone) else: result.unit = uNs)
   of tGuid: (result.t = pFixed; result.len = 16; result.l = lUuid)
-  of tBinary, tVarbinary, tImage, tTimestamp, tVariant: result.t = pBytes
+  of tBinary, tVarbinary, tImage, tTimestamp, tVariant, tVector, tGeog, tGeom: result.t = pBytes
   else: (result.t = pBytes; result.l = lString)
 proc refS(x: sink string): ref string = (new result; result[] = x)
 proc guidPq(x: string): string =
@@ -181,7 +180,7 @@ proc duLot(c: ColData, t: SqlType, p: PqCol, l: Lot) =
     of tTime: c.add dtv(ticks(l.ints[k]))
     of tSmallDT, tDateTime, tDateTime2: c.add dtv(if p.l == lNone: l.ints[k] else: ticks(l.ints[k]) + Epoque * TicksDay)
     of tGuid: c.add binv(guidPq(l.strs[k][]))
-    of tBinary, tVarbinary, tImage, tTimestamp: c.add Value(kind: vBin, s: l.strs[k])
+    of tBinary, tVarbinary, tImage, tTimestamp, tVector, tGeog, tGeom: c.add Value(kind: vBin, s: l.strs[k])
     of tVariant: (var r = Rd(s: l.strs[k][]); c.add r.rV)
     of tDTO: c.add convertTo(Value(kind: vStr, s: l.strs[k]), ty(tVarchar, -1), t)
     else: c.add Value(kind: vStr, s: l.strs[k])
@@ -259,6 +258,11 @@ proc genreDe(o: Obj): string =
   of oFunc: "FUNCTION"
   of oTrig: "TRIGGER"
   of oSeq: "SEQUENCE"
+  of oSyn: "SYNONYM"
+  of oLie: "LINKED SERVER"
+  of oAud: "AUDIT"
+  of oXsd: "XML SCHEMA COLLECTION"
+  of oLuc: "LUCENE INDEX"
   of oPF: "PARTITION FUNCTION"
   of oPS: "PARTITION SCHEME"
   of oType: "TYPE"
@@ -315,10 +319,13 @@ proc doBackup(s: Sess, st: Stmt) =
         if o.k == oTable and not o.tbl.schemaOnly: (f.fichier = nomFichier(vus, o); f.lignes = o.tbl.live)
         e.enreg.add r; e.fiches.add f
       var r = "B"
-      r.wS d.name; r.wI d.id; r.wI d.created; r.wI d.compat; r.wL d.schemas; r.add chr(ord(d.rcsi) + 2 * ord(d.snap))
+      r.wS d.name; r.wI d.id; r.wI d.created; r.wI d.compat; r.wL d.schemas; r.wFlags d
       e.enreg.add r
     # tout est figé : la suite se lit avec les autres sessions
-    if mode == mExclusif and s.enInstr <= 1: descendre()
+    if mode == mExclusif and s.enInstr <= 1:
+      besoins = default(Besoins)
+      for o in d.objs.values: (if o.tbl != nil: besoins.demander(o.tbl.acces, false))
+      descendre()
     enParquet:
       effacerSauvegarde(tmp)
       createDir(tmp)
@@ -338,7 +345,7 @@ proc doBackup(s: Sess, st: Stmt) =
         ls[0].ajouterVal(f.o.schema); ls[1].ajouterVal(f.o.name); ls[2].ajouterVal(f.o.genreDe)
         let v = f.fichier == ""
         ls[3].ajouterVal(f.lignes, v); ls[4].ajouterVal(f.taille, v); ls[5].ajouterVal(f.crc, v); ls[6].ajouterVal(f.fichier, v)
-        ls[7].ajouterVal(f.o.text, f.o.text == ""); ls[8].ajouterVal(e.enreg[i])
+        ls[7].ajouterVal((if f.o.chiffre: "" else: f.o.text), f.o.text == "" or f.o.chiffre); ls[8].ajouterVal(e.enreg[i])
       ls[0].ajouterVal(""); ls[1].ajouterVal(d.name); ls[2].ajouterVal("DATABASE")
       for i in 3 .. 5: ls[i].ajouterVal(0, true)
       ls[6].ajouterVal("", true); ls[7].ajouterVal("", true); ls[8].ajouterVal(e.enreg[^1])
@@ -518,12 +525,17 @@ proc doRestore(s: Sess, st: Stmt) =
       let versions = srv.versions
       q.rFlags b
       srv.versions = versions                # ne vaudra qu'une fois la base publiée
-      if mode == mExclusif and s.enInstr <= 1: descendre()
+      if mode == mExclusif and s.enInstr <= 1: (besoins = default(Besoins); descendre())      # les tables chargées ne sont encore à personne
       var vu = 0
+      var colls, ids: Table[int, int]
       for i in 0 ..< e.fiches.len - 1:
         var r = Rd(s: e.enreg[i], i: 1)
         let (_, o) = r.rObj
+        let vieux = o.id
         o.id = newId()
+        ids[vieux] = o.id
+        if o.k == oXsd: (colls[vieux] = o.id; poserCollection(o.id, o.pf))
+        for p in b.secu.perms.mitems: (if p.cls == 'O' and p.maj == vieux: p.maj = -o.id)      # les droits suivent l'objet ; négatif : déjà converti
         if o.tbl != nil:
           let t = o.tbl
           t.id = newId(); t.db = b
@@ -532,6 +544,9 @@ proc doRestore(s: Sess, st: Stmt) =
             s.chargerTable(t, ps[i], s.degre(ps[i].lignes.int), proc(n: int) = (fait += n; s.avancer(pct, vu, fait, total, st)))
             for x in t.ixs: (if not x.disabled and t.onTree(x): (t.build(x); s.ceQuiSuit))
         b.objs[okey(o.schema, o.name)] = o
+      for o in b.objs.values: (if o.k == oLuc: (let i = o.pf.find('\1'); o.pf = $ids.getOrDefault(parseInt(o.pf[0 ..< i])) & o.pf[i .. ^1]))
+      if colls.len > 0:                # les colonnes xml(collection) suivent leur collection
+        for o in b.objs.values: (if o.tbl != nil: (for c in o.tbl.cols: (if c.typ.id == tXml and c.typ.scale in colls: c.typ.scale = colls[c.typ.scale])))
       # publication
       if mode == mPartage: monter()
       atomicDec srv.activeTx; enCours = false
@@ -542,6 +557,9 @@ proc doRestore(s: Sess, st: Stmt) =
       if v != nil: srv.dbs.del k
       srv.dbs[k] = b
       srv.versions = false
+      for i in countdown(b.secu.perms.high, 0):
+        if b.secu.perms[i].cls == 'O': (if b.secu.perms[i].maj < 0: b.secu.perms[i].maj = -b.secu.perms[i].maj else: b.secu.perms.delete i)
+      atomicInc srv.verSecu
       for x in srv.dbs.values: (if x.rcsi or x.snap: srv.versions = true)
       try: checkpoint()
       except SqlErr as x:

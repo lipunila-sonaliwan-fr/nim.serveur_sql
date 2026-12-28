@@ -23,7 +23,8 @@ const Sures = toHashSet(["ISNULL", "COALESCE", "NULLIF", "IIF", "CHOOSE", "LEN",
   "QUOTENAME", "TRANSLATE", "STRING_ESCAPE", "FORMAT", "ABS", "SIGN", "CEILING", "FLOOR", "ROUND", "POWER", "SQRT", "SQUARE", "EXP", "LOG", "LOG10", "SIN",
   "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATN2", "COT", "DEGREES", "RADIANS", "PI", "GETDATE", "CURRENT_TIMESTAMP", "GETUTCDATE", "SYSDATETIME",
   "SYSUTCDATETIME", "DATEADD", "DATEDIFF", "DATEDIFF_BIG", "DATEPART", "DATENAME", "DATETRUNC", "YEAR", "MONTH", "DAY", "EOMONTH", "DATEFROMPARTS",
-  "DATETIMEFROMPARTS", "DATETIME2FROMPARTS", "SMALLDATETIMEFROMPARTS", "TIMEFROMPARTS", "ISDATE", "ISNUMERIC", "HASHBYTES"])
+  "DATETIMEFROMPARTS", "DATETIME2FROMPARTS", "SMALLDATETIMEFROMPARTS", "TIMEFROMPARTS", "ISDATE", "ISNUMERIC", "HASHBYTES",
+  "ISJSON", "JSON_VALUE", "JSON_QUERY", "JSON_MODIFY", "JSON_PATH_EXISTS", "JSON_CONTAINS", "VECTOR_DISTANCE", "VECTOR_NORM", "VECTOR_NORMALIZE", "VECTORPROPERTY"])
 proc sure(e: Expr): bool =
   ## calcul pur : ni sous-requête, ni fonction utilisateur, ni état de la session
   if e == nil: return true
@@ -32,7 +33,8 @@ proc sure(e: Expr): bool =
     of ekVar: not e.s.startsWith("@@")
     of ekBin, ekUn, ekAnd, ekOr, ekNot, ekIsNull, ekBetween, ekLike, ekInList, ekCase: true
     of ekCast: e.parts.len == 0
-    of ekFunc: e.over == nil and e.parts.len == 1 and e.s.toUpperAscii in Sures
+    of ekMethod: e.op == "\1g"
+    of ekFunc: e.s in ["\1dans", "\1parmi"] or e.s.startsWith("GEO::") or e.over == nil and e.parts.len == 1 and e.s.toUpperAscii in Sures
     else: false
   if e.sel != nil: return false
   if result: (for x in e.a: (if not x.sure: return false))
@@ -78,6 +80,14 @@ proc repartirLignes(s: Sess, c: Ctx, dop, n: int, corps: proc(w: Ouvrier, m, a, 
     if sansRetour: (for e in ch.causes: (if e != nil: raise e))         # rien à refaire : l'erreur est définitive
     return 0
   atomicInc mesures.morceaux, ch.prochain
+template enReserve(octets: int, body: untyped) =
+  ## une table de hachage de cette taille vit hors du cache : il lui cède la place
+  let r = (if pool.limit > 0: min(octets, pool.limit div 4) else: octets)
+  atomicInc(pool.used, r)
+  try:
+    evict(0)
+    body
+  finally: atomicDec(pool.used, r)
 proc nbMorceaux(dop, n: int, pas = 1024): int =
   ## borne du nombre de morceaux, pour réserver la place des résultats
   let v = n div (dop * 4)

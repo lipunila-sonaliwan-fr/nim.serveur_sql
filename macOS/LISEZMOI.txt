@@ -1,0 +1,9 @@
+OpenSSL pour macOS
+
+Placez ici libcrypto.3.dylib et libssl.3.dylib (ou .1.1.dylib).
+Même version pour les deux, et même processeur que le programme.
+Facultatif après « brew install openssl@3 » : le serveur trouve Homebrew tout seul.
+Une copie de Homebrew garde l'adresse d'origine de libcrypto. Pour qu'elle serve sur un Mac sans Homebrew, depuis ce dossier :
+    a=$(otool -L libssl.3.dylib | awk '/libcrypto/{print $1; exit}')
+    install_name_tool -change "$a" @loader_path/libcrypto.3.dylib libssl.3.dylib
+    codesign -f -s - libcrypto.3.dylib libssl.3.dylib

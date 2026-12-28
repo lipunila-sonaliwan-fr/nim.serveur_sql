@@ -12,6 +12,16 @@ type TCtx = ref object
   filt: Table[string, Fn]
 
 proc logged(t: Tbl): bool = not (t.isTemp or t.isVar)
+proc fermerLiens*(s: Sess)
+proc rompre(s: Sess)
+proc validerEngages(s: Sess)
+proc porterDecision(s: Sess, gt: string, q: seq[string])
+proc noterDecision(s: Sess)
+proc abandonner(s: Sess, gt: string)
+proc garderSuspendue*(s: Sess): bool
+proc objLie(nom: string): Obj
+proc insererDistant(s: Sess, st: Stmt, d: seq[string])
+proc modifierDistant(s: Sess, st: Stmt, d: seq[string], cmd: int)
 proc undoTo*(s: Sess, pos: int, garde = false) =
   ## garde : ROLLBACK ; les variables table conservent leur contenu
   let sp0 = souple
@@ -29,7 +39,7 @@ proc walPos(s: Sess): int64 {.inline.} = s.walBase + s.wal.len
 proc walPart(s: Sess) =
   ## envoie sur disque le début du journal de la transaction, avant sa validation
   if srv.wal != nil:
-    if s.txId == 0: (inc srv.lastTx; s.txId = srv.lastTx)
+    if s.txId == 0: s.txId = atomicAddFetch(addr srv.lastTx, 1, ATOMIC_RELAXED)
     var b = newStringOfCap(s.wal.len + 24)
     b.add 'P'; b.wI s.txId; b.wI s.walBase; b.add s.wal
     writeWal(b, sur = false)
@@ -49,12 +59,19 @@ proc walFin(s: Sess) = (s.wal = ""; s.walBase = 0; s.txId = 0; s.walKo = false)
 proc walValide(s: Sess) =
   ## écrit la validation ; si elle échoue, rien n'est validé
   if s.walKo: raise err(9002, "The transaction log could not be written during a partial rollback. Roll back the transaction.", 17, 2)
-  if s.txId == 0: writeWal(s.wal)
+  var pos = 0'i64
+  if s.txId == 0: pos = writeWal(s.wal, sur = false)
   else:
     var b = "C"
     b.wI s.txId; b.add s.wal
-    writeWal(b)
+    pos = writeWal(b, sur = false)
   s.walFin
+  if pos > 0 and srv.cfg.fsync:
+    # le disque est lent : les tables sont rendues pendant qu'il écrit. Les verrous de lignes, eux, tiennent jusqu'au bout
+    if mode == mPartage:
+      rendreMoteur()
+      try: walSync(pos) finally: s.prendre(true)
+    else: walSync(pos)
 proc beginTran*(s: Sess) =
   if s.tran == 0 and s.inExpr == 0:      # un RESTORE ou un recompactage attend la fin des transactions : on ne lui en ajoute pas
     while portail != 0 and portail != s.id and s.inStmt == 0:
@@ -63,21 +80,46 @@ proc beginTran*(s: Sess) =
   if s.tran == 0: (atomicInc srv.activeTx; s.tranIso = s.isolation; s.ddl = false)
   inc s.tran
 proc rollbackAll*(s: Sess) =
+  if s.engages.len > 0: s.rompre
+  s.repartie = false
   if mode == mPartage:
     exclusif: s.rollbackAll
     return
   s.undoTo(0, true)
+  if s.prepare != "":
+    if s.txId != 0 and srv.wal != nil: (var b = "A"; b.wI s.txId; writeWal(b))
+    s.prepare = ""
   s.undo.clear; s.walFin; s.saves.clear
   if s.tran > 0: atomicDec srv.activeTx
   s.tran = 0; s.doomed = false
   s.unlock
   autoCkpt()
 proc commitAll*(s: Sess) =
-  if mode == mPartage:
-    exclusif: s.commitAll
+  if s.engages.len > 0:
+    let q = s.engages
+    try: s.validerEngages
+    except SqlErr as e: (s.rollbackAll; raise e)
+    let gt = s.gtrid
+    s.engages = @[]
+    try: s.commitAll
+    except SqlErr as e:                  # la validation locale a échoué : la décision n'existe pas
+      if gt != "": (s.gtrid = ""; (for k in q: (if k in s.liens: s.liens[k].engage = true)); s.engages = q; s.rompre; s.abandonner(gt))
+      raise e
+    if gt != "": s.porterDecision(gt, q)
     return
+  s.repartie = false
+  if s.inExpr == 0 and s.inStmt == 0 and s.prepare == "" and not s.ddl and s.gtrid == "":
+    # valider ne demande que les tables modifiées
+    besoins = default(Besoins)
+    for t in s.tbls: besoins.demander(t.acces, true)
+    for (t, r) in s.chgs: besoins.demander(t.acces, true)
+    for (t, r) in s.rowLks: besoins.demander(t.acces, true)
+    if mode == mPartage: changer() else: descendre()
+  elif mode == mPartage: monter()
   try: s.walValide
   except SqlErr as e: (s.rollbackAll; raise e)
+  s.noterDecision
+  s.prepare = ""
   s.undo.clear; s.saves.clear
   if s.tran > 0: atomicDec srv.activeTx
   s.tran = 0; s.doomed = false
@@ -107,8 +149,12 @@ template atomic*(s: Sess, body: untyped) =
       s.unlock(true)
       autoCkpt()
 
+include comptes
+
 # ---- lignes ----
 proc tctx(s: Sess, t: Tbl): TCtx =
+  inc s.tacite                # calculs, contraintes et valeurs par défaut de la table : hors contrôle des droits
+  defer: dec s.tacite
   let r = TCtx(c: newCtx(s))
   r.sc = Scope(level: 0)
   for i, x in t.cols: r.sc.cols.add RCol(name: x.name, alias: t.name, typ: x.typ, nullable: x.nullable, o: i, tbl: t)
@@ -124,10 +170,12 @@ proc coerce(t: Tbl, i: int, v: Value, frm: SqlType): Value =
   if v.isNull:
     if not c.nullable: raise err(515, "Cannot insert the value NULL into column '" & c.name & "', table '" & t.fullName & "'; column does not allow nulls. INSERT fails.", 16, 2)
     return v
+  if frm.id == tXml and v.kind == vStr and v.s[].startsWith("\2"): discard convertTo(v, frm, ty(tNVarchar, -1))     # lève 493
   if c.typ.len > 0:
     if v.kind == vStr and c.typ.id in Strs and v.s[].len > c.typ.len and charLen(trimEnd(v.s[])) > c.typ.len: discard trunc(t, c, v)
     if v.kind == vBin and c.typ.id in Bins and v.s[].len > c.typ.len: discard trunc(t, c, v)
-  if same(frm, c.typ) and v.kind != vStr: v else: convertTo(v, frm, c.typ)
+  result = (if same(frm, c.typ) and v.kind != vStr: v else: convertTo(v, frm, c.typ))
+  if result.kind == vStr: result.aux = c.typ.coll.deCol      # la valeur suit désormais les règles de sa colonne
 proc describeKey(t: Tbl, x: Index, r: int): string =
   var p: seq[string]
   for k in x.keys: (let v = t.data[k.c].get(r); p.add (if v.isNull: "<NULL>" else: toStr(v, t.cols[k.c].typ, (if v.kind == vBin: 1 else: 0))))
@@ -172,11 +220,13 @@ proc findRows(t: Tbl, cols: seq[int], v: Row): seq[int] =
   if ix == nil:
     var k = "fk"
     for c in cols: k.add $c & ","
+    prendreIndex()                 # deux sessions peuvent contrôler leurs clés contre la même table
     if k notin t.autoIx:
       let a = Index(name: "(fk)", id: -1)
       for c in cols: a.keys.add (c, false)
       t.autoIx[k] = a
     ix = t.autoIx[k]
+    rendreIndex()
   for r in t.seek(ix, v): result.add r
 proc fkParent(s: Sess, t: Tbl, f: Fk): tuple[p: Tbl, cols: seq[int]] =
   let p = s.findTbl(f.refT)
@@ -258,24 +308,33 @@ proc fire(s: Sess, tr: seq[Obj], t: Tbl, ins, del: Rows, cols: seq[string]) =
     let fr = s.frame
     s.frame = f; inc s.nest; inc s.inExpr
     let auto = s.tran == 0
+    let xa = s.xabort
+    s.xabort = true                     # comme dans SQL Server : dans un déclencheur, toute erreur arrête le lot et annule la transaction
     try:
       s.stat("trig" & o.name, "Déclencheur", o.schema & "." & o.name):
         if n != nil: n.read += ins.len + del.len
         s.rowcount = max(ins.len, del.len)
         if auto: inc s.tran; inc srv.activeTx
-        s.hoist(o.st.body)
-        discard s.runBody(o.st.body)
+        s.enTantQue(o):
+          s.hoist(o.st.body)
+          discard s.runBody(o.st.body)
         if auto:
           if s.tran == 0: raise err(3609, "The transaction ended in the trigger. The batch has been aborted.")
           dec s.tran; dec srv.activeTx
         elif s.tran == 0: raise err(3609, "The transaction ended in the trigger. The batch has been aborted.")
     except SqlErr as e:
       if auto and s.tran > 0: s.tran = 0; dec srv.activeTx
+      elif s.tran > 0 and s.xabort: s.doomed = true
+      if s.xabort: e.abat = true
       raise e
-    finally: s.frame = fr; dec s.nest; dec s.inExpr
+    finally: s.xabort = xa; s.frame = fr; dec s.nest; dec s.inExpr
     s.rowcount = rc
 
+proc coerceNoeud(v: Value, t: SqlType): Value =
+  ## lève 493 si la valeur est une ligne de .nodes(), qui n'a de sens que pour les méthodes XML
+  if v.kind == vStr and v.s[].startsWith("\2"): convertTo(v, t, ty(tNVarchar, -1)) else: v
 proc sendRel*(s: Sess, r: Rel, cmd = 0xC1) =
+  for i, x in r.cols: (if x.typ.id == tXml and r.rows.len > 0: discard coerceNoeud(r.rows[0][i], x.typ))
   s.sink.meta(r.cols)
   let lim = if s.rcLimit > 0: min(s.rcLimit, r.rows.len) else: r.rows.len
   if not s.fmtonly: (for i in 0 ..< lim: s.sink.row(r.rows[i]))
@@ -286,7 +345,7 @@ proc insertRows(s: Sess, t: Tbl, cols: seq[int], types: seq[SqlType], rows: Rows
 proc output(s: Sess, st: Stmt, t: Tbl, ins, del: Rows, src: Rel = nil, act: seq[string] = @[]) =
   if st.output.len == 0: return
   var rc: seq[RCol]
-  for a in ["inserted", "deleted"]: (for i, x in t.cols: rc.add RCol(name: x.name, alias: a, typ: x.typ, nullable: true, u: (if a == "inserted": 0 else: 1), o: i))
+  for a in ["inserted", "deleted"]: (for i, x in t.cols: rc.add RCol(name: x.name, alias: a, typ: x.typ, nullable: true, u: (if a == "inserted": 0 else: 1), o: i, mq: s.marque(t, x)))
   if act.len > 0: rc.add RCol(name: "$action", typ: ty(tNVarchar, 10), u: 2)
   if src != nil: (for x in src.cols: (var y = x; y.u += 10; rc.add y))
   let sc = Scope(cols: rc, level: 0)
@@ -294,10 +353,10 @@ proc output(s: Sess, st: Stmt, t: Tbl, ins, del: Rows, src: Rel = nil, act: seq[
   var fs: seq[Fn]
   for it in st.output:
     if it.e.k == ekStar:
-      for i, x in rc: (if ciEq(x.alias, it.e.parts[0]): (r.cols.add RCol(name: x.name, typ: x.typ, nullable: true); fs.add (proc(i: int): Fn = (proc(c: Ctx): Value = c.cur[0][][i]))(i)))
+      for i, x in rc: (if ciEq(x.alias, it.e.parts[0]): (r.cols.add RCol(name: x.name, typ: x.typ, nullable: true, mq: x.mq); fs.add (proc(i: int): Fn = (proc(c: Ctx): Value = c.cur[0][][i]))(i)))
     else:
       let ce = s.compile(it.e, sc)
-      r.cols.add RCol(name: (if it.alias != "": it.alias elif it.e.k == ekCol: it.e.parts[^1] else: ""), typ: ce.t, nullable: true); fs.add ce.f
+      r.cols.add RCol(name: (if it.alias != "": it.alias elif it.e.k == ekCol: it.e.parts[^1] else: ""), typ: ce.t, nullable: true, mq: s.masqueDe(it.e, sc)); fs.add ce.f
   let c = newCtx(s)
   for i in 0 ..< max(ins.len, del.len):
     var row: Row
@@ -309,6 +368,7 @@ proc output(s: Sess, st: Stmt, t: Tbl, ins, del: Rows, src: Rel = nil, act: seq[
     var o: Row
     for f in fs: o.add f(c)
     r.rows.add o
+  discard s.masquer(r)
   if st.outInto != nil:
     let tg = if st.outInto.k == tsVar: s.findVar(st.outInto.parts[0]).tbl else: s.findTbl(st.outInto.parts)
     if tg == nil: raise err(208, "Invalid object name '" & st.outInto.parts.join(".") & "'.")
@@ -531,6 +591,7 @@ proc rowsFor(s: Sess, st: Stmt, t: Tbl, alias: string, extra: HashSet[string]): 
   let c = newCtx(s)
   var u = 0
   let r = try: s.planGroup(frm, preds, base, 0, c, need, extra, u) finally: s.ridTbl = nil
+  s.dernierNd = r.nd
   (r, c, Scope(cols: r.cols, parent: base, level: 0))
 proc deepSrcNames(x: Src, need: var HashSet[string]) =
   var acc: seq[string]
@@ -559,12 +620,35 @@ proc lockDml(s: Sess, t: Tbl, hints: seq[string], n: int) =
   if "TABLOCKX" in hints or "TABLOCK" in hints: s.lockTbl(t, lkX)
   else: s.lockTbl(t, lkIX)
   if srv.cfg.escal > 0 and n >= srv.cfg.escal and not t.allMine(s.id): s.escalade(t, lkX)
+proc exigeCible(s: Sess, st: Stmt, perm: string, t: Tbl, view: Obj, cols: openArray[string]) =
+  ## INSERT, UPDATE ou DELETE sur la cible ; et SELECT sur elle si l'instruction en lit des colonnes
+  if s.estSysadmin and not auditActif(): return
+  if t != nil and s.cibleOk == t: (s.cibleOk = nil; return)
+  var o: Obj
+  var d = s.db
+  if view != nil: (o = view; d = s.resolve(if st.tgt.parts.len > 0: st.tgt.parts else: @[view.name]).db)
+  elif t != nil and not t.isTemp and not t.isVar: (d = s.baseDe(t); o = d.objs.getOrDefault(okey(t.schema, t.name)))
+  if o == nil: return
+  if s.libre(d, o): (s.auditerAcces(perm, d, o, true); return)
+  s.exige(perm, d, o, cols)
+  var lues: HashSet[string]
+  namesE(st.where, lues)
+  if perm == "UPDATE": (for x in st.sets: (namesE(x.e, lues); (if x.setOp notin ["", "="] and x.alias != "": lues.incl lc(x.alias))))
+  for x in st.output: namesE(x.e, lues)
+  for x in st.frm: deepSrcNames(x, lues)
+  if lues.len == 0: return
+  var cs: seq[string]
+  for c in (if t != nil: t.cols.mapIt(lc(it.name)) else: s.viewCols(view).mapIt(lc(it.name))): (if c in lues or "*" in lues: cs.add c)
+  if cs.len > 0: s.exige("SELECT", d, o, cs)
 proc doInsert(s: Sess, st: Stmt) =
   if st.tgt.k == tsName and st.tgt.parts.len == 1 and s.frame.ins != nil and st.tgt.parts[0].ciEq("inserted"): raise err(286, "The logical tables INSERTED and DELETED cannot be updated.")
+  let dist = s.distant(st.tgt.parts)
+  if dist.len > 0: (s.insererDistant(st, dist); return)
   var t: Tbl
   var key = ""
   var view: Obj
   (t, _, key, view) = s.targetOf(st)
+  s.exigeCible(st, "INSERT", t, view, [])
   if view != nil:
     let tr = s.triggers(key, "INSERT", "INSTEAD")
     if tr.len == 0:
@@ -575,7 +659,7 @@ proc doInsert(s: Sess, st: Stmt) =
   var shape = t
   if view != nil:
     shape = Tbl(name: view.name, schema: view.schema)
-    for i, c in s.viewCols(view): shape.cols.add ColInfo(name: c.name, typ: c.typ, nullable: true)
+    for i, c in s.viewCols(view): shape.cols.add ColInfo(name: c.name, typ: c.typ, nullable: true, masque: (if '|' in c.mq: c.mq.split('|', 1)[1] else: ""))
   var cols: seq[int]
   if st.cols.len > 0:
     for n in st.cols:
@@ -615,7 +699,7 @@ proc doInsert(s: Sess, st: Stmt) =
       r.rows.add y
     for tt in types: r.cols.add RCol(typ: tt)
   else:
-    r = s.execSelect(st.sel, s.withScope(st), newCtx(s))
+    r = s.masquer(s.execSelect(st.sel, s.withScope(st), newCtx(s)))
   if r.cols.len != cols.len and not st.flag: raise err((if st.cols.len == 0: 213 else: 120), (if st.cols.len == 0: "Column name or number of supplied values does not match table definition." else: "The select list for the INSERT statement contains " & (if r.cols.len < cols.len: "fewer" else: "more") & " items than the insert list. The number of SELECT values must match the number of INSERT columns."))
   if st.top != nil: (let k = s.evalK(st.top).i.int; (if r.rows.len > k: r.rows.setLen k))
   var ts: seq[SqlType]
@@ -632,6 +716,7 @@ proc doInsert(s: Sess, st: Stmt) =
       s.fire(ti, shape, ins, nil, st.cols)
     else:
       s.stat("insert", "Insertion", t.fullName):
+        if n != nil: n.tbl = t
         let want = st.output.len > 0 or t.logged and s.triggers(key, "INSERT", "AFTER").len > 0
         ins = s.insertRows(t, cols, ts, r.rows, want = want)
         if n != nil: n.read += r.rows.len; n.outp += r.rows.len; n.pages += t.pages(r.rows.len); n.detail = $t.ixs.len & " index à maintenir"
@@ -643,18 +728,81 @@ proc doInsert(s: Sess, st: Stmt) =
     s.rowcount = r.rows.len
   s.sink.done((if s.nocount: -1 else: s.rowcount), 0xC3)
 
+proc cibleDistante(s: Sess, st: Stmt): seq[string] =
+  ## la cible d'un UPDATE ou d'un DELETE, éventuellement nommée par son alias dans FROM
+  if st.tgt == nil or st.tgt.k != tsName: return
+  var parts = st.tgt.parts
+  proc voir(x: Src) =
+    if x == nil: return
+    if x.k == tsName and st.tgt.parts.len == 1 and ciEq(x.alias, st.tgt.parts[0]): parts = x.parts
+    voir(x.l); voir(x.r)
+  for x in st.frm: voir(x)
+  s.distant(parts)
+proc nouveauCurseur(st: Stmt): Cursor =
+  result = Cursor(sel: st.sel, pos: -1)
+  for (k, v) in st.opts: (if k == "OF": result.colsMaj.add v elif result.lecture == "": result.lecture = v)
+proc ouvrirCurseur(s: Sess, c: Cursor) =
+  ## lit la requête du curseur ; si elle s'y prête, garde le numéro de ligne de chaque table pour WHERE CURRENT OF
+  c.tbls = @[]
+  let q = c.sel
+  var pourquoi = c.lecture
+  if pourquoi == "":
+    if q.setop != "" or q.isDist or q.group.len > 0 or q.groupSets.len > 0 or q.having != nil: pourquoi = "DISTINCT, GROUP BY ou UNION"
+    for it in q.items: walk(it.e, proc(x: Expr): bool = (if x.isAgg and x.over == nil: pourquoi = "agrégat"); true)
+  var ts: seq[tuple[t: Tbl, alias: string]]
+  if pourquoi == "":
+    proc voir(x: Src) =
+      if x == nil: return
+      if x.k in {tsName, tsVar} and x.asOf == nil and not x.asOfAll and not (x.k == tsName and x.parts.len == 1 and q.ctes.anyIt(ciEq(it.name, x.parts[0]))):
+        let t = (if x.k == tsVar: s.findVar(x.parts[0]).tbl else: s.findTbl(x.parts))
+        if t != nil: ts.add (t, x.alias)
+      voir(x.l); voir(x.r)
+    for x in q.frm: voir(x)
+    if ts.len == 0: pourquoi = "aucune table modifiable"
+  c.lecture = pourquoi
+  if ts.len == 0: (c.rel = s.masquer(s.execSelect(q, nil, newCtx(s))); return)
+  let q2 = Select()
+  q2[] = q[]
+  for x in ts: q2.items.add SelItem(e: Expr(k: ekCol, parts: @[x.alias, "$rid"], src: q.src), alias: "$rid")
+  s.ridsCur = ts
+  c.rel = (try: s.masquer(s.execSelect(q2, nil, newCtx(s))) finally: s.ridsCur = @[])
+  c.rel.cols.setLen c.rel.cols.len - ts.len
+  for x in ts: c.tbls.add (x.t, x.alias, x.t.gen)
+proc ligneCourante(s: Sess, st: Stmt, t: Tbl, alias: string): tuple[r: Rel, ctx: Ctx, sc: Scope] =
+  ## la ligne de t sur laquelle se trouve le curseur, relue telle qu'elle est maintenant
+  let c = s.cursorOf(st.s)
+  if not c.open: raise err(16917, "Cursor is not open.")
+  if c.lecture != "": raise err(16929, "The cursor is READ ONLY. (" & c.lecture & ")")
+  if c.pos < 0 or c.pos >= c.rel.rows.len: raise err(16931, "There are no rows in the current fetch buffer.")
+  var k = -1
+  for i, x in c.tbls: (if x.t == t and (k < 0 or ciEq(x.alias, alias)): k = i)
+  if k < 0: raise err(16933, "The cursor does not include the table being modified or the table is not updatable through the cursor.")
+  let v = c.rel.rows[c.pos][c.rel.cols.len + k]
+  if v.isNull or c.tbls[k].gen != t.gen: raise err(16947, "No rows were updated or deleted.")
+  let r = v.i.int
+  if not t.prive: s.lockRow(t, r, lkX)
+  if not t.alive[r]: raise err(16947, "No rows were updated or deleted.")
+  let base = s.withScope(st)
+  let rel = Rel(rows: newRows())
+  for i, x in t.cols: rel.cols.add RCol(name: x.name, alias: alias, typ: x.typ, nullable: x.nullable, o: i, tbl: t, mq: s.marque(t, x))
+  rel.cols.add RCol(name: "$rid", alias: alias, typ: ty(tInt), o: 9999, hidden: true)
+  rel.rows.add t.getRow(r) & @[iv(r)]
+  (rel, newCtx(s), Scope(cols: rel.cols, parent: base, level: 0))
 proc majLignes(s: Sess, st: Stmt, t: Tbl, alias, key: string, cteQ: Select)
 proc doUpdate(s: Sess, st: Stmt) =
+  let dist = s.cibleDistante(st)
+  if dist.len > 0: (s.modifierDistant(st, dist, 0xC5); return)
   if st.s != "":     # where current of
     let cu = s.cursorOf(st.s)
-    discard cu
-    raise err(50000, "UPDATE ... WHERE CURRENT OF n'est pas pris en charge ; utilisez la clé primaire.")
+    for x in st.sets: (if cu.colsMaj.len > 0 and x.alias != "" and not cu.colsMaj.anyIt(ciEq(it, x.alias)): raise err(16932, "The cursor has a FOR UPDATE list and the requested column to be updated is not in this list."))
   var (t, alias, key, view) = s.targetOf(st)
+  s.exigeCible(st, "UPDATE", t, view, st.sets.filterIt(it.alias != "").mapIt(lc(it.alias)))
   if t == nil and view != nil and s.triggers(key, "UPDATE", "INSTEAD").len == 0:
     let b = s.simpleView(view)
     if b == nil: raise err(4405, "View or function '" & view.name & "' is not updatable because the modification affects multiple base tables.")
     st.tgt.parts = @[b.schema, b.name]
     if view.st.sel.where != nil: st.where = (if st.where == nil: view.st.sel.where else: Expr(k: ekAnd, a: @[st.where, view.st.sel.where], src: st.src))
+    s.cibleOk = b
     s.doUpdate(st); return
   # UPDATE à travers une CTE ou une sous-requête du FROM : with t as (select top (1) ... order by ...) update t set ...
   var cteQ: Select
@@ -666,6 +814,8 @@ proc doUpdate(s: Sess, st: Stmt) =
     if cteQ.setop == "" and cteQ.frm.len == 1 and cteQ.frm[0].k == tsName and cteQ.group.len == 0 and not cteQ.isDist: t = s.findTbl(cteQ.frm[0].parts)
     if t == nil: raise err(4405, "View or function '" & alias & "' is not updatable because the modification affects multiple base tables.")
     key = okey(t.schema, t.name)
+    s.exigeTable("UPDATE", t, st.sets.filterIt(it.alias != "").mapIt(lc(it.alias)))
+    s.exigeTable("SELECT", t)
     let base = cteQ.items
     cteQ.items.add SelItem(e: Expr(k: ekCol, parts: @[cteQ.frm[0].alias, "$rid"]), alias: "rid0")
     var sets = st.sets
@@ -683,12 +833,13 @@ proc doUpdate(s: Sess, st: Stmt) =
   if t == nil: raise err(50000, "UPDATE sur une vue avec déclencheur INSTEAD OF UPDATE : non pris en charge.")
   s.majLignes(st, t, alias, key, nil)
 proc majLignes(s: Sess, st: Stmt, t: Tbl, alias, key: string, cteQ: Select) =
+  if st.s != "" and cteQ != nil: raise err(16930, "UPDATE … WHERE CURRENT OF vise une table ou une vue, pas une CTE.")
   var need: HashSet[string]
   for x in st.sets: namesE(x.e, need)
   if st.output.len > 0: (for x in st.output: namesE(x.e, need))
   s.atomic:
     s.lockDml(t, st.tgt.hints, 0)
-    let (r, c, sc) = (if cteQ == nil: s.rowsFor(st, t, alias, need) else: (block:
+    let (r, c, sc) = (if st.s != "": s.ligneCourante(st, t, alias) elif cteQ == nil: s.rowsFor(st, t, alias, need) else: (block:
       s.ridTbl = t; s.ridAlias = cteQ.frm[0].alias
       let base = s.withScope(st)
       let f = Select(items: @[SelItem(e: Expr(k: ekStar))], frm: @[Src(k: tsSub, sel: cteQ, alias: alias)], where: st.where, src: st.src)
@@ -708,16 +859,18 @@ proc majLignes(s: Sess, st: Stmt, t: Tbl, alias, key: string, cteQ: Select) =
         if i < 0: raise err(207, "Invalid column name '" & x.alias & "'.")
         if i in cols: raise err(264, "The column name '" & x.alias & "' is specified more than once in the SET clause or column list of an INSERT. A column cannot be assigned more than one value in the same clause.")
         if x.e.k == ekSlot: ce = (if t.cols[i].def == nil: konstCE(Null, t.cols[i].typ) else: s.compile(t.cols[i].def, nil))
-        else: ce = s.compile(x.e, sc)
+        else:
+          ce = s.compile(x.e, sc)
+          if s.masques: ce = s.masqueCE(ce, s.masqueDe(x.e, sc))
         if x.setOp != "=" and x.setOp != "":
           let tt = t
-          ce = s.arith(x.setOp[0..0], CE(t: t.cols[i].typ, nullable: true, f: (proc(i: int): Fn = (proc(c: Ctx): Value = tt.data[i].get(c.cur[0][][rid].i.int)))(i)), ce)
+          ce = s.arith(x.setOp[0 .. ^2], CE(t: t.cols[i].typ, nullable: true, f: (proc(i: int): Fn = (proc(c: Ctx): Value = tt.data[i].get(c.cur[0][][rid].i.int)))(i)), ce)
         cols.add i; fs.add ce.f; ts.add ce.t
         if x.setVar != "": (let b = s.findVar(x.setVar); bx.add (b, s.toT(ce, b.t).f))
       else:
         let b = s.findVar(x.setVar)
         ce = s.compile(x.e, sc)
-        if x.setOp != "=": ce = s.arith(x.setOp[0..0], CE(t: b.t, nullable: true, f: proc(c: Ctx): Value = b.v), ce)
+        if x.setOp != "=": ce = s.arith(x.setOp[0 .. ^2], CE(t: b.t, nullable: true, f: proc(c: Ctx): Value = b.v), ce)
         bx.add (b, s.toT(ce, b.t).f)
     var ids: seq[int32]
     var vals: Rows
@@ -731,7 +884,7 @@ proc majLignes(s: Sess, st: Stmt, t: Tbl, alias, key: string, cteQ: Select) =
       let id = r.rows[i][rid].i.int
       if seen.deja(id): continue
       c.cur[0] = r.rows.at(i)
-      for (b, f) in bx: b.v = f(c)
+      for (b, f) in bx: b.v = nu(f(c))
       var v = newSeqOfCap[Value](fs.len)
       for f in fs: v.add f(c)
       ids.add id.int32; vals.add v
@@ -750,6 +903,7 @@ proc majLignes(s: Sess, st: Stmt, t: Tbl, alias, key: string, cteQ: Select) =
       s.fire(ti, t, res.ins, res.del, cn)
     else:
       s.stat("update", "Mise à jour", t.fullName):
+        if n != nil: n.tbl = t
         let want = st.output.len > 0 or t.logged and (s.triggers(key, "UPDATE", "AFTER").len > 0 or s.children(t).len > 0)
         r.rows = nil
         if cols.len > 0: res = s.updateRows(t, ids, cols, vals, ts, want)
@@ -763,13 +917,16 @@ proc majLignes(s: Sess, st: Stmt, t: Tbl, alias, key: string, cteQ: Select) =
   s.sink.done((if s.nocount: -1 else: s.rowcount), 0xC5)
 
 proc doDelete(s: Sess, st: Stmt) =
-  if st.s != "": raise err(50000, "DELETE ... WHERE CURRENT OF n'est pas pris en charge ; utilisez la clé primaire.")
+  let dist = s.cibleDistante(st)
+  if dist.len > 0: (s.modifierDistant(st, dist, 0xC4); return)
   var (t, alias, key, view) = s.targetOf(st)
+  s.exigeCible(st, "DELETE", t, view, [])
   if t == nil and view != nil and s.triggers(key, "DELETE", "INSTEAD").len == 0:
     let b = s.simpleView(view)
     if b == nil: raise err(4405, "View or function '" & view.name & "' is not updatable because the modification affects multiple base tables.")
     st.tgt.parts = @[b.schema, b.name]
     if view.st.sel.where != nil: st.where = (if st.where == nil: view.st.sel.where else: Expr(k: ekAnd, a: @[st.where, view.st.sel.where], src: st.src))
+    s.cibleOk = b
     s.doDelete(st); return
   if t == nil:
     # DELETE à travers une CTE : with d as (select ..., row_number() ... from t) delete from d where rn > 1
@@ -779,6 +936,8 @@ proc doDelete(s: Sess, st: Stmt) =
         var bt: Tbl
         if q.setop == "" and q.frm.len == 1 and q.frm[0].k == tsName: bt = s.findTbl(q.frm[0].parts)
         if bt == nil: raise err(4405, "View or function '" & x.name & "' is not updatable because the modification affects multiple base tables.")
+        s.exigeTable("DELETE", bt)
+        s.exigeTable("SELECT", bt)
         let q2 = Select(); q2[] = q[]
         q2.items.add SelItem(e: Expr(k: ekCol, parts: @[q.frm[0].alias, "$rid"]), alias: "rid0")
         s.atomic:
@@ -799,7 +958,7 @@ proc doDelete(s: Sess, st: Stmt) =
   if st.output.len > 0: (for x in st.output: namesE(x.e, need))
   s.atomic:
     s.lockDml(t, st.tgt.hints, 0)
-    let (r, c, sc) = s.rowsFor(st, t, alias, need)
+    let (r, c, sc) = (if st.s != "": s.ligneCourante(st, t, alias) else: s.rowsFor(st, t, alias, need))
     s.lockDml(t, st.tgt.hints, r.rows.len)
     let rid = sc.findIn(@["$rid"])
     var ids: seq[int32]
@@ -817,6 +976,7 @@ proc doDelete(s: Sess, st: Stmt) =
       s.fire(ti, t, nil, del, @[])
     else:
       s.stat("delete", "Suppression", t.fullName):
+        if n != nil: n.tbl = t
         del = s.deleteRows(t, ids, want = st.output.len > 0 or t.logged and s.triggers(key, "DELETE", "AFTER").len > 0)
         if n != nil: n.read += r.rows.len; n.outp += ids.len; n.pages += t.pages(ids.len)
       s.output(st, t, nil, del)
@@ -828,6 +988,12 @@ proc doDelete(s: Sess, st: Stmt) =
 proc doMerge(s: Sess, st: Stmt) =
   let (t, _, key, _) = s.targetOf(st)
   if t == nil: raise err(50000, "MERGE : la cible doit être une table.")
+  s.exigeTable("SELECT", t)
+  for a in st.acts:
+    case a.act
+    of 'D': s.exigeTable("DELETE", t)
+    of 'I': s.exigeTable("INSERT", t)
+    else: s.exigeTable("UPDATE", t, a.sets.mapIt(lc(it.alias)))
   s.atomic:
     s.lockTbl(t, lkX)          # la cible est lue en entier : verrou de table
     let base = s.withScope(st)
@@ -840,13 +1006,15 @@ proc doMerge(s: Sess, st: Stmt) =
     let rt = s.planGroup(@[tg], none, base, 0, c, star, star, u)
     s.ridTbl = nil
     let rs0 = s.planGroup(st.frm, none, base, 0, c, star, star, u)
-    let rs = Rel(cols: rs0.cols & @[RCol(name: "$src", typ: ty(tInt), hidden: true)], rows: newRows())
+    let rs = Rel(cols: rs0.cols & @[RCol(name: "$src", typ: ty(tInt), hidden: true)], rows: newRows(), nd: rs0.nd)
     for i in 0 ..< rs0.rows.len: (var x = rs0.rows.take(i); x.add iv(1); rs.rows.add x)
     var byS = false
     for a in st.acts: (if a.bySource: byS = true)
     var on: seq[Expr]
     conj(st.where, on)
     let r = s.outerJoin(rs, rt, on, (if byS: jFull else: jLeft), base, 0, c, Src(r: tg))
+    s.dernierNd = r.nd
+    if s.node != nil and s.planVrai != '\0': s.node.kids.add StatNode(op: "Mise à jour", key: "merge", obj: "", tbl: (try: s.findTbl(tg.parts) except SqlErr: nil), execs: 1, ent: (if r.nd != nil: @[r.nd] else: @[]))
     let sc = Scope(cols: r.cols, parent: base, level: 0)
     let (rid, sr) = (sc.findIn(@["$rid"]), sc.findIn(@["$src"]))
     type A = object
@@ -917,9 +1085,15 @@ proc addObj(s: Sess, db: Db, o: Obj) =
   db.objs[k] = o
   s.undo.add Undo(k: uProc, p: proc() = (if old == nil: d.objs.del k else: d.objs[k] = old))
   if d.name != "tempdb": s.wal.wObj(d, o)
-proc delObj(s: Sess, db: Db, k: string) =
+proc indexLucDe(d: Db, id: int): seq[Obj]
+proc delObj(s: Sess, db: Db, k: string, renomme = false) =
   let old = db.objs[k]
   let d = db
+  if not renomme and d.secu.perms.anyIt(it.cls == 'O' and it.maj == old.objId):       # les droits disparaissent avec l'objet
+    s.secuChange(d, proc() =
+      for i in countdown(d.secu.perms.high, 0):
+        if d.secu.perms[i].cls == 'O' and d.secu.perms[i].maj == old.objId: d.secu.perms.delete i)
+  if not renomme and old.k in {oTable, oView} and d.name != "tempdb": (for x in d.indexLucDe(old.id): s.delObj(d, okey(x.schema, x.name)))
   if d.name != "tempdb": s.ddl = true
   db.objs.del k
   s.undo.add Undo(k: uProc, p: proc() = d.objs[k] = old)
@@ -950,6 +1124,7 @@ proc addIndex(s: Sess, t: Tbl, c: Constr) =
   for k in c.cols:
     let i = t.colIdx(k.n)
     if i < 0: raise err(1911, "Column name '" & k.n & "' does not exist in the target table or view.")
+    if not c.column and t.cols[i].typ.id in Opaques: raise err(1978, "Column '" & k.n & "' in table '" & t.name & "' is of a type that is invalid for use as a key column in an index or statistics.")
     if not c.column: x.keys.add (i, k.desc) else: x.incl.add i
     if x.pk: t.cols[i].nullable = false
   for k in c.incl:
@@ -958,7 +1133,18 @@ proc addIndex(s: Sess, t: Tbl, c: Constr) =
     x.incl.add i
   if c.column and x.incl.len == 0: (for i in 0 ..< t.cols.len: x.incl.add i)
   x.filter = c.filter
-  x.compress = (if c.column: "COLUMNSTORE" else: c.opts.optV("DATA_COMPRESSION"))
+  if c.special != "":
+    if c.cols.len != 1: raise err(102, "Incorrect syntax near ','.", 15)
+    let i = x.incl[0]
+    let (g, ct) = (c.special[1], t.cols[i].typ)
+    let mauvais = (case g
+      of 'V': ct.id != tVector
+      of 'G': ct.id notin Geos
+      else: ct.id != tJson)
+    if mauvais: raise err(1978, "Column '" & t.cols[i].name & "' in table '" & t.name & "' is of a type that is invalid for use as a key column in an index or statistics.")
+    if g == 'G' and not t.ixs.anyIt(it.pk and it.clustered): raise err(12008, "Table '" & t.fullName & "' does not have a clustered primary key as required by the spatial index. Make sure that the primary key column exists on the table before creating a spatial index.")
+    for y in t.ixs: (if g != 'G' and y.genre == g and y.incl == x.incl: raise err(1913, "The operation failed because an index of the same kind already exists on column '" & t.cols[i].name & "': '" & y.name & "'."))
+  x.compress = (if c.special != "": c.special elif c.column: "COLUMNSTORE" else: c.opts.optV("DATA_COMPRESSION"))
   x.onPart = c.onPart
   var m = (if x.clustered: 0 else: 1)
   for y in t.ixs: m = max(m, y.id)
@@ -977,11 +1163,16 @@ proc addIndex(s: Sess, t: Tbl, c: Constr) =
       if seen.containsOrIncl(key(k)): raise err(1505, "The CREATE UNIQUE INDEX statement terminated because a duplicate key was found for the object name '" & t.fullName & "' and the index name '" & x.name & "'. The duplicate key value is " & t.describeKey(x, r) & ".")
   t.ixs.add x
   if t.onTree(x): t.build(x)
+  if x.genre != '\0' and s.dry == 0: discard s.special(t, x)
   let tt = t
   s.undo.add Undo(k: uProc, p: proc() = (let i = tt.ixs.find(x); (if i >= 0: tt.ixs.delete i)))
 proc mkCol(s: Sess, t: Tbl, d: ColDef, db: Db): ColInfo =
-  result = ColInfo(name: d.name, typ: d.typ, nullable: d.nullable, identity: d.identity, computed: d.computed, persisted: d.persisted, rowGuid: d.rowGuid, seed: d.seed, incr: d.incr, def: d.def, defName: d.defName, gen: d.gen)
-  if d.typName.len > 0: result.typ = s.userType(d.typName); result.udt = d.typName[^1]
+  result = ColInfo(name: d.name, typ: d.typ, nullable: d.nullable, identity: d.identity, computed: d.computed, persisted: d.persisted, rowGuid: d.rowGuid, seed: d.seed, incr: d.incr, def: d.def, defName: d.defName, gen: d.gen, masque: d.masque)
+  if d.typName.len > 0: result.typ = s.userType(d.typName); result.udt = (if d.typName[0] == "\1xml": "" else: d.typName[^1])
+  # sans clause COLLATE : collation de la base (celle du serveur dans tempdb)
+  if result.typ.id in Strs and result.typ.collN == 0 and d.collate == "" or d.collate.toUpperAscii in ["DATABASE_DEFAULT", "CATALOG_DEFAULT"]:
+    let r = result.typ.avecColl(if t.isTemp and d.collate == "": srv.cfg.collation else: db.collation)
+    if r.coll != 0: result.typ = r
   if d.def != nil and not d.computed and result.defName == "": result.defName = sfx("DF__" & t.name & "__" & d.name)
   if d.computed:
     let sc = Scope(level: 0)
@@ -1012,6 +1203,8 @@ proc addCons(s: Sess, t: Tbl, c: Constr, chk: bool) =
     t.cols[i].def = c.e; t.cols[i].defName = (if c.name == "": sfx("DF__" & t.name & "__" & c.forCol) else: c.name)
   else: discard
 proc buildTable(s: Sess, st: Stmt, name, schema: string, db: Db): Tbl =
+  for o in ["LEDGER", "DATA_DELETION"]:
+    if st.opts.optV(o).toUpperAscii.startsWith("ON") and srv.cfg.sansEffet != "tolerer": raise err(40517, "L'option " & o & " n'est pas prise en charge : l'accepter sans effet serait trompeur. (réglage sans_effet = tolerer pour la laisser passer)")
   let t = Tbl(id: newId(), name: name, schema: schema)
   t.memOpt = st.opts.optV("MEMORY_OPTIMIZED").ciEq("ON")
   t.schemaOnly = t.memOpt and st.opts.optV("DURABILITY").toUpperAscii.contains("SCHEMA_ONLY")
@@ -1067,7 +1260,8 @@ proc remap(t: Tbl, n: Tbl) =
   ## remplace colonnes et données de t par celles de n
   t.cols = n.cols; t.data = n.data
   for x in t.ixs: x.dropIx
-  t.autoIx.clear; t.probes.clear; inc t.ver
+  t.autoIx.clear; t.probes.clear; t.ndv.clear; inc t.ver
+  t.inv = @[]
 proc snap(s: Sess, t: Tbl) =
   ## sauvegarde complète de la structure pour annulation
   let k = Tbl()
@@ -1077,7 +1271,7 @@ proc snap(s: Sess, t: Tbl) =
   for c in t.cols: (let n = ColInfo(); n[] = c[]; cs.add n)
   k.cols = cs
   let tt = t
-  s.undo.add Undo(k: uProc, p: proc() = (tt[] = k[];  (for x in tt.ixs: x.dropIx); tt.autoIx.clear))
+  s.undo.add Undo(k: uProc, p: proc() = (tt[] = k[]; tt.inv = @[]; (for x in tt.ixs: x.dropIx); tt.autoIx.clear))
 proc alterTable(s: Sess, st: Stmt) =
   let r = s.resolve(st.name)
   let t = s.findTbl(st.name)
@@ -1085,6 +1279,7 @@ proc alterTable(s: Sess, st: Stmt) =
   let o = if t.isTemp: Obj(tbl: t) else: s.findObj(st.name)
   s.lockX(t)
   s.snap(t)
+  t.inv = @[]
   case st.s
   of "ADD":
     let vac = t.live != t.alive.len   # lignes renumérotées : le contenu doit être rejournalisé
@@ -1128,12 +1323,21 @@ proc alterTable(s: Sess, st: Stmt) =
         for c in t.cols: (if ciEq(c.defName, x[1]): (c.def = nil; c.defName = ""; ok = true))
         if not ok and not st.flag: raise err(3728, "'" & x[1] & "' is not a constraint.")
         s.logTable(r.db, o)
+  of "MASQUE":
+    let i = t.colIdx(st.cols[0])
+    if i < 0: raise err(4924, "ALTER TABLE ALTER COLUMN failed because column '" & st.cols[0] & "' does not exist in table '" & t.name & "'.")
+    let ci = ColInfo(); ci[] = t.cols[i][]; ci.masque = st.s2
+    t.cols[i] = ci; inc t.ver
+    s.logTable(r.db, o)
   of "ALTERCOL":
     let d = st.cdefs[0]
     let i = t.colIdx(d.name)
     if i < 0: raise err(4924, "ALTER TABLE ALTER COLUMN failed because column '" & d.name & "' does not exist in table '" & t.name & "'.")
     t.vacuum
-    let nt = if d.typName.len > 0: s.userType(d.typName) else: d.typ
+    var nt = if d.typName.len > 0: s.userType(d.typName) else: d.typ
+    if nt.id in Strs and nt.collN == 0:
+      let r = nt.avecColl(if t.isTemp and d.collate == "": srv.cfg.collation else: s.db.collation)
+      if r.coll != 0: nt = r
     var nd = t.colFor(nt)
     let ot = t.cols[i].typ
     t.cols[i].nullable = d.nullable
@@ -1204,6 +1408,26 @@ proc finishModule(s: Sess, st: Stmt, k: ObjK) =
     s.frame = Frame(vars: initTable[string, VarBox](), obj: o, identity: Null, ret: Null)
     try: discard s.describe(st.sel, nil) finally: s.frame = fr
   s.addObj(r.db, o)
+proc creerSynonyme(s: Sess, st: Stmt) =
+  if st.cols.estDistant: discard objLie(st.cols[0])
+  if st.name[^1].startsWith("#") or st.cols[^1].startsWith("#"): raise err(1086, "Un synonyme ne désigne pas une table temporaire.")
+  let r = s.resolveBrut(st.name)
+  let sch = s.schemaOk(r.db, r.schema)
+  if okey(sch, r.name) in r.db.objs: raise err(2714, "There is already an object named '" & r.name & "' in the database.", 16, 3)
+  avecSyn = true
+  s.addObj(r.db, Obj(id: newId(), k: oSyn, schema: sch, name: r.name, chemin: st.cols, pf: st.cols.mapIt(if it == "": "" else: "[" & it.replace("]", "]]") & "]").join("."), created: nowTicks(), modified: nowTicks()))
+proc sansSynonyme(s: Sess, st: Stmt) =
+  ## un synonyme sert aux données, non aux définitions : elles agiraient à l'insu de l'auteur sur l'objet désigné
+  proc est(nm: seq[string]): bool =
+    if nm.len == 0 or nm[^1].startsWith("#"): return false
+    let o = s.findObjBrut(nm)
+    o != nil and o.k == oSyn
+  case st.k
+  of sCreateTable, sCreateView, sCreateProc, sCreateFunc, sCreateSeq: (if est(st.name): raise err(2714, "There is already an object named '" & st.name[^1] & "' in the database.", 16, 3))
+  of sSelect: (if st.sel != nil and est(st.sel.into): raise err(2714, "There is already an object named '" & st.sel.into[^1] & "' in the database.", 16, 3))
+  of sAlterTable, sCreateIndex, sTruncate, sAlterIndex, sFulltext: (if est(st.name): raise err(1088, "Cannot find the object \"" & st.name.join(".") & "\" because it does not exist or you do not have permissions. (c'est un synonyme)"))
+  of sCreateTrig, sTrigState: (if st.names.len > 0 and est(st.names[0]): raise err(1088, "Cannot find the object \"" & st.names[0].join(".") & "\" because it does not exist or you do not have permissions. (c'est un synonyme)"))
+  else: discard
 
 proc viewCols(s: Sess, o: Obj): seq[RCol] =
   let fr = s.frame
@@ -1219,7 +1443,7 @@ proc createIndex(s: Sess, st: Stmt) =
     if o.tbl == nil:
       if not (st.con.kind == "UQ" and st.con.clustered): raise err(1940, "Cannot create index on view '" & o.name & "'. It does not have a unique clustered index.")
       let t = Tbl(id: newId(), schema: o.schema, name: o.name, isView: true)
-      for c in s.viewCols(o): t.cols.add ColInfo(name: c.name, typ: c.typ, nullable: true)
+      for c in s.viewCols(o): t.cols.add ColInfo(name: c.name, typ: c.typ, nullable: true, masque: (if '|' in c.mq: c.mq.split('|', 1)[1] else: ""))
       t.initData
       s.addIndex(t, st.con); o.tbl = t
       s.undo.add Undo(k: uProc, p: proc() = o.tbl = nil)
@@ -1251,8 +1475,8 @@ proc dropAny(s: Sess, st: Stmt) =
         if not ok and nm[^1].startsWith("##") and okey("dbo", nm[^1]) in srv.dbs["tempdb"].objs: srv.dbs["tempdb"].objs.del okey("dbo", nm[^1]); ok = true
         if not ok: miss("table")
         continue
-      let r = s.resolve(nm)
-      let o = s.findObj(nm)
+      let r = s.resolveBrut(nm)
+      let o = s.findObjBrut(nm)
       if o == nil or o.k != oTable: miss("table")
       if o.tbl.hist.len > 0: raise err(13552, "Drop table operation failed on table '" & s.db.name & "." & o.schema & "." & o.name & "' because it is not a supported operation on system-versioned temporal tables.")
       for (c, f) in s.children(o.tbl): (if c != o.tbl: raise err(3726, "Could not drop object '" & nm.join(".") & "' because it is referenced by a FOREIGN KEY constraint."))
@@ -1263,20 +1487,21 @@ proc dropAny(s: Sess, st: Stmt) =
       for kk, x in r.db.objs: (if x.k == oTrig and x.parent == k: tr.add kk)
       for x in tr: s.delObj(r.db, x)
       s.delObj(r.db, k)
-    of "VIEW", "PROCEDURE", "PROC", "FUNCTION", "TRIGGER", "SEQUENCE":
-      let r = s.resolve(nm)
-      let o = s.findObj(nm)
+    of "VIEW", "PROCEDURE", "PROC", "FUNCTION", "TRIGGER", "SEQUENCE", "SYNONYM":
+      let r = s.resolveBrut(nm)
+      let o = s.findObjBrut(nm)
       let w = (case st.s
         of "VIEW": oView
         of "FUNCTION": oFunc
         of "TRIGGER": oTrig
         of "SEQUENCE": oSeq
+        of "SYNONYM": oSyn
         else: oProc)
       if o == nil or o.k != w: miss(st.s.toLowerAscii)
       s.delObj(r.db, okey(o.schema, o.name))
     of "INDEX":
-      let t = s.findTbl(nm[1 .. ^1])
-      let vo = s.findObj(nm[1 .. ^1])
+      let vo = s.findObjBrut(nm[1 .. ^1])
+      let t = (if nm[^1].startsWith("#"): s.findTbl(nm[1 .. ^1]) elif vo != nil and vo.k == oTable: vo.tbl else: nil)
       if t == nil and (vo == nil or vo.tbl == nil): miss("index")
       let tt = if t != nil: t else: vo.tbl
       var ok = false
@@ -1290,15 +1515,25 @@ proc dropAny(s: Sess, st: Stmt) =
           break
       if not ok: miss("index")
       if vo != nil and vo.k == oView: (if tt.ixs.len == 0: vo.tbl = nil); s.wal.wObj(s.db, vo)
-      elif not tt.isTemp: s.logTable(s.resolve(nm[1 .. ^1]).db, vo)
+      elif not tt.isTemp: s.logTable(s.resolveBrut(nm[1 .. ^1]).db, vo)
     of "SCHEMA":
       let i = s.db.schemas.find(nm[0])
+      let nomSch = nm[0]
       if i < 0: miss("schema")
       for o in s.db.objs.values: (if ciEq(o.schema, nm[0]): raise err(3729, "Cannot drop schema '" & nm[0] & "' because it is being referenced by object '" & o.name & "'."))
-      s.db.schemas.delete i; s.logDb(s.db)
+      let d = s.db
+      s.secuChange(d, proc() =
+        # les schémas se désignent par leur rang : ceux qui suivent reculent d'une place
+        for j in countdown(d.secu.perms.high, 0):
+          if d.secu.perms[j].cls == 'C':
+            if d.secu.perms[j].maj == i + 1: d.secu.perms.delete j
+            elif d.secu.perms[j].maj > i + 1: dec d.secu.perms[j].maj
+        d.schemas.delete i
+        s.undo.add Undo(k: uProc, p: proc() = d.schemas.insert(nomSch, i)))
     of "DATABASE":
       let d = findDb(nm[0])
       if d == nil: miss("database")
+      atomicInc srv.verSecu
       if d.id <= 4: raise err(3708, "Cannot drop the database '" & nm[0] & "' because it is a system database.")
       if d == s.db: raise err(3702, "Cannot drop database \"" & nm[0] & "\" because it is currently in use.")
       srv.dbs.del lc(nm[0]); s.wal.add 'b'; s.wal.wS nm[0]
@@ -1307,7 +1542,7 @@ proc dropAny(s: Sess, st: Stmt) =
     of "PARTITION SCHEME": (let k = "$ps." & lc(nm[^1]); (if k notin s.db.objs: miss("partition scheme")); s.delObj(s.db, k))
     else: raise err(50000, "DROP " & st.s & " n'est pas pris en charge.")
 proc logDb(s: Sess, d: Db) =
-  s.wal.add 'B'; s.wal.wS d.name; s.wal.wI d.id; s.wal.wI d.created; s.wal.wI d.compat; s.wal.wL d.schemas; s.wal.add chr(ord(d.rcsi) + 2 * ord(d.snap))
+  s.wal.add 'B'; s.wal.wS d.name; s.wal.wI d.id; s.wal.wI d.created; s.wal.wI d.compat; s.wal.wL d.schemas; s.wal.wFlags d
 
 # ---- procédures et fonctions ----
 proc newFrame*(s: Sess, o: Obj, name: string, parent: Frame): Frame = Frame(vars: initTable[string, VarBox](), obj: o, procName: name, parent: parent, identity: Null, ret: Null, caller: s.frame)
@@ -1338,8 +1573,9 @@ proc callScalar(s: Sess, o: Obj, args: seq[Value]): Value =
   s.frame = f; inc s.nest; inc s.inExpr
   try:
     s.stat("udf" & o.name, "Fonction scalaire", o.schema & "." & o.name):
-      s.hoist(o.st.body)
-      discard s.runBody(o.st.body)
+      s.enTantQue(o):
+        s.hoist(o.st.body)
+        discard s.runBody(o.st.body)
     result = f.ret
   finally: s.frame = fr; dec s.nest; dec s.inExpr; s.rowcount = rc; s.sink = sk
 proc tableFunc(s: Sess, o: Obj, args: seq[Value], alias: string): Rel =
@@ -1358,13 +1594,17 @@ proc tableFunc(s: Sess, o: Obj, args: seq[Value], alias: string): Rel =
         let t = s.buildTable(d, o.st.s2, "", s.db)
         t.isVar = true; t.initData
         f.vars[o.st.s2] = VarBox(t: ty(tTable), tbl: t, v: Null)
-        if s.dry == 0: s.hoist(o.st.body); discard s.runBody(o.st.body)
+        if s.dry == 0:
+          s.enTantQue(o):
+            s.hoist(o.st.body)
+            discard s.runBody(o.st.body)
         result = relOf(@[])
         for c in t.cols: result.cols.add RCol(name: c.name, typ: c.typ, nullable: c.nullable)
         for i in 0 ..< t.alive.len: (if t.alive[i]: result.rows.add t.getRow(i))
       if n != nil: n.outp += result.rows.len
   finally: s.frame = fr; dec s.nest; dec s.inExpr; s.rowcount = rc
 type Arg* = tuple[name: string, v: Value, t: SqlType, box: VarBox]
+proc appelDistant(s: Sess, d: seq[string], args: seq[Arg]): int
 proc runProc(s: Sess, o: Obj, args: seq[Arg]): int =
   if s.nest >= 32: raise err(217, "Maximum stored procedure, function, trigger, or view nesting level exceeded (limit 32).")
   let f = s.newFrame(o, o.name, s.frame)
@@ -1379,8 +1619,8 @@ proc runProc(s: Sess, o: Obj, args: seq[Arg]): int =
     if t.id == tTable: b.tbl = (if a.box != nil: a.box.tbl else: nil)
     elif a.t.id == tTable and a.v.isNull: b.v = (if ps[k].def == nil: Null else: s.toT(s.compile(ps[k].def, nil), t).f(newCtx(s)))   # DEFAULT
     else:
-      try: b.v = convertTo(a.v, a.t, t)
-      except SqlErr as e: raise err(8114, "Error converting data type " & a.t.baseName & " to " & t.baseName & ".")
+      try: b.v = nu(convertTo(a.v, a.t, t))
+      except SqlErr as e: raise (if t.id == tXml: e else: err(8114, "Error converting data type " & a.t.baseName & " to " & t.baseName & "."))
     f.vars[ps[k].name] = b; seen[k] = true
   for j, p in ps:
     if not seen[j]:
@@ -1393,8 +1633,9 @@ proc runProc(s: Sess, o: Obj, args: seq[Arg]): int =
   s.frame = f; inc s.nest
   try:
     s.stat("proc" & o.name, "Procédure", o.schema & "." & o.name):
-      s.hoist(o.st.body)
-      discard s.runBody(o.st.body)
+      s.enTantQue(o):
+        s.hoist(o.st.body)
+        discard s.runBody(o.st.body)
   finally:
     s.frame = fr; dec s.nest; s.nocount = nc; s.xabort = xa; s.isolation = iso
   for i, a in args:
@@ -1412,19 +1653,29 @@ proc execDyn(s: Sess, sql: string, f: Frame) =
   s.frame = f; inc s.nest
   new f.src; f.src[] = sql
   let db = s.db
+  let (idAv, basAv, nAv) = (s.ident, s.basId, s.pileId.len)
+  s.basId = nAv
   try:
     s.stat("dyn", "SQL dynamique", ""):
-      if n != nil: n.detail = short(sql)
+      if n != nil: n.detail = short(sansSecret(sql))
       let l = parseBatch(sql)
       s.hoist(l)
       discard s.runBody(l)
-  finally: s.frame = fr; dec s.nest; s.nocount = nc; s.db = db
+  finally:
+    s.frame = fr; dec s.nest; s.nocount = nc; s.db = db
+    s.basId = basAv; s.pileId.setLen nAv
+    if s.ident != idAv: s.nouvelleIdentite(idAv)
 proc paramDefs*(sql: string): seq[Param] =
   if sql.strip == "": return
   var p = initParser(sql)
   p.paramList
+proc curseurApi(s: Sess, nm: string, args: seq[Arg]): int
+proc fermerApis(s: Sess)
 proc callProc*(s: Sess, name: seq[string], args: seq[Arg]): int =
   let nm = lc(name[^1])
+  if nm.startsWith("sp_cursor"):
+    let q = s.curseurApi(nm, args)
+    if q != low(int): return q
   if nm == "sp_executesql":
     if args.len == 0: raise err(201, "Procedure or function 'sp_executesql' expects parameter '@statement', which was not supplied.")
     let f = s.newFrame(s.frame.obj, "", s.frame)
@@ -1445,9 +1696,12 @@ proc callProc*(s: Sess, name: seq[string], args: seq[Arg]): int =
         for j in 2 ..< args.len: (if (args[j].name == p.name or (args[j].name == "" and j - 2 == i)) and args[j].box != nil and args[j].box.tbl == nil: args[j].box.v = convertTo(f.vars[p.name].v, f.vars[p.name].t, args[j].box.t))
     else: s.execDyn(toStr(args[0].v, args[0].t), f)
     return 0
+  let dist = s.distant(name)
+  if dist.len > 0: return s.appelDistant(dist, args)
   let o = s.findObj(name)
   if o != nil and o.k == oProc:
     let r = s.resolve(name)
+    s.exige("EXECUTE", r.db, o)
     let db = s.db
     s.db = r.db
     try: return s.runProc(o, args) finally: s.db = db
@@ -1482,7 +1736,7 @@ proc cursorOf(s: Sess, n: string): Cursor =
   raise err(16916, "A cursor with the name '" & n & "' does not exist.")
 
 const AbortNums = [102, 105, 137, 156, 195, 207, 208, 209, 213, 241, 242, 245, 248, 8114, 4104, 8120, 206, 402, 529, 217, 1205, 3960, 3951, 3952, 3930, 3609, 2812, 107, 113, 120, 130, 147, 174, 178, 116, 3621, 911, 0]
-proc isAbort(s: Sess, e: SqlErr): bool = s.xabort and e.sev > 10 or e.num in AbortNums or e.sev >= 20 or e.state == 255 or s.halted
+proc isAbort(s: Sess, e: SqlErr): bool = e.abat or s.xabort and e.sev > 10 or e.num in AbortNums or e.sev >= 20 or e.state == 255 or s.halted
 
 proc stName(st: Stmt): string =
   case st.k
@@ -1503,27 +1757,69 @@ proc stName(st: Stmt): string =
   else: ($st.k)[1 .. ^1].toUpperAscii
 
 proc runOne(s: Sess, st: Stmt): Flow
+var ckptVoulu: int64            ## heure jusqu'à laquelle les nouvelles instructions laissent un point de contrôle se faire ; 0 : aucun
+var ckptEssai: int64
+proc placeAuCkpt(s: Sess) =
+  ## le journal est plein : hors transaction, on attend un court instant que ceux qui valident aient fini
+  if atomicLoadN(addr ckptVoulu, ATOMIC_RELAXED) == 0 or s.tran > 0 or s.inExpr > 0: return
+  while (let v = atomicLoadN(addr ckptVoulu, ATOMIC_RELAXED); v != 0 and nowUtcTicks() < v): s.dormir(1)
+  atomicStoreN(addr ckptVoulu, 0, ATOMIC_RELAXED)
+proc apresEcriture(s: Sess) =
+  ## une instruction partagée ne peut pas faire de point de contrôle : elle prend le moteur pour elle seule quand il en faut un
+  if s.tran > 0 or srv.wal == nil or atomicLoadN(addr srv.walSize, ATOMIC_RELAXED) <= max(srv.cfg.checkpointMb.int64 * 1048576, srv.ckptDes) and not srv.plein: return
+  let t = nowUtcTicks()
+  if t - atomicLoadN(addr ckptEssai, ATOMIC_RELAXED) < TicksSec div 10: return
+  atomicStoreN(addr ckptEssai, t, ATOMIC_RELAXED)
+  let n = srv.ckpts
+  exclusif:
+    autoCkpt()
+    atomicStoreN(addr ckptVoulu, (if srv.ckpts == n and srv.activeTx > 0: nowUtcTicks() + TicksSec div 5 else: 0), ATOMIC_RELAXED)
 var tryDepth {.threadvar.}: int
 proc handleErr(s: Sess, e: SqlErr, st: Stmt) =
   if e.line == 0: e.line = st.line
   if e.procName == "" and s.frame != nil: e.procName = s.frame.procName
   s.lastErr = e.num
 proc run1(s: Sess, st: Stmt): Flow =
+  gardePile()
   s.lineNo = st.line
   s.ceder
+  if s.enInstr == 0: s.placeAuCkpt
   # partagée : avec les lectures des autres sessions ; sinon seule. Rien ne change au milieu d'une requête.
   let avant = mode
+  let avantB = besoins
   if s.inExpr == 0:
-    if s.partageable(st): (if mode == mExclusif: descendre())
+    if s.partageable(st):
+      besoins = s.aTenir
+      if mode == mExclusif: descendre() else: changer()
     elif mode == mPartage: monter()
   inc s.enInstr
   defer:
     dec s.enInstr
-    if s.enInstr > 0 and avant == mExclusif and mode == mPartage: monter()
+    if s.enInstr > 0:
+      if avant == mExclusif and mode == mPartage: monter()
+      elif mode == mPartage and s.instr != nil and s.instr.k == sWhile:
+        # la condition de la boucle va être relue : ses tables aussi
+        besoins = avantB
+        changer()
+    elif mode == mPartage:
+      s.apresEcriture
+      if s.apiEnCours: (besoins = Besoins(toutes: true); changer())
+  if s.auVus.len > 0 and s.inExpr == 0: s.auVus.clear
+  if s.prepare != "" and not (st.k == sExec and st.name.len > 0 and lc(st.name[^1]) == "sp_atlas_terminer"): raise err(3930, "Cette transaction est promise à un coordinateur : elle n'attend plus que sa décision.")
+  let instr0 = s.instr
+  s.instr = st
+  defer: s.instr = instr0
+  let nx = s.xdocs.len
+  defer: (oublier(s.xdocs, nx); (if s.lusLies.len > 0: s.lusLies.clear))
   let ts0 = s.stTs
-  s.stTs = srv.cts
-  defer: (s.endStmt; s.stTs = ts0)
-  let dbg = s.dbg != nil and s.dbg.on
+  discard s.instant
+  defer: (s.endStmt; atomicStoreN(addr s.stTs, ts0, ATOMIC_RELAXED))
+  # module WITH ENCRYPTION : ni pas à pas, ni arbre, qui en montreraient le texte
+  let cache = s.texteCache
+  let statsAv = s.statsOn
+  if cache and statsAv: s.statsOn = false
+  defer: (if cache and statsAv: s.statsOn = true)
+  let dbg = s.dbg != nil and s.dbg.on and not cache
   if dbg: s.dbgStep(st)
   let (dn, dr, dt, df) = (s.nest, s.nread, (if dbg: getMonoTime() else: MonoTime()), s.frame)
   let dw = if dbg: s.dbg.waited else: 0
@@ -1532,14 +1828,24 @@ proc run1(s: Sess, st: Stmt): Flow =
       let nd = s.node.child("st" & $st.pos, stName(st))
       let prev = s.node
       nd.line = st.line; inc nd.execs
-      if nd.detail == "": nd.detail = short(st.src[][st.pos ..< (if st.k in {sIf, sWhile}: min(st.src[].len, st.e.fin) elif st.k == sTry: st.pos + 9 else: min(st.fin, st.src[].len))], 200)
+      if nd.detail == "": nd.detail = short(st.src[][st.pos ..< (if st.k in {sIf, sWhile}: min(st.src[].len, st.e.fin) elif st.k == sTry: st.pos + 9 else: min(st.fin, st.src[].len))], 200).sansSecret
       let t0 = getMonoTime()
+      let c0 = cpuPris()
       s.node = nd
-      try: result = s.runOne(st)
+      s.dernierNd = nil
+      try:
+        s.suivre(st): result = s.runOne(st)
       finally:
         nd.ns += (getMonoTime() - t0).inNanoseconds
+        nd.cpu += cpuPris() - c0
         s.node = prev
-    else: result = s.runOne(st)
+      if s.planVrai != '\0' and s.inExpr == 0:
+        s.planReel(st, nd)
+        s.dernierNd = nil
+        let i = prev.kids.find(nd)
+        if i >= 0 and st.k notin {sIf, sWhile, sTry}: prev.kids.delete i        # un plan par exécution
+    else:
+      s.suivre(st): result = s.runOne(st)
     if st.k notin {sIf, sWhile, sBlock, sTry, sRaise, sExec, sExecStr}: s.lastErr = 0
     if dbg: s.dbgTrace(st, dn, dr, dt, dw)
   except SqlErr as e:
@@ -1569,17 +1875,266 @@ proc runBody(s: Sess, l: seq[Stmt]): Flow =
     inc i
 proc runStmts*(s: Sess, l: seq[Stmt]) = discard s.runBody(l)
 
+const
+  ObjSecurite = ["SECURITY POLICY", "CERTIFICATE", "MASTER KEY", "SYMMETRIC KEY", "ASYMMETRIC KEY", "COLUMN MASTER KEY", "COLUMN ENCRYPTION KEY", "DATABASE ENCRYPTION KEY",
+    "CREDENTIAL", "DATABASE SCOPED CREDENTIAL", "APPLICATION ROLE", "CRYPTOGRAPHIC PROVIDER", "ENDPOINT", "AUTHORIZATION"]
+  ObjAbsents = ["EXTERNAL TABLE", "EXTERNAL DATA SOURCE", "EXTERNAL FILE FORMAT", "EXTERNAL LIBRARY", "EXTERNAL LANGUAGE", "QUEUE", "SERVICE", "CONTRACT", "MESSAGE TYPE", "ROUTE", "REMOTE SERVICE", "BROKER PRIORITY", "ASSEMBLY", "AGGREGATE"]
+  Benignes = ["UPDATE STATISTICS", "CREATE STATISTICS", "DROP STATISTICS", "RECONFIGURE", "DBCC", "CREATE FULLTEXT CATALOG", "ALTER FULLTEXT", "DROP FULLTEXT"]
+proc sansEffet(s: Sess, st: Stmt) =
+  ## instruction comprise mais non réalisée : refusée si l'on pourrait se croire protégé, sinon signalée
+  let u = strutils.splitWhitespace(st.s.toUpperAscii).join(" ")
+  let v = u.split(' ')
+  let objet = (if v.len > 1: v[1 .. ^1].join(" ") else: "")
+  let secu = v[0] in ["CREATE", "ALTER", "DROP", "OPEN", "CLOSE", "ADD"] and ObjSecurite.anyIt(objet.startsWith(it))
+  let absent = v[0] in ["CREATE", "ALTER"] and ObjAbsents.anyIt(objet.startsWith(it))      # la suite du script chercherait l'objet en vain
+  if srv.cfg.sansEffet == "refuser" and not Benignes.anyIt(u.startsWith(it)) or (secu or absent) and srv.cfg.sansEffet != "tolerer":
+    raise err(40517, "« " & short(st.s, 80) & " » n'est pas pris en charge : l'accepter sans effet serait trompeur." & (if secu or absent: " (réglage sans_effet = tolerer pour la laisser passer)" else: ""))
+  s.sink.info(50000, 1, 0, "Instruction acceptée sans effet : " & short(st.s, 80), st.line, "")
+proc controlerIdentite(s: Sess, st: Stmt) =
+  ## DBCC CHECKIDENT (table [, NORESEED | RESEED [, valeur]])
+  let i = st.s.find('(')
+  let j = st.s.rfind(')')
+  if i < 0 or j < i: raise err(102, "Incorrect syntax near 'CHECKIDENT'.", 15)
+  let (nom, mode, neuf) = argsIdentite(st.s[i + 1 ..< j])
+  let t = s.findTbl(nom)
+  if t == nil: raise err(2501, "Cannot find a table or object with the name \"" & nom.join(".") & "\". Check the system catalog.")
+  let k = (if t.identName == "": -1 else: t.colIdx(t.identName))
+  if k < 0: raise err(7997, "'" & t.name & "' does not contain an identity column.")
+  s.atomic:
+    if mode == "RESEED": s.lockX(t)
+    var mx = low(int64)
+    for r in 0 ..< t.alive.len: (if t.alive[r]: (let v = t.data[k].get(r); mx = max(mx, toInt(convertTo(v, t.cols[k].typ, ty(tDec, 0, 38, 0)).d))))
+    s.sink.info(7998, 1, 0, "Checking identity information: current identity value '" & (if t.idUsed: $t.lastId else: "NULL") & "', current column value '" & (if mx == low(int64): "NULL" else: $mx) & "'.", st.line, "")
+    let (av, us) = (t.lastId, t.idUsed)
+    var pose = low(int64)
+    if neuf != low(int64): pose = (if t.idUsed: neuf else: neuf - t.cols[k].incr)        # rien n'a encore été inséré : la première ligne prend cette valeur
+    elif mode == "RESEED" and mx != low(int64) and (not t.idUsed or t.lastId < mx): pose = mx
+    if pose != low(int64):
+      s.undo.add Undo(k: uProc, p: proc() = (t.lastId = av; t.idUsed = us))
+      t.lastId = pose; t.idUsed = true
+      if t.logged: (s.wal.add 'N'; s.wal.wI t.id; s.wal.wI t.lastId)
+  s.sink.info(2528, 1, 0, "DBCC execution completed. If DBCC printed error messages, contact your system administrator.", st.line, "")
+proc doMasse(s: Sess, st: Stmt) =
+  ## BULK INSERT table FROM 'fichier' WITH (…)
+  let o = s.optionsMasse(st.sets)
+  let t = s.findTbl(st.name)
+  if t == nil: raise err(4701, "Cannot find the object \"" & st.name.join(".") & "\" because it does not exist or you do not have permissions.")
+  let fs = s.cheminMasse(st.e)
+  let key = okey(t.schema, t.name)
+  var tous: seq[int]
+  for i, c in t.cols: (if not c.computed and c.gen == "" and c.typ.id != tTimestamp: tous.add i)
+  let sansId = tous.filterIt(not t.cols[it].identity)
+  var total, refus = 0
+  var rejets: File
+  if o.fichierErr != "":
+    let ch = (if o.fichierErr.isAbsolute: o.fichierErr else: srv.cfg.importDir / o.fichierErr)
+    if fileExists(ch) or not open(rejets, ch, fmWrite): raise err(4861, "Cannot bulk load because the file \"" & ch & "\" could not be opened. (ERRORFILE ne remplace pas un fichier)")
+  defer: (if rejets != nil: rejets.close)
+  proc ecrire(cols: seq[int], ts: seq[SqlType], rows: Rows) =
+    if rows.len == 0: return
+    s.atomic:
+      s.lockDml(t, @[], rows.len)
+      s.stat("bulk", "Copie en masse", t.fullName):
+        let tr = (if o.declen and t.logged: s.triggers(key, "INSERT", "AFTER") else: @[])
+        let ins = s.insertRows(t, cols, ts, rows, "BULK", want = tr.len > 0)
+        if tr.len > 0:
+          var cn: seq[string]
+          for x in t.cols: cn.add lc(x.name)
+          s.fire(tr, t, ins, nil, cn)
+        if n != nil: n.read += rows.len; n.outp += rows.len
+    total += rows.len
+  proc choisir(n: int, quoi: string): seq[int] =
+    ## colonnes de la table que remplissent les n champs du fichier
+    if n == tous.len: tous
+    elif n == sansId.len: sansId
+    elif n == t.cols.len: (var l: seq[int]; (for i in 0 ..< t.cols.len: l.add i); l)      # comme l'écrit bcp : les colonnes calculées et rowversion y sont, on les ignore
+    else: raise err(4832, "Bulk load: " & quoi & " : " & $n & " champs, la table " & t.fullName & " en attend " & $tous.len & (if sansId.len != tous.len: " (ou " & $sansId.len & " sans la colonne IDENTITY)" else: "") & ".")
+  proc charger() =
+    var vu = 0
+    for f in fs:
+      if o.format == "PARQUET":
+        pourMasse(f):
+          if not fileExists(f): introuvable(f)
+          let p = ouvrir(f)
+          let ts = typesDe(p)
+          var (qs, cs) = (newSeq[int](), newSeq[int]())
+          for i, c in p.cols: (let k = t.colIdx(c.name); (if k >= 0 and k in tous: (qs.add i; cs.add k)))
+          if qs.len == 0: (cs = choisir(p.cols.len, "fichier \"" & f & "\""); (for i in 0 ..< p.cols.len: qs.add i))      # aucun nom commun : par position
+          if not o.garderId: (for i in countdown(cs.high, 0): (if t.cols[cs[i]].identity: (cs.delete i; qs.delete i)))
+          for g in 0 ..< p.nbGroupes:
+            s.check
+            var r = newRows()
+            p.groupeEnLignes(g, qs, ts, r)
+            ecrire(cs, qs.mapIt(ts[it]), r)
+            if s.tran == 0: s.ceQuiSuit
+        continue
+      let fm = (if o.ficFormat != "": lireFormat(o.ficFormat, o.codePage) elif o.natif != "": t.formatNatif(o.natif == "widenative", o.codePage) else: nil)
+      let lf = (if fm != nil: ouvrirFmt(f, fm, o.format == "CSV", o.q) else: nil)
+      let l = (if fm == nil: ouvrirTexte(f, o) else: nil)
+      if l != nil: l.brutes = rejets != nil
+      defer: (l.fermer; lf.fermer)
+      var ch: seq[Champ]
+      proc suivant(): bool = (if lf != nil: lf.suivante(ch) else: l.suivante(ch))
+      template numero: int = (if lf != nil: lf.no else: l.no)
+      var reste = o.prem - 1 + ord(o.entete)
+      while reste > 0 and suivant(): dec reste
+      var cs, ks: seq[int]
+      var ts: seq[SqlType]
+      var defs: seq[Fn]
+      let c0 = newCtx(s)
+      var r = newRows()
+      let paquet = (if o.lot > 0: o.lot else: 50_000)
+      while suivant():
+        if o.dern > 0 and numero > o.dern: break
+        s.check
+        if cs.len == 0:
+          if fm == nil: cs = choisir(ch.len, "ligne " & $l.no)
+          elif fm.xml:                     # par position ; les noms d'un format XML n'engagent pas la table
+            if fm.cols.len == t.cols.len: (for i in 0 ..< t.cols.len: cs.add i)
+            else:
+              for c in fm.cols:
+                let k = t.colIdx(c.nom)
+                if k < 0: raise err(4832, "Bulk load: le format décrit " & $fm.cols.len & " colonnes, la table " & t.fullName & " en a " & $t.cols.len & ", et « " & c.nom & " » n'en est pas une.")
+                cs.add k
+          else:
+            for c in fm.cols:
+              if c.rang > t.cols.len: raise err(4823, "Cannot bulk load. Invalid column number in the format file \"" & o.ficFormat & "\".")
+              if c.rang - 1 in cs: raise err(4823, "Cannot bulk load. Invalid column number in the format file \"" & o.ficFormat & "\".")
+              cs.add c.rang - 1
+          for j, i in cs:
+            if t.cols[i].identity and not o.garderId or i notin tous: continue
+            ks.add j; ts.add t.cols[i].typ
+            defs.add (if t.cols[i].def != nil and not o.garderNul: s.toT(s.compile(t.cols[i].def, nil), t.cols[i].typ).f else: nil)
+        var x = newSeq[Value](ks.len)
+        var motif = ""
+        if ch.len != cs.len: motif = "Bulk load data conversion error (" & $ch.len & " champs au lieu de " & $cs.len & ") for row " & $numero & "."
+        else:
+          for q, j in ks:
+            let c = t.cols[cs[j]]
+            try:
+              if (if lf != nil: ch[j].nul else: ch[j].s == "" and not ch[j].cite): x[q] = (if defs[q] != nil: defs[q](c0) else: Null)
+              else: x[q] = valeurDe(ch[j], c.typ)
+              if x[q].isNull and not c.nullable: (motif = "Cannot insert the value NULL into column '" & c.name & "', table '" & t.fullName & "'; row " & $numero & "."; break)
+            except SqlErr as e:
+              motif = "Bulk load data conversion error (" & (if e.num == 4863: "truncation" else: "type mismatch or invalid character for the specified codepage") & ") for row " & $numero & ", column " & $(j + 1) & " (" & c.name & ")."
+              break
+        if motif != "":
+          inc refus
+          if rejets != nil: (if lf != nil: rejets.write lf.brut else: rejets.writeLine l.brut)
+          s.sink.info(4864, 1, 16, motif, st.line, "")
+          if refus > o.maxErr: raise err(4865, "Cannot bulk load because the maximum number of errors (" & $o.maxErr & ") was exceeded.")
+          continue
+        r.add x
+        if r.len >= paquet:
+          let garde = cs
+          ecrire(ks.mapIt(garde[it]), ts, r)
+          r = newRows()
+          if s.tran == 0: s.ceQuiSuit
+      let garde = cs
+      ecrire(ks.mapIt(garde[it]), ts, r)
+      vu += 1
+  if o.lot > 0: charger()                    # un lot, une transaction
+  else:
+    s.atomic: charger()
+  s.rowcount = total
+  s.sink.done((if s.nocount: -1 else: total), 0xC3)
 proc evalScalar(s: Sess, e: Expr, t: SqlType): Value = s.toT(s.compile(e, nil), t).f(newCtx(s))
 proc cond(s: Sess, e: Expr): bool = s.compile(e, nil).f(newCtx(s)).isTrue
 
+proc inclure(s: Sess, texte: string): string =
+  ## <xsd:include schemaLocation="…"> : un fichier du dossier des imports, ou voisin de celui qui l'inclut
+  let racine = srv.cfg.importDir.absolutePath.normalizedPath
+  deplierInclusions(texte, proc(nom, depuis: string): tuple[chemin, texte: string] =
+    s.exigeServeur("ADMINISTER BULK OPERATIONS")
+    if "://" in nom or nom.isAbsolute or '\0' in nom or '\\' in nom and not defined(windows): raise err(6967, "XML Schema : <include> lit un fichier du dossier des imports, « " & nom & " » n'en est pas un.")
+    let f = ((if depuis == "": racine else: depuis.parentDir) / nom).normalizedPath
+    if not f.isRelativeTo(racine): raise err(6967, "XML Schema : « " & nom & " » sort du dossier des imports.")
+    try:
+      var t = readFile(f)
+      if t.startsWith("\xFF\xFE"): t = from16(t[2 .. ^1])
+      if t.startsWith("\xEF\xBB\xBF"): t = t[3 .. ^1]
+      (f, t)
+    except IOError, OSError: raise err(4860, "XML Schema : le fichier inclus « " & nom & " » est introuvable dans " & (if depuis == "": srv.cfg.importDir else: depuis.parentDir) & "."))
+proc doCollection(s: Sess, st: Stmt) =
+  ## CREATE, ALTER … ADD, DROP XML SCHEMA COLLECTION
+  let (d, k) = s.cleColl(st.name)
+  let vieux = d.objs.getOrDefault(k)
+  let nom = st.name[^1]
+  if st.s == "DROP":
+    if vieux == nil:
+      if st.flag: return
+      raise err(6314, "Collection specified does not exist in metadata : '" & nom & "'")
+    for o in d.objs.values:
+      var pris = o.tbl != nil and o.k in {oTable, oView, oType} and o.tbl.cols.anyIt(it.typ.id == tXml and it.typ.scale == vieux.id)
+      if not pris and o.st != nil and o.k in {oProc, oFunc}: (for p in o.st.params: (if p.typName.len > 2 and p.typName[0] == "\1xml" and s.cleColl(p.typName[2 .. ^1]).k == k: pris = true))
+      if pris: raise err(6328, "Specified collection '" & nom & "' cannot be dropped because it is used by object '" & o.schema & "." & o.name & "'.")
+    s.atomic: s.delObj(d, k)
+    return
+  if st.s == "CREATE" and vieux != nil: raise err(2714, "There is already an object named '" & nom & "' in the database.")
+  if st.s == "ALTER" and vieux == nil: raise err(6314, "Collection specified does not exist in metadata : '" & nom & "'")
+  let ce = s.compile(st.e, nil)
+  let v = ce.f(newCtx(s))
+  if v.isNull or v.kind != vStr: raise err(6315, "Cannot create an XML schema collection from a NULL or non-string value.")
+  let tx = (if vieux != nil: vieux.pf & "\n" else: "") & s.inclure(toStr(v, ce.t))
+  discard compilerSchema(tx)
+  let id = (if vieux != nil: vieux.id else: newId())
+  let sch = k.split('.')[1]
+  if d.schemaId(sch) == 0: raise err(2760, "The specified schema name \"" & sch & "\" either does not exist or you do not have permission to use it.")
+  s.atomic:
+    if vieux != nil:
+      let av = vieux.pf
+      s.undo.add Undo(k: uProc, p: proc() = poserCollection(id, av))
+    poserCollection(id, tx)
+    s.addObj(d, Obj(id: id, k: oXsd, schema: SchColl, name: d.schemas[d.schemaId(sch) - 1] & "." & nom, pf: tx, created: (if vieux != nil: vieux.created else: nowTicks()), modified: nowTicks()))
+include lies
+include reparties
+include evenements
+include audit
+include curseurs
+include lucene
+proc runNu(s: Sess, st: Stmt): Flow
+const Definitions = {sXsd, sLucene, sCreateTable, sAlterTable, sDrop, sCreateIndex, sAlterIndex, sFulltext, sCreateView, sCreateProc, sCreateFunc, sCreateTrig, sCreateSchema, sCreateType, sCreateSeq, sCreateSyn, sPartFunc, sPartScheme, sCreateDb, sAlterDb, sDroit}
+proc runDdl(s: Sess, st: Stmt): Flow =
+  ## s'il existe des déclencheurs DDL, une définition les fait partir
+  if st.k in Definitions or
+      st.k == sSelect and st.sel != nil and st.sel.into.len > 0:
+    if nbDdl < 0:
+      var n = 0
+      for d in srv.dbs.values: (for o in d.objs.values: (if o.estDdl: inc n))
+      nbDdl = n
+    if nbDdl > 0:
+      let l = (try: s.evtsDe(st) except SqlErr: @[]).filterIt(declencheursDdl(it.db, it.ev).len > 0 or it.ev == "CREATE_TRIGGER")
+      if l.len > 0:
+        var f = fNone
+        let ses = s
+        s.avecDdl(l, (if st.opts.anyIt(it.k == "ENCRYPTION"): "" else: st.src[][st.pos ..< min(max(st.pos, st.fin), st.src[].len)]), proc() = f = ses.runNu(st))
+        return f
+  s.runNu(st)
 proc runOne(s: Sess, st: Stmt): Flow =
+  ## une instruction, et ce que l'audit doit en garder
+  if not auditActif() or s.auMuet or st.k notin Definitions + {sAudit, sBackup, sRestore, sIgnore, sDroit} and not (st.k == sSelect and st.sel != nil and st.sel.into.len > 0): return s.runDdl(st)
+  let l = (if st.k in {sAudit, sBackup, sRestore, sIgnore, sDroit}: @[] else: (try: s.evtsDe(st) except SqlErr: @[]))
+  if st.k == sAudit and st.s == "DROP" or st.k == sDroit and st.s == "EXECUTE AS": s.auditerInstr(st, l, true, "")
+  else:
+    try: result = s.runDdl(st)
+    except SqlErr as e:
+      s.auditerInstr(st, l, false, "erreur " & $e.num)
+      raise e
+    s.auditerInstr(st, l, true, "")
+    return
+  s.runDdl(st)
+proc runNu(s: Sess, st: Stmt): Flow =
   result = fNone
+  s.cibleOk = nil
+  if avecSyn: s.sansSynonyme(st)
+  if not s.estSysadmin: s.autorise(st)
+  if st.k in {sCreateProc, sCreateFunc, sCreateTrig} and st.opts.len > 0: s.controleModule(st)
   case st.k
   of sSelect:
     let q = st.sel
     if q.into.len > 0:
       let nm = q.into[^1]
-      let r = s.execSelect(q, nil, newCtx(s))
+      let r = s.masquer(s.execSelect(q, nil, newCtx(s)))
       s.atomic:
         let t = Tbl(id: newId(), name: nm)
         for i, c in r.cols:
@@ -1588,9 +2143,11 @@ proc runOne(s: Sess, st: Stmt): Flow =
           var tt = c.typ
           if tt.id == tNull: tt = ty(tInt)
           if tt.id in {tVarchar, tNVarchar} and tt.len == 0: tt.len = 1
+          tt = tt.enCol
           let ci = ColInfo(name: c.name, typ: tt, nullable: c.nullable, identity: c.ident)
           if c.ident and c.tbl != nil: (let k = c.tbl.cols[c.tbl.colIdx(c.tbl.identName)]; ci.seed = k.seed; ci.incr = k.incr; t.lastId = c.tbl.lastId; t.idUsed = c.tbl.idUsed; ci.nullable = false)
           t.cols.add ci
+        for i, c in r.cols: (if c.typ.id == tXml and r.rows.len > 0: discard coerceNoeud(r.rows[0][i], c.typ))
         t.initData
         var o: Obj
         if nm.startsWith("#") and not nm.startsWith("##"):
@@ -1606,6 +2163,7 @@ proc runOne(s: Sess, st: Stmt): Flow =
           o = Obj(id: t.id, k: oTable, schema: t.schema, name: nm, tbl: t, created: nowTicks(), modified: nowTicks())
           s.addObj(rr.db, o); s.lockX(t)
         s.stat("into", "Insertion (SELECT INTO)", t.fullName):
+          if n != nil: n.tbl = t
           for i in 0 ..< r.rows.len:
             s.check
             let x = r.rows.take(i)
@@ -1615,13 +2173,16 @@ proc runOne(s: Sess, st: Stmt): Flow =
         s.rowcount = r.rows.len
       s.sink.done((if s.nocount: -1 else: s.rowcount), 0xC1)
     else:
-      let r = s.execSelect(q, nil, newCtx(s), top = true)
+      let r = s.masquer(s.execSelect(q, nil, newCtx(s), top = true))
       if r.cols.len > 0: s.sendRel(r)
       else: s.sink.done((if s.nocount: -1 else: s.rowcount), 0xC1)
   of sInsert: s.doInsert(st)
   of sUpdate: s.doUpdate(st)
   of sDelete: s.doDelete(st)
   of sMerge: s.doMerge(st)
+  of sAudit: s.doAudit(st)
+  of sXsd: s.doCollection(st)
+  of sLucene: s.doLucene(st)
   of sTruncate:
     let t = s.findTbl(st.name)
     if t == nil: raise err(4701, "Cannot find the object \"" & st.name[^1] & "\" because it does not exist or you do not have permissions.")
@@ -1656,12 +2217,11 @@ proc runOne(s: Sess, st: Stmt): Flow =
     for p in st.params:
       let b = s.frame.vars[p.name]
       if b.tbl != nil and st.body.len > 0 and b.tbl.live > 0: discard
-      if p.def != nil: b.v = s.evalScalar(p.def, b.t)
+      if p.def != nil: b.v = nu(s.evalScalar(p.def, b.t))
   of sSetVar:
     let b = s.findVar(st.s)
-    if st.s2 == ".": raise err(50000, "SET @xml.modify() n'est pas pris en charge.")
-    let e = if st.s2 == "=": st.e else: Expr(k: ekBin, op: st.s2[0..0], a: @[Expr(k: ekVar, s: st.s), st.e], src: st.src)
-    b.v = s.evalScalar(e, b.t)
+    let e = if st.s2 == "=": st.e else: Expr(k: ekBin, op: st.s2[0 .. ^2], a: @[Expr(k: ekVar, s: st.s), st.e], src: st.src)
+    b.v = nu(s.evalScalar(e, b.t))
   of sSetOpt:
     let on = st.s2.ciEq("ON")
     for n0 in st.names:
@@ -1690,8 +2250,16 @@ proc runOne(s: Sess, st: Stmt): Flow =
         s.idInsert = (if on: t elif s.idInsert == t: nil else: s.idInsert)
       of "STATISTICS TREE", "STATISTICS ARBRE", "STATISTICS PROFILE", "STATISTICS XML":
         s.statsOn = on
+        s.planVrai = (if not on: '\0' elif n0[0] == "STATISTICS XML": 'X' elif n0[0] == "STATISTICS PROFILE": 'A' else: '\0')
         if on and s.root == nil: s.root = StatNode(op: "Lot", key: "root", execs: 1); s.node = s.root
         if on and s.node == nil: s.node = s.root
+      of "SHOWPLAN_XML", "SHOWPLAN_ALL", "SHOWPLAN_TEXT":
+        s.planMontre = (if not on: '\0' elif n0[0] == "SHOWPLAN_XML": 'X' elif n0[0] == "SHOWPLAN_TEXT": 'T' else: 'A')
+      of "CONTEXT_INFO":
+        let v = (if st.e == nil: Null else: s.evalScalar(st.e, ty(tVarbinary, 128)))
+        s.ctxSess["\0context_info"] = ((if v.isNull: Null else: (let z = v.s[] & repeat('\0', max(0, 128 - v.s[].len)); binv(z))), false)
+      of "ANSI_NULLS", "QUOTED_IDENTIFIER":
+        if not on: s.sink.info(50000, 1, 0, "SET " & n0[0] & " OFF est accepté sans effet : le comportement reste celui de ON.", st.line, "")
       of "STATISTICS IO": s.statIo = on
       of "STATISTICS TIME": s.statTime = on
       else: discard
@@ -1699,7 +2267,9 @@ proc runOne(s: Sess, st: Stmt): Flow =
     if s.cond(st.e): return s.runBody(st.body)
     elif st.els.len > 0: return s.runBody(st.els)
   of sWhile:
-    while s.cond(st.e):
+    while true:
+      if s.inExpr == 0: discard s.instant        # la condition voit ce que les autres ont validé depuis le tour précédent
+      if not s.cond(st.e): break
       s.check
       if s.cancelReq: s.arret
       if s.poll != nil and s.poll(): s.cancel = true; raise err(0, "Annulé par le client", 11)
@@ -1712,7 +2282,7 @@ proc runOne(s: Sess, st: Stmt): Flow =
   of sGoto: s.gotoL = st.s; return fGoto
   of sLabel: discard
   of sReturn:
-    if st.e != nil: s.frame.ret = (if s.frame.obj != nil and s.frame.obj.k == oFunc: s.evalScalar(st.e, s.frame.obj.st.ret) else: s.compile(st.e, nil).f(newCtx(s)))
+    if st.e != nil: s.frame.ret = (if s.frame.obj != nil and s.frame.obj.k == oFunc: s.evalScalar(st.e, (if s.frame.obj.st.retNom.len > 0: s.userType(s.frame.obj.st.retNom) else: s.frame.obj.st.ret)) else: s.compile(st.e, nil).f(newCtx(s)))
     return fReturn
   of sBlock: return s.runBody(st.body)
   of sTry:
@@ -1774,9 +2344,10 @@ proc runOne(s: Sess, st: Stmt): Flow =
     let r = s.callProc(nm, args)
     if st.s != "": (let b = s.findVar(st.s); b.v = convertTo(iv(r), ty(tInt), b.t))
   of sExecStr:
+    if st.name.len > 0: (s.executerA(st); return)
     let v = s.evalScalar(st.e, ty(tNVarchar, -1))
     if not v.isNull: s.execDyn(v.s[], s.newFrame(s.frame.obj, "", s.frame))
-  of sBegin: s.beginTran; (if st.s != "" and s.tran == 1: s.saves[lc(st.s)] = (-1, 0'i64))
+  of sBegin: s.beginTran; (if st.flag: s.repartie = true); (if st.s != "" and s.tran == 1: s.saves[lc(st.s)] = (-1, 0'i64))
   of sCommit:
     if s.tran == 0: raise err(3902, "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.")
     if s.doomed: raise err(3930, "The current transaction cannot be committed and cannot support operations that write to the log file. Roll back the transaction.")
@@ -1785,12 +2356,14 @@ proc runOne(s: Sess, st: Stmt): Flow =
     if s.tran == 0: raise err(3903, "The ROLLBACK TRANSACTION request has no corresponding BEGIN TRANSACTION.")
     let k = lc(if st.s.startsWith("@"): toStr(s.findVar(st.s.toLowerAscii).v, ty(tNVarchar)) else: st.s)
     if k != "" and k in s.saves and s.saves[k].u >= 0:
+      if s.engages.len > 0: raise err(627, "Cannot use SAVE TRANSACTION within a distributed transaction.")
       let p = s.saves[k]
       s.undoTo(p.u, true); s.walCoupe(p.w)
     elif k != "" and k notin s.saves: raise err(6401, "Cannot roll back " & st.s & ". No transaction or savepoint of that name was found.")
     else: s.rollbackAll
   of sSave:
     if s.tran == 0: raise err(628, "Cannot issue SAVE TRANSACTION when there is no active transaction.")
+    if s.engages.len > 0 or s.repartie: raise err(627, "Cannot use SAVE TRANSACTION within a distributed transaction.")
     s.saves[lc(if st.s.startsWith("@"): toStr(s.findVar(st.s.toLowerAscii).v, ty(tNVarchar)) else: st.s)] = (s.undo.len, s.walPos)
   of sWait:
     let v = s.evalScalar(st.e, ty(tNVarchar, 100))
@@ -1818,7 +2391,7 @@ proc runOne(s: Sess, st: Stmt): Flow =
       s.alterTable(st)
   of sDrop:
     s.atomic:
-      s.dropAny(st)
+      if st.s == "TRIGGER" and st.s2 != "": s.supprimerDdl(st) else: s.dropAny(st)
   of sCreateIndex:
     s.atomic:
       s.createIndex(st)
@@ -1831,6 +2404,7 @@ proc runOne(s: Sess, st: Stmt): Flow =
           if st.s2 == "DISABLE": x.disabled = true
           elif st.s2 in ["REBUILD", "REORGANIZE"]:
             x.disabled = false; x.dropIx; t.build(x)
+            if x.genre != '\0' and s.dry == 0: discard s.special(t, x)
             let c = st.opts.optV("DATA_COMPRESSION")
             if c != "": x.compress = c.toUpperAscii.strip
       if not t.isTemp: s.logTable(s.resolve(st.name).db, s.findObj(st.name))
@@ -1845,19 +2419,33 @@ proc runOne(s: Sess, st: Stmt): Flow =
       s.finishModule(st, oFunc)
   of sCreateTrig:
     s.atomic:
-      s.finishModule(st, oTrig)
+      if st.s2 != "": s.creerDdl(st) else: s.finishModule(st, oTrig)
   of sCreateSchema:
     for x in s.db.schemas: (if ciEq(x, st.name[0]): raise err(2714, "There is already an object named '" & st.name[0] & "' in the database.", 16, 6))
     s.atomic:
-      s.db.schemas.add st.name[0]; s.logDb(s.db)
+      let d = s.db
+      var qui: Princ
+      if st.s2 != "":
+        qui = d.secu.princ(st.s2)
+        if qui == nil: introuvablePrinc("user", st.s2)
+      d.schemas.add st.name[0]
+      let n = st.name[0]
+      s.undo.add Undo(k: uProc, p: proc() = (let i = d.schemas.find(n); (if i >= 0: d.schemas.delete i)))
+      if qui != nil and qui.id != 1: s.secuChange(d, proc() = d.secu.perms.add Permis(who: qui.id, by: 1, maj: d.schemas.len, cls: 'C', st: 'W', perm: "OWNER"))
+      else: s.logDb(d)
   of sCreateDb:
+    if st.flag: raise err(40517, "CREATE DATABASE … AS SNAPSHOT OF n'est pas pris en charge. Utilisez BACKUP puis RESTORE sous un autre nom, ou l'isolation SNAPSHOT.")
     if findDb(st.name[0]) != nil: raise err(1801, "Database '" & st.name[0] & "' already exists. Choose a different database name.", 16, 3)
     if s.tran > 0: raise err(226, "CREATE DATABASE statement not allowed within multi-statement transaction.", 16, 6)
     s.atomic:
       let d = newDb(st.name[0])
+      if st.s2 != "":
+        discard ty(tVarchar, 1).avecColl(st.s2)
+        d.collPropre = st.s2
+      if not s.estSysadmin: d.secu.princ(1).login = s.ident.login
       d.id = 5
       for x in srv.dbs.values: d.id = max(d.id, x.id + 1)
-      srv.dbs[lc(st.name[0])] = d; s.logDb(d)
+      srv.dbs[lc(st.name[0])] = d; atomicInc srv.verSecu; s.logDb(d)
   of sAlterDb:
     let d = if st.name[0] == "" or st.name[0].ciEq("CURRENT"): s.db else: findDb(st.name[0])
     if d == nil: raise err(911, "Database '" & st.name[0] & "' does not exist. Make sure that the name is entered correctly.")
@@ -1865,6 +2453,15 @@ proc runOne(s: Sess, st: Stmt): Flow =
     let k = u.find("COMPATIBILITY_LEVEL")
     s.atomic:
       if k >= 0 and k + 2 < u.len: d.compat = parseInt(u[k+2])
+      if "COLLATE" in u and u.find("COLLATE") + 1 < u.len:       # ne vaut que pour les colonnes créées ensuite
+        let nc = strutils.splitWhitespace(st.s)[u.find("COLLATE") + 1]
+        discard ty(tVarchar, 1).avecColl(nc)
+        d.collPropre = nc
+      if "ENCRYPTION" in u and "ON" in u: raise err(40517, "ALTER DATABASE … SET ENCRYPTION ON n'est pas pris en charge : les fichiers ne sont pas chiffrés. Chiffrez le disque.")
+      if "QUERY_STORE" in u.join(" "):
+        if "CLEAR" in u: viderHisto(d.name, true)
+        elif "OFF" in u: s.sink.info(50000, 1, 0, "L'historique se règle pour tout le serveur : historique_requetes = 0 dans serveur.ini.", st.line, "")
+      elif not ["COMPATIBILITY_LEVEL", "COLLATE", "READ_COMMITTED_SNAPSHOT", "ALLOW_SNAPSHOT_ISOLATION"].anyIt(it in u): s.sink.info(50000, 1, 0, "Option de base acceptée sans effet : " & short(st.s, 80), st.line, "")
       if "READ_COMMITTED_SNAPSHOT" in u: d.rcsi = u[u.find("READ_COMMITTED_SNAPSHOT") + 1] == "ON"
       if "ALLOW_SNAPSHOT_ISOLATION" in u: d.snap = u[u.find("ALLOW_SNAPSHOT_ISOLATION") + 1] == "ON"
       srv.versions = false
@@ -1901,12 +2498,12 @@ proc runOne(s: Sess, st: Stmt): Flow =
         if st.opts.optV("START") == "": o.start = (if o.inc > 0: o.mn else: o.mx)
         s.addObj(r.db, o)
   of sDeclCursor:
-    s.frame.cursors[st.s] = Cursor(sel: st.sel, pos: -1)
-  of sSetCursorVar: s.findVar(st.s).cur = Cursor(sel: st.sel, pos: -1)
+    s.frame.cursors[st.s] = nouveauCurseur(st)
+  of sSetCursorVar: s.findVar(st.s).cur = nouveauCurseur(st)
   of sOpen:
     let c = s.cursorOf(st.s)
     if c.open: raise err(16915, "The cursor is already open.")
-    c.rel = s.execSelect(c.sel, nil, newCtx(s)); c.pos = -1; c.open = true; s.cursorRows = c.rel.rows.len
+    s.ouvrirCurseur(c); c.pos = -1; c.open = true; s.cursorRows = c.rel.rows.len
     if s.node != nil: (let tip = "CURSOR|" & st.s & "|" & $c.rel.rows.len; (if tip notin s.node.tips: s.node.tips.add tip))
   of sFetch:
     let c = s.cursorOf(st.s)
@@ -1923,8 +2520,8 @@ proc runOne(s: Sess, st: Stmt): Flow =
       s.fetchStatus = 0
       if st.cols.len > 0:
         if st.cols.len != c.rel.cols.len: raise err(16924, "Cursorfetch: The number of variables declared in the INTO list must match that of selected columns.")
-        for i, n0 in st.cols: (let b = s.findVar(n0); b.v = convertTo(c.rel.rows[c.pos][i], c.rel.cols[i].typ, b.t))
-      else: s.sendRel(Rel(cols: c.rel.cols, rows: @[c.rel.rows[c.pos]]))
+        for i, n0 in st.cols: (let b = s.findVar(n0); b.v = nu(convertTo(c.rel.rows[c.pos][i], c.rel.cols[i].typ, b.t)))
+      else: s.sendRel(Rel(cols: c.rel.cols, rows: @[c.rel.rows[c.pos][0 ..< c.rel.cols.len]]))
       s.rowcount = 1
     else:
       s.fetchStatus = -1; s.rowcount = 0
@@ -1959,7 +2556,8 @@ proc runOne(s: Sess, st: Stmt): Flow =
       s.addObj(s.db, Obj(id: newId(), k: oPS, schema: "$ps", name: st.name[^1], pf: st.names[0][^1], created: nowTicks(), modified: nowTicks()))
   of sTrigState:
     s.atomic:
-      if st.name[0] == "ALL":
+      if st.s2 != "": s.etatDdl(st)
+      elif st.name[0] == "ALL":
         let po = s.findObj(st.names[0])
         for o in s.db.objs.values: (if o.k == oTrig and o.parent == okey(po.schema, po.name): (o.disabled = not st.flag; s.wal.wObj(s.db, o)))
       else:
@@ -1973,10 +2571,21 @@ proc runOne(s: Sess, st: Stmt): Flow =
       if st.cols.len > 0:
         t.ftCols = @[]
         for c in st.cols: (let i = t.colIdx(c); (if i < 0: raise err(1911, "Column name '" & c & "' does not exist in the target table or view.")); t.ftCols.add lc(t.cols[i].name))
+        for (k, v) in st.opts:
+          if not languesDe(v).ok: raise err(7696, "Invalid locale ID was specified. Please verify that the locale ID is correct and corresponding language resource has been installed.")
+          t.ftCols.add "\3" & lc(k) & "\2" & v
+        let m = strutils.splitWhitespace(st.s)
+        for i in 0 ..< m.len - 2: (if ciEq(m[i], "KEY") and ciEq(m[i + 1], "INDEX"): (t.ftCols.add "\1" & m[i + 2].strip(chars = {'[', ']', '"', ';'}); break))
       s.logTable(s.resolve(st.name).db, s.findObj(st.name))
+    if t.live > 200 and not t.isTemp and not t.isView and t.ftCols.len > 0: discard s.inverse(t, t.colonnesFt)
   of sCheckpoint: checkpoint()
   of sBackup: s.doBackup(st)
-  of sRestore: s.doRestore(st)
+  of sBulk: s.doMasse(st)
+  of sDroit: s.doDroit(st)
+  of sCreateSyn:
+    s.atomic:
+      s.creerSynonyme(st)
+  of sRestore: (nbDdl = -1; s.doRestore(st); nbDdl = -1)
   of sIgnore:
     if st.s2 == "KILL":
       let id = (try: parseInt(strutils.splitWhitespace(st.s)[^1].strip(chars = {';'})) except CatchableError: raise err(102, "Incorrect syntax near 'KILL'.", 15))
@@ -1991,8 +2600,8 @@ proc runOne(s: Sess, st: Stmt): Flow =
           exclusif:
             if x.status == "sleeping":
               espace = x.space
-              try: (if x.tran > 0: x.rollbackAll) finally: espace = s.space
-              x.unlock
+              try: (if x.tran > 0 and x.prepare == "": x.rollbackAll) finally: espace = s.space
+              if x.prepare == "": x.unlock
         x.cancelReq = true              # active : elle s'arrête au prochain contrôle, puis se ferme
         if x.tuer != nil: x.tuer()
         return
@@ -2019,15 +2628,37 @@ proc runOne(s: Sess, st: Stmt): Flow =
               elif x.tree.count != t.live: ko("index '" & x.name & "': " & $x.tree.count & " entries for " & $t.live & " rows")
               else: (for r in 0 ..< t.alive.len: (if t.alive[r] and not t.inTree(x, r): (ko("index '" & x.name & "': row " & $r & " is missing"); break)))
             except SqlErr as e: ko("index '" & x.name & "': " & e.msg)
+          for x in t.ixs:
+            if x.spe == nil or x.spe.tout: continue
+            try:
+              let z = s.special(t, x)
+              let cd = t.data[z.col]
+              let geog = t.cols[z.col].typ.id == tGeog
+              let m = z.controler(t.alive.len, (proc(r: int): Value = (s.check; (if t.alive[r]: cd.get(r) else: Null))), (proc(v: Value): tuple[b: Boite, vide: bool] = (let (g, b) = boiteDe(v, geog); (b, g.vide))))
+              if m != "": ko("index '" & x.name & "': " & m)
+            except SqlErr as e: ko("index '" & x.name & "': " & e.msg)
+          for x in t.inv:
+            if x.tout: continue
+            try:
+              let y = neufInv(x.cols, x.ai)
+              y.vider
+              for r in 0 ..< t.alive.len: (if t.alive[r]: (s.check; y.ajouter(r.int32, x.cols.mapIt(texteIndexe(t.data[it].get(r), t.cols[it].typ)))))
+              let m = s.inverse(t, x.cols).pareil(y)
+              if m != "": ko("inverted index (" & x.cols.mapIt(t.cols[it].name).join(", ") & "): " & m)
+            except SqlErr as e: ko("inverted index: " & e.msg)
         s.sink.info(8989, 1, 0, "CHECKDB found 0 allocation errors and " & $bad & " consistency errors in database '" & s.db.name & "' (" & $nt & " tables, " & $nr & " rows).", st.line, "")
         s.sink.done(-1, 0); return
       if u.startsWith("SHRINKDATABASE") or u.startsWith("SHRINKFILE"):
         # un seul fichier pour toutes les bases : les deux font la même chose
         s.compacter(st, court = "TRUNCATEONLY" in u); return
+      if u.startsWith("CHECKIDENT"): (s.controlerIdentite(st); return)
+      if u.startsWith("FREEPROCCACHE"):
+        viderHisto("", false)
+        s.sink.info(2528, 1, 0, "DBCC execution completed. If DBCC printed error messages, contact your system administrator.", st.line, ""); return
       if u.startsWith("DROPCLEANBUFFERS"):
         checkpoint(); dropClean()
         s.sink.info(2528, 1, 0, "DBCC execution completed. If DBCC printed error messages, contact your system administrator.", st.line, ""); return
-    s.sink.info(50000, 1, 0, "Instruction acceptée sans effet : " & short(st.s, 80), st.line, "")
+    s.sansEffet(st)
 
 # ---- lots ----
 proc newSess*(sink: Sink): Sess =
@@ -2043,19 +2674,30 @@ proc dropGlobals(s: Sess) =
   if ks.len > 0:
     exclusif: (for k in ks: d.objs.del k)
 proc closeSess*(s: Sess) =
-  if s.tran > 0: s.rollbackAll
-  s.unlock
+  if s.tran > 0 and not s.garderSuspendue: s.rollbackAll
+  if s.prepare == "": s.unlock
+  if verrousApp.len > 0:
+    exclusif: s.rendreApp(true)
   s.dropGlobals
+  s.fermerLiens
+  s.fermerApis
   s.frame = nil
   s.space.close
 proc resetSess*(s: Sess) =
+  s.pileId.setLen 0; s.basId = 0; s.ctxSess.clear
+  if verrousApp.len > 0:
+    exclusif: s.rendreApp(true)
+  if s.ident != Ident(login: s.user): s.nouvelleIdentite(Ident(login: s.user))
+  if s.prepare != "": raise err(3930, "Cette transaction est promise à un coordinateur : elle n'attend plus que sa décision.")
   if s.tran > 0: s.rollbackAll
   s.unlock
   s.dropGlobals
+  s.fermerLiens
+  s.fermerApis
   s.prio = 0
   s.frame = s.newFrame(nil, "", nil)
   s.nocount = false; s.xabort = false; s.fmtonly = false; s.noexec = false; s.implicit = false; s.concatNullOff = false; s.rcLimit = 0
-  s.isolation = "READ COMMITTED"; s.lockTimeout = -1; s.statsOn = false; s.statIo = false; s.statTime = false; s.idInsert = nil
+  s.isolation = "READ COMMITTED"; s.lockTimeout = -1; s.statsOn = false; s.planMontre = '\0'; s.planVrai = '\0'; s.statIo = false; s.statTime = false; s.idInsert = nil
 proc guarded*(s: Sess, body: proc()): bool =
   ## exécute un lot ; renvoie false si une erreur l'a interrompu
   tryDepth = 0
@@ -2065,6 +2707,7 @@ proc guarded*(s: Sess, body: proc()): bool =
   if s.statsOn: s.root = StatNode(op: "Lot", key: "root", execs: 1); s.node = s.root
   else: s.root = nil; s.node = nil
   let t0 = getMonoTime()
+  let c0 = cpuPris()
   let nest = s.nest
   let fr = s.frame
   try:
@@ -2080,26 +2723,38 @@ proc guarded*(s: Sess, body: proc()): bool =
     for k, v in s.ioLog: s.sink.info(3615, 1, 0, "Table '" & k & "'. Scan count " & $v.scans & ", logical reads " & $v.reads & ", physical reads " & $v.phys & ", page server reads 0, read-ahead reads 0, page server read-ahead reads 0, lob logical reads 0, lob physical reads 0, lob page server reads 0, lob read-ahead reads 0, lob page server read-ahead reads 0.", 1, "")
   if s.statTime:
     let ms = (getMonoTime() - t0).inMilliseconds
-    s.sink.info(3613, 1, 0, "\n SQL Server Execution Times:\n   CPU time = " & $ms & " ms,  elapsed time = " & $ms & " ms.", 1, "")
+    s.sink.info(3613, 1, 0, "\n SQL Server Execution Times:\n   CPU time = " & $((cpuPris() - c0) div 1_000_000) & " ms,  elapsed time = " & $ms & " ms.", 1, "")
+  s.cpuUs += (cpuPris() - c0) div 1000; s.dureeUs += (getMonoTime() - t0).inMicroseconds
   if s.root != nil:
     s.root.ns = (getMonoTime() - t0).inNanoseconds
     if s.statsOn and s.root.kids.len > 0 and not s.cancel:
       s.lastTree = s.root
-      s.sendTree
+      if s.planVrai == '\0': s.sendTree
     elif not s.statsOn and s.root.kids.len > 1:   # option coupée à la fin du lot mesuré
       s.lastTree = s.root; s.prevTree = s.root
   s.root = nil; s.node = nil
   s.status = "sleeping"
 proc runBatch*(s: Sess, sql: string): bool {.discardable.} =
-  s.lastSql = sql
+  s.lastSql = sansSecret(sql)
   # les variables sont locales au lot ; les tables temporaires et curseurs restent
   s.frame.vars = initTable[string, VarBox]()
   s.frame.st = nil
-  s.guarded(proc() =
+  let t0 = getMonoTime()
+  let n0 = s.nread
+  defer: (if s.nread - n0 > 500_000: restituer())
+  result = s.guarded(proc() =
+    if auditActif(): s.auditerLot("BST", sql, true)
     let l = parseBatch(sql)
     if s.noexec and not (l.len > 0 and l[0].k == sSetOpt): return
+    if s.planMontre != '\0' and not (l.len > 0 and l[0].k == sSetOpt):
+      s.hoist(l)
+      besoins = Besoins(toutes: true)          # les estimations lisent un échantillon des tables
+      changer()
+      s.montrerPlan(l)
+      return
     s.hoist(l)
     s.runStmts(l))
+  if auditActif(): result = s.auditerFin("BCM", sql, result, (getMonoTime() - t0).inMicroseconds)
 
 proc bulkInsert*(s: Sess, t: Tbl, cols: seq[int], types: seq[SqlType], rows: seq[Row]) =
   s.atomic:

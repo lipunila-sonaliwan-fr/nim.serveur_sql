@@ -1,28 +1,33 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 ## Types SQL, valeurs, décimaux exacts, dates, conversions, comparaison avec collation.
-import std/[strutils, math, hashes, unicode, times]
+import std/[strutils, math, hashes, unicode, times, locks]
+import fils
 
 type
   SqlErr* = ref object of CatchableError
+    abat*: bool               ## arrête le lot : erreur née dans un déclencheur
     num*, sev*, state*, line*: int
     procName*: string
   Tid* = enum
     tNull, tBit, tTiny, tSmall, tInt, tBig, tReal, tFloat, tDec, tMoney, tSmallMoney,
     tChar, tVarchar, tNChar, tNVarchar, tText, tNText, tXml, tVariant,
     tBinary, tVarbinary, tImage, tTimestamp, tGuid,
-    tDate, tTime, tSmallDT, tDateTime, tDateTime2, tDTO, tTable, tCursor
+    tDate, tTime, tSmallDT, tDateTime, tDateTime2, tDTO, tTable, tCursor,
+    tJson, tVector, tGeog, tGeom        ## à la fin : le rang d'un type est écrit sur disque
   SqlType* = object
     id*: Tid
     len*: int          ## caractères ou octets ; -1 = max
     prec*, scale*: int
+    coll*: int16       ## collation : voir CollCS… ; 0 = insensible à la casse, sensible aux accents
+    collN*: int16      ## rang de son nom dans nomsColl, plus un
   Kind* = enum vNull, vInt, vFloat, vDec, vStr, vBin, vDT, vDto
   Dec* = ref object
     neg*: bool
     hi*, lo*: uint64
     scale*: int
   Value* = object
-    aux*: int16        ## vDto : décalage en minutes ; vInt : 1 = bit ; vDT : 1 = date, 2 = heure
+    aux*: int16        ## vDto : décalage en minutes ; vInt : 1 = bit ; vDT : 1 = date, 2 = heure ; vStr : collation
     case kind*: Kind
     of vNull: discard
     of vInt, vDT, vDto: i*: int64      ## vDT : ticks de 100 ns depuis 0001-01-01
@@ -35,12 +40,24 @@ proc err*(num: int, msg: string, sev = 16, state = 1): SqlErr =
   SqlErr(msg: msg, num: num, sev: sev, state: state)
 
 template Null*: Value = Value(kind: vNull)
+# ---- profondeur : une requête trop imbriquée doit donner une erreur, jamais épuiser la pile et arrêter le serveur
+const TermesMax* = 20_000         ## opérateurs de même rang à la suite : a + a + a…, a or a or a…
+var fondPile {.threadvar.}: int
+var permisPile* {.threadvar.}: int       ## octets que ce fil peut employer ; 0 : les trois quarts de la pile d'un fil
+proc tropProfond*() = raise err(191, "Some part of your SQL statement is nested too deeply. Rewrite the query or break it up into smaller queries.", 15)
+proc gardePile*() {.inline.} =
+  var ici = 0
+  let a = cast[int](addr ici)
+  if fondPile == 0 or a > fondPile: fondPile = a
+  elif fondPile - a > (if permisPile > 0: permisPile else: Pile div 4 * 3): tropProfond()
 const
   TicksSec* = 10_000_000'i64
   TicksDay* = 864_000_000_000'i64
   Ints* = {tBit, tTiny, tSmall, tInt, tBig}
-  Strs* = {tChar, tVarchar, tNChar, tNVarchar, tText, tNText, tXml}
-  NStrs* = {tNChar, tNVarchar, tNText, tXml}
+  Strs* = {tChar, tVarchar, tNChar, tNVarchar, tText, tNText, tXml, tJson}
+  NStrs* = {tNChar, tNVarchar, tNText, tXml, tJson}
+  Geos* = {tGeog, tGeom}
+  Opaques* = {tJson, tVector, tGeog, tGeom}      ## ni comparés, ni triés, ni regroupés
   Bins* = {tBinary, tVarbinary, tImage, tTimestamp}
   Decs* = {tDec, tMoney, tSmallMoney}
   Dates* = {tDate, tTime, tSmallDT, tDateTime, tDateTime2, tDTO}
@@ -54,7 +71,7 @@ proc ty*(id: Tid, len = 0, prec = 0, scale = 0): SqlType =
     of tSmallMoney: result.prec = 10; result.scale = 4
     of tGuid: result.len = 16
     of tTimestamp: result.len = 8
-    of tText, tNText, tXml, tImage: result.len = -1
+    of tText, tNText, tXml, tImage, tJson, tGeog, tGeom: result.len = -1
     else: discard
 
 proc iv*(x: SomeInteger): Value {.inline.} = Value(kind: vInt, i: x.int64)
@@ -267,7 +284,13 @@ proc epochTicksP*(): int64 = epochTicks
 proc nowUtcTicks*(): int64 =
   let t = getTime()
   epochTicks + t.toUnix * TicksSec + t.nanosecond div 100
-proc tzMinutes*(): int = -(now().utcOffset div 60)
+var vHeure: Lock                ## localtime() de la bibliothèque C rend un tampon commun à tous les fils
+initLock(vHeure)
+proc tzMinutes*(): int =
+  withLock vHeure: result = -(now().utcOffset div 60)
+proc tzMinutesA*(unix: int64): int =
+  ## décalage local à une date donnée
+  withLock vHeure: result = -(fromUnix(unix).local.utcOffset div 60)
 proc nowTicks*(): int64 = nowUtcTicks() + int64(tzMinutes()) * 60 * TicksSec
 
 proc fmtTime(t: int64, scale: int): string =
@@ -382,7 +405,7 @@ proc fold*(s: string): string =
   else: result = unicode.toLower(s[0 ..< n])
 const accA = "àâäáãåçéèêëíìîïñóòôöõúùûüýÿ"
 const accB = "aaaaaaceeeeiiiinooooouuuuyy"
-proc baseChar(r: Rune): int =
+proc baseChar*(r: Rune): int =
   var k = 0
   for x in runes(accA):
     if x == r: return ord(accB[k])
@@ -399,6 +422,67 @@ proc rang(c: int): int =
     elif ch in Digits: 1000 + c
     else: c
   else: 3000 + c
+const
+  CollSet* = 1'i16       ## collation précisée (distingue « CI_AS voulue » de « rien dit »)
+  CollCS* = 2'i16        ## sensible à la casse
+  CollAI* = 4'i16        ## insensible aux accents
+  CollBin* = 8'i16       ## octet par octet
+  CollExp* = 16'i16      ## imposée par une clause COLLATE : l'emporte sur les colonnes
+  CollFaible* = 32'i16   ## littéral ou variable : cède devant une colonne
+  CollTri* = CollCS or CollAI or CollBin
+var
+  nomsColl: seq[string]
+  vColl: Lock
+initLock(vColl)
+proc nomColl*(n: int16): string =
+  {.cast(gcsafe).}:
+    withLock vColl:
+      if n > 0 and n.int <= nomsColl.len: result = nomsColl[n - 1]
+proc collDe*(nom: string): tuple[c, n: int16] =
+  ## règles d'une collation d'après son nom ; c = -1 si le nom n'est pas celui d'une collation
+  let p = nom.toUpperAscii.split('_')
+  result.c = -1
+  if p.len < 2 or not nom.allCharsInSet(Letters + Digits + {'_'}): return
+  if p[^1] in ["BIN", "BIN2"] or (p[^1] == "UTF8" and p.len > 2 and p[^2] in ["BIN", "BIN2"]): result.c = CollSet or CollBin
+  else:
+    let casse = p.find("CS")
+    if casse < 0 and p.find("CI") < 0: return
+    if p.find("AS") < 0 and p.find("AI") < 0: return
+    result.c = CollSet or (if casse >= 0: CollCS else: 0) or (if p.find("AI") >= 0: CollAI else: 0)
+  {.cast(gcsafe).}:
+    withLock vColl:
+      var k = nomsColl.find(nom)
+      if k < 0: (nomsColl.add nom; k = nomsColl.high)
+      result.n = int16(k + 1)
+proc avecColl*(t: SqlType, nom: string): SqlType =
+  result = t
+  let (c, n) = collDe(nom)
+  if c < 0: raise err(448, "Invalid collation '" & nom & "'.")
+  if (c and CollTri) != 0: result.coll = c
+  result.collN = n
+proc collChoix*(a, b: int16): int16 {.inline.} =
+  ## collation d'une comparaison : COLLATE explicite, puis colonne, puis littéral
+  if a == b: a
+  elif (a and CollExp) != 0: a
+  elif (b and CollExp) != 0: b
+  elif (a and CollFaible) != 0: b
+  elif (b and CollFaible) != 0: a
+  elif a == 0: b
+  else: a
+proc deCol*(c: int16): int16 {.inline.} = (if (c and CollTri) != 0: c and (CollTri or CollSet) else: 0)
+proc enCol*(t: SqlType): SqlType = (result = t; result.coll = t.coll.deCol)      ## type d'une colonne tirée d'une expression
+proc memeColl*(col, t: SqlType): bool = (collChoix(col.coll, t.coll) and CollTri) == (col.coll and CollTri)
+proc plier*(r: Rune, c: int16): Rune =
+  ## caractère réduit à ce que la collation distingue
+  if (c and CollBin) != 0: return r
+  let l = r.toLower
+  if (c and CollAI) == 0: return (if (c and CollCS) != 0: r else: l)
+  let b = Rune(baseChar(l))
+  if (c and CollCS) != 0 and l != r: b.toUpper else: b
+proc plier*(s: string, c: int16): string =
+  if (c and CollTri) == 0: return unicode.toLower(s)
+  if (c and (CollBin or CollAI)) == 0 or (c and CollBin) != 0: return s
+  for r in runes(s): result.add plier(r, c)
 proc cmpStr*(a, b: string): int =
   if isAscii(a) and isAscii(b):
     let (n, m) = (rtrimLen(a), rtrimLen(b))
@@ -413,6 +497,27 @@ proc cmpStr*(a, b: string): int =
   if x.len != y.len: return cmp(x.len, y.len)
   for i in 0 ..< x.len:
     if x[i] != y[i]: return cmp(x[i].int, y[i].int)
+proc cmpMem(a, b: pointer, n: int): int {.importc: "memcmp", header: "<string.h>".}
+proc cmpColl*(a, b: string, c: int16): int =
+  ## comparaison selon une collation : lettres, puis accents, puis casse (minuscule d'abord)
+  if (c and CollTri) == 0: return cmpStr(a, b)
+  if (c and CollBin) != 0:
+    let (n, m) = (rtrimLen(a), rtrimLen(b))
+    let k = (if min(n, m) > 0: cmpMem(unsafeAddr a[0], unsafeAddr b[0], min(n, m)) else: 0)
+    return (if k != 0: k else: cmp(n, m))
+  let (x, y) = (a[0 ..< rtrimLen(a)].toRunes, b[0 ..< rtrimLen(b)].toRunes)
+  for i in 0 ..< min(x.len, y.len):
+    let (p, q) = (rang(baseChar(x[i].toLower)), rang(baseChar(y[i].toLower)))
+    if p != q: return cmp(p, q)
+  if x.len != y.len: return cmp(x.len, y.len)
+  if (c and CollAI) == 0:
+    for i in 0 ..< x.len:
+      let (p, q) = (x[i].toLower.int, y[i].toLower.int)
+      if p != q: return cmp(p, q)
+  if (c and CollCS) != 0:
+    for i in 0 ..< x.len:
+      let (p, q) = (x[i].toLower != x[i], y[i].toLower != y[i])
+      if p != q: return cmp(p, q)
 proc eqStr*(a, b: string): bool = (a == b) or cmpStr(a, b) == 0
 proc ciEq*(a, b: string): bool = cmpIgnoreCase(a, b) == 0
 
@@ -451,6 +556,14 @@ proc typeName*(t: SqlType): string =
   of tDTO: "datetimeoffset(" & $t.scale & ")"
   of tTable: "table"
   of tCursor: "cursor"
+  of tJson: "json"
+  of tVector: "vector(" & $t.len & (if t.scale == 1: ", float16)" else: ")")
+  of tGeog: "geography"
+  of tGeom: "geometry"
+proc nu*(v: sink Value): Value =
+  ## sans collation : valeur rangée dans une variable
+  result = v
+  if result.kind == vStr: result.aux = 0
 proc baseName*(t: SqlType): string = t.typeName.split('(')[0]
 proc maxLen*(t: SqlType): int =
   ## octets, comme sys.columns.max_length
@@ -458,15 +571,17 @@ proc maxLen*(t: SqlType): int =
   of tBit, tTiny: 1
   of tSmall: 2
   of tInt, tReal, tSmallMoney, tSmallDT: 4
-  of tBig, tFloat, tMoney, tDateTime, tTimestamp, tDateTime2: 8
+  of tBig, tFloat, tMoney, tDateTime, tTimestamp: 8
   of tDate: 3
-  of tTime: 5
-  of tDTO: 10
+  of tTime: (if t.scale <= 2: 3 elif t.scale <= 4: 4 else: 5)
+  of tDateTime2: (if t.scale <= 2: 6 elif t.scale <= 4: 7 else: 8)
+  of tDTO: (if t.scale <= 2: 8 elif t.scale <= 4: 9 else: 10)
   of tGuid: 16
   of tDec: (if t.prec <= 9: 5 elif t.prec <= 19: 9 elif t.prec <= 28: 13 else: 17)
   of tNChar, tNVarchar: (if t.len < 0: -1 else: t.len * 2)
   of tText, tNText, tImage: 16
   of tVariant: 8016
+  of tVector: 8 + t.len * (if t.scale == 1: 2 else: 4)
   else: t.len
 
 proc fmtFloat*(f: float, real = false): string =
@@ -545,6 +660,70 @@ proc dtStyle*(t: int64, id: Tid, scale, style, off: int): string =
   of 9, 109: Mois[m-1] & " " & align($d, 2) & " " & y4 & " " & align($h12, 2) & ":" & p2(mi) & ":" & p2(s) & ":" & ms3 & ap
   else: Mois[m-1] & " " & align($d, 2) & " " & y4 & " " & align($h12, 2) & ":" & p2(mi) & ap
 
+var
+  versJson*: proc(s: string): string {.nimcall, gcsafe.}         ## vérifie un texte JSON et retire ses blancs
+  texteGeo*: proc(s: string, geog: bool): string {.nimcall, gcsafe.}      ## WKT
+  versGeo*: proc(v: Value, frm: SqlType, geog: bool): string {.nimcall, gcsafe.}       ## texte ou binaire vers la forme rangée
+# ---- vecteurs : nombres de 32 bits (ou 16) à la suite, petit-boutistes
+proc demi*(x: float32): uint16 =
+  ## flottant de 16 bits le plus proche
+  let u = cast[uint32](x)
+  let s = uint16((u shr 16) and 0x8000)
+  let e = int((u shr 23) and 255) - 112
+  let m = u and 0x7fffff
+  if e >= 31: return s or 0x7c00
+  if e <= 0:
+    if e < -10: return s
+    let k = m or 0x800000
+    let d = 14 - e
+    var r = k shr d
+    let reste = k and ((1'u32 shl d) - 1)
+    if reste > 1'u32 shl (d - 1) or reste == 1'u32 shl (d - 1) and (r and 1) == 1: inc r
+    return s or uint16(r)
+  var r = (e.uint32 shl 10) or (m shr 13)
+  let reste = m and 0x1fff
+  if reste > 0x1000 or reste == 0x1000 and (r and 1) == 1: inc r
+  s or uint16(r)
+proc deDemi*(h: uint16): float32 =
+  let s = (if (h and 0x8000) != 0: -1.0 else: 1.0)
+  let e = int((h shr 10) and 31)
+  let m = float(h and 1023)
+  float32(if e == 0: s * m * pow(2.0, -24) elif e == 31: (if m == 0: s * Inf else: NaN) else: s * (1 + m / 1024) * pow(2.0, float(e - 15)))
+proc vecteur*(s: string, demi16: bool): seq[float32] =
+  if demi16:
+    result = newSeq[float32](s.len div 2)
+    for i in 0 ..< result.len: result[i] = deDemi(uint16(s[2 * i].ord or (s[2 * i + 1].ord shl 8)))
+  else:
+    result = newSeq[float32](s.len div 4)
+    if result.len > 0: copyMem(addr result[0], unsafeAddr s[0], result.len * 4)
+proc duVecteur*(l: openArray[float32], demi16: bool): string =
+  if demi16: (for x in l: (let h = demi(x); result.add chr(int(h and 255)); result.add chr(int(h shr 8))))
+  else:
+    result = newString(l.len * 4)
+    if l.len > 0: copyMem(addr result[0], unsafeAddr l[0], result.len)
+proc texteVecteur*(s: string, demi16: bool, json = false): string =
+  result = "["
+  for i, x in vecteur(s, demi16):
+    if i > 0: result.add ","
+    if json: result.add formatFloat(x.float, ffDecimal, 10)
+    else:
+      let t = formatFloat(x.float, ffScientific, 7)           # exposant sur trois chiffres, comme SQL Server
+      let k = t.find('e')
+      result.add t[0 .. k + 1] & align(t[k + 2 .. ^1], 3, '0')
+  result.add "]"
+proc lireVecteur*(s: string, t: SqlType): string =
+  let u = s.strip
+  proc ko() = raise err(13670, "The input is not a valid JSON array of numbers for the vector data type.")
+  if u.len < 2 or u[0] != '[' or u[^1] != ']': ko()
+  var l: seq[float32]
+  if u[1 .. ^2].strip != "":
+    for x in u[1 .. ^2].split(','):
+      let y = x.strip
+      if y == "" or y[0] notin Digits + {'-'}: ko()
+      try: l.add float32(parseFloat(y)) except ValueError: ko()
+      if abs(l[^1]) == Inf: raise err(8115, "Arithmetic overflow error converting expression to data type vector.")
+  if l.len != t.len: raise err(42204, "The vector dimensions " & $t.len & " and " & $l.len & " do not match.")
+  duVecteur(l, t.scale == 1)
 proc toStr*(v: Value, t: SqlType, style = 0): string =
   case v.kind
   of vNull: ""
@@ -555,6 +734,8 @@ proc toStr*(v: Value, t: SqlType, style = 0): string =
   of vStr: v.s[]
   of vBin:
     if t.id == tGuid: guidStr(v.s[])
+    elif t.id == tVector: texteVecteur(v.s[], t.scale == 1)
+    elif t.id in Geos: texteGeo(v.s[], t.id == tGeog)
     elif style == 1: "0x" & toHex(v.s[])
     elif style == 2: toHex(v.s[])
     else: v.s[]
@@ -562,6 +743,47 @@ proc toStr*(v: Value, t: SqlType, style = 0): string =
     if t.id in {tDate, tTime, tDateTime2, tDTO} and style == 0: dtStyle(v.i, t.id, t.scale, 121, 0)
     else: dtStyle(v.i, t.id, t.scale, style, 0)
   of vDto: dtStyle(v.i + int64(v.aux) * 60 * TicksSec, tDTO, (if t.id == tDTO: t.scale else: 7), (if style == 0: 121 else: style), v.aux)
+
+const Cp1252* = [0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F,
+  0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178]
+proc de1252*(s: string): string =
+  for c in s: (if c < '\x80': result.add c else: result.add $Rune(if c.ord < 0xA0: Cp1252[c.ord - 0x80] else: c.ord))
+proc toCp*(s: string): string =
+  ## texte en Windows-1252, un octet par caractère ; « ? » pour ce que cette page de codes n'a pas
+  var a = true
+  for c in s: (if c.ord >= 128: (a = false; break))
+  if a: return s
+  for r in runes(s):
+    let c = r.int
+    if c < 128 or (c >= 160 and c < 256): result.add chr(c)
+    else:
+      let k = Cp1252.find(c)
+      result.add (if k >= 0: chr(128 + k) else: '?')
+var utf8Defaut*: bool             ## la collation du serveur finit par _UTF8
+proc enUtf8*(t: SqlType): bool =
+  ## ce varchar se range-t-il en UTF-8 (collation …_UTF8) plutôt qu'en Windows-1252 ?
+  if t.collN > 0: nomColl(t.collN).toUpperAscii.endsWith("_UTF8") else: utf8Defaut
+var verifXml*: proc(s: string, garder: bool, coll = 0, document = false): string {.nimcall, gcsafe.}     ## vérifie un texte XML et rend sa forme normale
+proc octetsN*(s: string): string =
+  ## texte national en UTF-16 petit-boutiste, comme SQL Server le range
+  for r in runes(s):
+    var c = r.int
+    if c > 0xFFFF:
+      c -= 0x10000
+      let h = 0xD800 + (c shr 10)
+      result.add chr(h and 255); result.add chr(h shr 8)
+      c = 0xDC00 + (c and 1023)
+    result.add chr(c and 255); result.add chr((c shr 8) and 255)
+proc texteN*(s: string): string =
+  var (i, haut) = (0, 0)
+  while i + 1 < s.len:
+    let c = s[i].ord + (s[i + 1].ord shl 8)
+    i += 2
+    if haut > 0:
+      if c in 0xDC00 .. 0xDFFF: (result.add $Rune(0x10000 + ((haut - 0xD800) shl 10) + (c - 0xDC00)); haut = 0; continue)
+      result.add "\u{FFFD}"; haut = 0
+    if c in 0xD800 .. 0xDBFF: haut = c elif c in 0xDC00 .. 0xDFFF: result.add "\u{FFFD}" else: result.add $Rune(c)
+  if haut > 0: result.add "\u{FFFD}"
 
 proc roundTicks*(t: int64, scale: int): int64 =
   var p = 1'i64
@@ -592,8 +814,28 @@ proc overflow(v: Value, vt, t: SqlType) =
 
 proc convertTo*(v: Value, frm, t: SqlType, style = 0): Value =
   if v.kind == vNull: return Null
+  if frm.id in {tVector, tGeog, tGeom} and t.id notin Strs + {tVector, tGeog, tGeom, tVariant, tNull} and not (frm.id in Geos and t.id in Bins):
+    raise err(529, "Explicit conversion from data type " & frm.baseName & " to " & t.baseName & " is not allowed.")
   case t.id
-  of tNull, tVariant, tTable, tCursor: return v
+  of tNull, tVariant, tTable, tCursor:
+    if t.id == tVariant and frm.id in Opaques: raise err(206, "Operand type clash: " & frm.baseName & " is incompatible with sql_variant")
+    return v
+  of tJson:
+    if frm.id == tJson: return v
+    if frm.id == tVector: return sv(texteVecteur(v.s[], frm.scale == 1, true))
+    if v.kind != vStr: raise err(529, "Explicit conversion from data type " & frm.baseName & " to json is not allowed.")
+    return sv(versJson(v.s[]))
+  of tVector:
+    if frm.id == tVector:
+      if frm.scale != t.scale: raise err(42238, "The vector base types float32 and float16 do not match.")
+      if frm.len != t.len: raise err(42204, "The vector dimensions " & $t.len & " and " & $frm.len & " do not match.")
+      return v
+    if v.kind != vStr: raise err(529, "Explicit conversion from data type " & frm.baseName & " to vector is not allowed.")
+    return binv(lireVecteur(v.s[], t))
+  of tGeog, tGeom:
+    if frm.id == t.id: return v
+    if frm.id in Geos or v.kind notin {vStr, vBin}: raise err(529, "Explicit conversion from data type " & frm.baseName & " to " & t.baseName & " is not allowed.")
+    return binv(versGeo(v, frm, t.id == tGeog))
   of tBit:
     case v.kind
     of vInt: return bv(v.i != 0)
@@ -684,11 +926,23 @@ proc convertTo*(v: Value, frm, t: SqlType, style = 0): Value =
     return
   of tChar, tVarchar, tNChar, tNVarchar, tText, tNText, tXml:
     var s: string
+    if frm.id == tVector or frm.id in Geos:
+      s = toStr(v, frm)
+      if t.id == tXml: raise err(529, "Explicit conversion from data type " & frm.baseName & " to xml is not allowed.")
+      if frm.id == tVector and t.len >= 0 and s.len > t.len: raise err(42211, "The target string is too short to hold the vector: " & $s.len & " characters are needed.")
+      return sv(cutU(s, t.len))
+    if frm.id == tXml and v.kind == vStr and v.s[].startsWith("\2"): raise err(493, "The column that was returned from the nodes() method cannot be used directly. It can only be used with one of the four XML data type methods, exist(), nodes(), query(), and value(), or in IS NULL and IS NOT NULL checks.")
+    if t.id == tXml and frm.id != tXml:
+      if frm.id notin Strs + Bins + {tNull, tVariant}: raise err(529, "Explicit conversion from data type " & frm.baseName & " to xml is not allowed.")
+      return sv(verifXml((if v.kind == vStr: v.s[] else: toStr(v, frm, 0)), style in [1, 3], t.scale, t.prec == 1))
+    if t.id == tXml and t.scale > 0 and (frm.scale != t.scale or frm.prec != t.prec): return sv(verifXml(v.s[], false, t.scale, t.prec == 1))
     if v.kind == vStr:
       if t.len < 0 or v.s[].len <= t.len and t.id notin {tChar, tNChar}: return v
       s = v.s[]
     else:
       s = toStr(v, frm, style)
+      if v.kind == vBin and frm.id != tGuid and style notin 1 .. 2:
+        if t.id in NStrs: s = texteN(s) elif not t.enUtf8 or validateUtf8(s) >= 0: s = de1252(s)
       if t.len >= 0 and v.kind in {vInt, vDec, vFloat} and s.len > t.len:
         if v.kind == vInt and t.id in {tVarchar, tChar}: return sv("*")
         raise err(8115, "Arithmetic overflow error converting " & (if frm.id == tDec: "numeric" else: frm.baseName) & " to data type " & t.baseName & ".")
@@ -707,9 +961,8 @@ proc convertTo*(v: Value, frm, t: SqlType, style = 0): Value =
         if style == 1 and s.len >= 2: s = s[2 .. ^1]
         try: s = parseHexStr(s) except ValueError: raise err(8114, "Error converting data type varchar to varbinary.")
       elif frm.id in NStrs:
-        var u = ""
-        for r in runes(s): (let c = r.int; u.add chr(c and 255); u.add chr((c shr 8) and 255))
-        s = u
+        s = octetsN(s)
+      elif not frm.enUtf8: s = toCp(s)
     of vInt:
       let n = if frm.id == tBig: 8 elif frm.id == tSmall: 2 elif frm.id in {tTiny, tBit}: 1 else: 4
       for k in countdown(n - 1, 0): s.add chr((v.i shr (8 * k)) and 255)
@@ -769,7 +1022,7 @@ proc compare*(a, b: Value): int =
     of vInt, vDT, vDto: return cmp(a.i, b.i)
     of vFloat: return cmp(a.f, b.f)
     of vDec: return cmpDec(a.d, b.d)
-    of vStr: return (if a.s == b.s: 0 else: cmpStr(a.s[], b.s[]))
+    of vStr: return (if a.s == b.s: 0 elif (a.aux or b.aux) == 0: cmpStr(a.s[], b.s[]) else: cmpColl(a.s[], b.s[], collChoix(a.aux, b.aux)))
     of vBin: return cmp(a.s[], b.s[])
   if a.kind == vNull: return -1
   if b.kind == vNull: return 1
@@ -782,11 +1035,12 @@ proc compare*(a, b: Value): int =
   if b.kind == vStr: return -compare(b, a)
   cmp(ord(a.kind), ord(b.kind))
 proc hashTexte(s: string): Hash =
-  ## identique pour deux textes égaux à la casse et aux espaces finaux près ; sans allocation pour l'ASCII
+  ## Identique pour deux textes égaux aux accents, à la casse et aux espaces finaux près : la même empreinte convient
+  ## donc à toutes les collations, et l'égalité tranche ensuite. Sans allocation pour l'ASCII
   var h = 0xcbf29ce484222325'u64
   template suite(c: char) = h = (h xor c.uint64) * 0x100000001b3'u64
   if isAscii(s): (for i in 0 ..< rtrimLen(s): suite(toLowerAscii(s[i])))
-  else: (for c in fold(s): suite(c))
+  else: (for (b, c) in foldPairs(fold(s)): (for k in 0 .. (if b < 128: 0 else: 2): suite(chr((b shr (8 * k)) and 255))))
   h = (h xor (h shr 32)) * 0xff51afd7ed558ccd'u64
   cast[Hash](h xor (h shr 29))
 proc hashV*(v: Value): Hash =

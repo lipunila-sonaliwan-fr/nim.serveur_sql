@@ -7,7 +7,8 @@ proc dbgModule(f: Frame): string =
   if f == nil: "" elif f.obj != nil and f.procName != "": f.obj.schema & "." & f.obj.name elif f.src != nil: "(SQL dynamique)" else: "(lot)"
 proc dbgFrames(s: Sess): seq[Frame] = (var f = s.frame; (while f != nil: (result.add f; f = f.caller)))
 proc dbgSource(s: Sess, f: Frame): string =
-  if f.obj != nil and f.procName != "": f.obj.text elif f.src != nil: f.src[] else: s.lastSql
+  if f.obj != nil and f.obj.chiffre: "-- texte chiffré (WITH ENCRYPTION)"
+  elif f.obj != nil and f.procName != "": f.obj.text elif f.src != nil: f.src[] else: s.lastSql
 proc dbgText(st: Stmt): string =
   let a = st.pos
   let b = (case st.k

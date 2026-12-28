@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 # ---- verrous de lignes, d'intervalles et de tables ; versions de lignes ----
-# Une seule session modifie les données à la fois ; les lectures s'exécutent ensemble (coeurs.nim). Un verrou sert donc entre deux instructions, ou pendant une
+# Une table n'est modifiée que par une session à la fois, sans aucun lecteur ; des tables différentes le sont ensemble (coeurs.nim). Un verrou sert donc entre deux instructions, ou pendant une
 # attente. Principe d'une lecture : on cherche d'abord les conflits, on attend s'il y en a (en rendant le
 # moteur), puis on lit tout d'un trait. Un lecteur n'attend une ligne modifiée par autrui que si son image
 # d'avant ou son image actuelle satisfait ses prédicats.
@@ -69,19 +69,17 @@ proc attendre(s: Sess, t: Tbl, row: int, m: LkMode, blk: proc(): int, presse = f
   var b = blk()
   if b == 0: return false
   result = true
-  if mode == mPartage:                 # la file d'attente des verrous est commune
-    exclusif: discard s.attendre(t, row, m, blk, presse)
-    return true
   let t0 = getMonoTime()
   let lim = if presse: 0 else: s.lockTimeout
   let was = s.status
   s.status = "suspended"; s.waitOn = (t, row, m); s.waitT0 = t0
-  inc srv.activeTx                     # pas de point de contrôle pendant une instruction suspendue
-  inc srv.lockWaits
+  atomicInc srv.activeTx               # pas de point de contrôle pendant une instruction suspendue
+  atomicInc srv.lockWaits
   try:
     while b != 0:
-      srv.waits[s.id] = b
-      if not s.victim: s.deadlock
+      withLock vTx:                    # la liste des attentes est commune
+        srv.waits[s.id] = b
+        if not s.victim: s.deadlock
       if s.victim:
         s.victim = false; s.doomed = s.tran > 0
         raise err(1205, "Transaction (Process ID " & $s.id & ") was deadlocked on lock resources with another process and has been chosen as the deadlock victim. Rerun the transaction.", 13, 51)
@@ -91,11 +89,12 @@ proc attendre(s: Sess, t: Tbl, row: int, m: LkMode, blk: proc(): int, presse = f
       s.dormir(2)
       b = blk()
   finally:
-    srv.waits.del s.id
+    withLock vTx: srv.waits.del s.id
     s.waitOn = (nil, -1, m)
     s.status = was
-    dec srv.activeTx
-    srv.lockMs += (getMonoTime() - t0).inMilliseconds
+    atomicDec srv.activeTx
+    discard atomicAddFetch(addr srv.lockMs, (getMonoTime() - t0).inMilliseconds, ATOMIC_RELAXED)
+    s.attenteUs += (getMonoTime() - t0).inMicroseconds
 
 proc note(s: Sess, t: Tbl) = (if t notin s.tbls: s.tbls.add t)
 proc tblGrant(s: Sess, t: Tbl, m: LkMode) =
@@ -117,7 +116,7 @@ proc escalade(s: Sess, t: Tbl, m: LkMode) =
     if l.x != 0 and l.x != s.id: return
     if m == lkX: (for q in l.s: (if q != s.id: return))
   s.tblGrant(t, m)
-  inc srv.escalades
+  atomicInc srv.escalades
   if m == lkX:
     t.rl.clear; t.nlk.clear
     if t.versioned:                    # les images passent dans un ensemble évinçable
@@ -169,8 +168,13 @@ proc before(s: Sess, t: Tbl, r: int, isNew: bool) =
   if r.int32 in t.chg: return
   var g = Chg(who: s.id.int32, ix: -1)
   if not isNew:
-    dans(pool.shared): s.imgs.add t.getRow(r)
-    g.ix = int32(s.imgs.len - 1); g.im = s.imgs
+    # les lecteurs de cette table liront ces images : elles ne se mêlent pas à celles d'une autre
+    var k = -1
+    for i, x in s.imgs: (if x.t == t: k = i)
+    dans(pool.shared):
+      if k < 0: (k = s.imgs.len; s.imgs.add (t, newRows()))
+      s.imgs[k].r.add t.getRow(r)
+    g.im = s.imgs[k].r; g.ix = int32(g.im.len - 1)
     inc t.nOld
   t.chg[r.int32] = g
   s.chgs.add (t, r.int32)
@@ -180,13 +184,25 @@ proc oldestSnap(s: Sess): int64 =
   result = high(int64)
   for x in sessions:
     if x == s: continue
-    if x.snapTs > 0: result = min(result, x.snapTs)
-    if x.status != "sleeping" and x.stTs > 0: result = min(result, x.stTs)
+    for v in [atomicLoadN(addr x.snapTs, ATOMIC_RELAXED), atomicLoadN(addr x.stTs, ATOMIC_RELAXED)]: (if v > 0: result = min(result, v))
 proc calme(t: Tbl) = (if t.chg.len == 0 and t.vers.len == 0 and t.mass == nil and t.anc.len == 0: (t.vDel = false; t.vCols = @[]))
 proc purge(s: Sess) =
   ## versions que plus aucune lecture ne peut demander
   if srv.verTbls.len == 0: return
   let mn = s.oldestSnap
+  if mode == mPartage:
+    # seulement dans les tables que cette session tient ; les autres attendent leur tour
+    for i in countdown(srv.verTbls.high, 0):
+      let t = srv.verTbls[i]
+      if not t.acces.tient(true): continue
+      if mn == high(int64):
+        for l in t.vers.values: srv.nVers -= l.len
+        t.vers.clear
+        for m in t.anc: m.jeter
+        t.anc = @[]; t.calme
+        srv.verTbls.delete i
+      else: (while t.anc.len > 0 and t.anc[0].ts <= mn: (t.anc[0].jeter; t.anc.delete 0))
+    return
   if mn == high(int64):
     for t in srv.verTbls:
       t.vers.clear
@@ -206,12 +222,24 @@ proc purge(s: Sess) =
       if l.len == 0: ks.add r else: n += l.len
     for r in ks: t.vers.del r
   srv.nVers = n; srv.nextPurge = 2 * n + 1000
+proc tientTout(s: Sess): bool =
+  ## toutes les tables où cette session a des verrous sont-elles à elle en ce moment ?
+  for t in s.tbls: (if not t.acces.tient(true): return false)
+  for (t, r) in s.chgs: (if not t.acces.tient(true): return false)
+  for (t, r) in s.rowLks: (if not t.acces.tient(true): return false)
+  true
 proc unlock(s: Sess, commit = false) =
-  if mode == mPartage:                 # rien à rendre après une instruction partagée, sauf exception
-    if s.tbls.len + s.chgs.len + s.rowLks.len > 0:
+  if s.appPris and s.tran == 0:
+    if mode == mPartage:
+      exclusif: s.rendreApp(false)
+    else: s.rendreApp(false)
+  if mode == mPartage:
+    if s.tbls.len + s.chgs.len + s.rowLks.len == 0: (atomicStoreN(addr s.snapTs, 0, ATOMIC_RELAXED); return)       # une lecture n'a rien à rendre
+    if not s.tientTout:
       exclusif: s.unlock(commit)
-    s.snapTs = 0
-    return
+      return
+  acquire(vTx)
+  defer: release(vTx)
   if commit and srv.versions and (s.chgs.len > 0 or s.tbls.len > 0): inc srv.cts
   let utile = commit and srv.versions and s.oldestSnap != high(int64)      # quelqu'un peut-il encore demander l'état d'avant ?
   for (t, r) in s.chgs:
@@ -224,7 +252,7 @@ proc unlock(s: Sess, commit = false) =
       inc srv.nVers
       if t notin srv.verTbls: srv.verTbls.add t
   s.chgs = @[]
-  s.imgs = nil
+  s.imgs = @[]
   for (t, r) in s.rowLks:
     var vide = false
     t.rl.withValue(r, l):
@@ -245,12 +273,12 @@ proc unlock(s: Sess, commit = false) =
       t.mass = nil
     t.calme
   s.tbls = @[]
-  s.snapTs = 0
+  atomicStoreN(addr s.snapTs, 0, ATOMIC_RELAXED)
   s.purge
 proc endStmt(s: Sess) =
   ## fin d'instruction : les verrous U posés pour chercher des lignes, sans suite, sont rendus
   if s.tmpU.len > 0 and s.inExpr == 0:
-    exclusif:
+    proc rendreU() =
       for (t, r) in s.tmpU:
         var vide = false
         t.rl.withValue(r, l):
@@ -259,14 +287,24 @@ proc endStmt(s: Sess) =
             t.nlk[s.id] = t.nlk.getOrDefault(s.id) - 1
             vide = l.s.len == 0
         if vide: t.rl.del r
+    if s.tmpU.allIt(it.t.acces.tient(true)): rendreU()
+    else:
+      exclusif: rendreU()
     s.tmpU = @[]
   if s.tran == 0 and s.inExpr == 0 and s.inStmt == 0 and s.tbls.len > 0: s.unlock
 
 # ---------------------------------------------------------------- mode de lecture
 proc snapshotTs(s: Sess): int64 =
   if s.tran == 0: return s.stTs
-  if s.snapTs == 0: s.snapTs = srv.cts
+  if s.snapTs == 0:
+    withLock vTx: atomicStoreN(addr s.snapTs, srv.cts, ATOMIC_RELAXED)
   s.snapTs
+proc instant(s: Sess): int64 =
+  ## numéro de la dernière validation, pour l'instruction qui commence
+  if s.inExpr > 0 and s.stTs > 0: return s.stTs          # une fonction voit la même chose que la requête qui l'appelle
+  withLock vTx:
+    result = srv.cts
+    atomicStoreN(addr s.stTs, result, ATOMIC_RELAXED)
 proc lecture(s: Sess, t: Tbl, hints: seq[string], cible: bool): Lecture =
   if t.prive or t.isView: return Lecture(k: lecLibre)
   let d = t.dbOf

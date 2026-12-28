@@ -7,6 +7,7 @@
 ## catalogue en changeant l'en-tête (deux exemplaires alternés). Une coupure laisse donc toujours
 ## un état complet, auquel le journal ajoute les transactions validées depuis.
 import std/[tables, algorithm, os, strutils, bitops, locks]
+from std/unicode import nil
 import valeurs, coeurs
 when defined(posix): import std/posix
 when defined(windows): import std/winlean
@@ -70,13 +71,16 @@ type
     codes*: seq[int32]
     dict*: seq[ref string]
     dmap*: Table[string, int32]
-    vals*: seq[Value]
+    vals*: seq[Value]             ## kVal : valeurs, tant que dense est faux
+    dense*: bool                  ## kVal : décimaux d'une même échelle (ech), gardés comme des entiers dans ints
+    ech*: int
     main0*: bool
   ColData* = ref object
     k*: ColK
     ch*: seq[Seg]
     len*: int
     bin*, dt*, bit*, main*, pin*, shared*: bool
+    coll*: int16                  ## collation des textes lus
   Bits* = object                  ## lignes vivantes, un bit par ligne
     w*: seq[uint64]
     len*: int
@@ -112,11 +116,13 @@ proc openPages*(path: string, fresh: bool): PageFile =
   result.hint = 2
   result.used = newSeq[uint64](result.n div 64 + 1)
   result.used[0] = 3                # en-têtes
-proc sync*(f: File, really: bool) =
-  flushFile(f)
-  if really:
+proc syncSeul*(f: File) =
+    ## ce que le système a reçu passe sur le disque
     when defined(posix): (if fsync(getFileHandle(f)) != 0: raise err(823, "The operating system returned an error while flushing the data file.", 24))
     elif defined(windows): (if flushFileBuffers(winlean.get_osfhandle(cint(getFileHandle(f)))) == 0: raise err(823, "The operating system returned an error while flushing the data file.", 24))
+proc sync*(f: File, really: bool) =
+  flushFile(f)
+  if really: syncSeul(f)
 proc isUsed(p: PageFile, i: int): bool {.inline.} = i shr 6 < p.used.len and (p.used[i shr 6] and (1'u64 shl (i and 63))) != 0
 proc mark*(p: PageFile, first, n: int) =
   while p.used.len * 64 < first + n: p.used.add 0
@@ -262,6 +268,7 @@ proc markLoc*(p: PageFile, l: Loc) =
   if l.off > 0: (let a = int(l.off div PageSize); p.mark(a, int((l.off + l.len + 3) div PageSize) - a + 1))
 
 # ---------------------------------------------------------------- cache
+proc utilise(): int {.inline.} = atomicLoadN(addr pool.used, ATOMIC_RELAXED)
 proc leave(r: var Reg) =
   ## vPool est tenu
   if r.idx > 0:
@@ -301,7 +308,8 @@ proc charge(p: Paged) =
   if d > 0:
     p.reg.charge += d
     if p.reg.wrk: atomicInc sp.work, d else: atomicInc sp.user, d
-    sp.peak = max(sp.peak, sp.work + sp.user)
+    let v = atomicLoadN(addr sp.work, ATOMIC_RELAXED) + atomicLoadN(addr sp.user, ATOMIC_RELAXED)
+    if v > atomicLoadN(addr sp.peak, ATOMIC_RELAXED): atomicStoreN(addr sp.peak, v, ATOMIC_RELAXED)
 proc account*(p: Paged, bytes: int) {.inline.} =
   atomicInc pool.used, bytes - p.reg.bytes
   p.reg.bytes = bytes
@@ -325,17 +333,30 @@ proc close*(sp: TempSpace) =
     sp.pf.f.close
     try: removeFile(sp.path) except OSError: discard
     sp.pf = nil
+when defined(linux):
+  proc malloc_trim(garde: csize_t): cint {.importc, header: "<malloc.h>".}
+  var rendu: int64                ## mémoire du processus après la dernière restitution
+  proc residente(): int64 =
+    ## octets que le processus occupe vraiment
+    try: (let f = open("/proc/self/statm"); result = parseBiggestInt(f.readLine.split(' ')[1]) * 4096; f.close)
+    except IOError, ValueError, OSError: discard
+proc restituer*() =
+  ## l'allocateur garde pour lui ce qui a été libéré par petits morceaux ; après un gros travail, le rendre au système
+  when defined(linux):
+    let r = residente()
+    if r - utilise() > 500_000_000 and r > rendu + 200_000_000: (discard malloc_trim(0); rendu = residente())
+    elif r < rendu: rendu = r
 proc evictSeul(need: int) =
   ## le monde est arrêté
-  if pool.limit <= 0 or pool.used + need <= pool.limit: return
-  if souple and pool.used + need < pool.seuil: return
+  if pool.limit <= 0 or utilise() + need <= pool.limit: return
+  if souple and utilise() + need < pool.seuil: return
   let goal = max(0, pool.limit - need - pool.limit div 16)
   if pool.tempDir == "" and pool.main == nil: return      # mémoire seule
   var vict: seq[Paged]
   var bytes = 0
   var seen = 0
   let n = pool.items.len
-  while pool.used - bytes > goal and seen < 2 * n:
+  while utilise() - bytes > goal and seen < 2 * n:
     if pool.hand >= pool.items.len: pool.hand = 0
     let q {.cursor.} = cast[Paged](pool.items[pool.hand])
     inc pool.hand; inc seen
@@ -380,14 +401,14 @@ proc evictSeul(need: int) =
     inc pool.evicted
   if rate != nil:
     if not souple: raise rate
-    pool.seuil = pool.used + need + 4_000_000
+    pool.seuil = utilise() + need + 4_000_000
 proc evict*(need: int) =
   ## horloge : une page touchée depuis le dernier passage a droit à un tour de plus.
   ## Point sûr : l'appelant ne tient aucune adresse dans une page non épinglée.
   souffler()
-  if pool.limit <= 0 or pool.used + need <= pool.limit: return
+  if pool.limit <= 0 or utilise() + need <= pool.limit: return
   arreter()
-  try: evictSeul(need)
+  try: (evictSeul(need); restituer())
   finally: repartir()
 proc dropClean*() =
   ## vide le cache (DBCC DROPCLEANBUFFERS) : la prochaine lecture viendra du disque
@@ -547,6 +568,11 @@ method encode*(g: Seg): string =
     result.packInts(cs, g.nul)
   of kVal:
     # décimaux de même échelle tenant sur 63 bits : rangés comme des entiers
+    if g.dense:
+      result.add '\1'
+      result.wI g.ech
+      result.packInts(g.ints, g.nul)
+      return
     var sc = -1
     var ok = true
     for i, v in g.vals:
@@ -584,21 +610,23 @@ proc decode(g: Seg, bin: bool, s: sink string) =
     g.codes = newSeq[int32](g.n)
     for i, x in cs: g.codes[i] = x.int32
   of kVal:
-    g.vals = newSeq[Value](g.n)
     let ok = r.s[r.i] == '\1'; inc r.i
     if ok:
-      let sc = r.rI.int
-      let xs = r.unpackInts(g.n)
-      for i, x in xs: (if g.nul[i] == 0: g.vals[i] = dv(Dec(neg: x < 0, lo: uint64(abs(x)), scale: sc)))
-    else: (for i in 0 ..< g.n: (if g.nul[i] == 0: g.vals[i] = r.rV))
+      g.ech = r.rI.int
+      g.ints = r.unpackInts(g.n)
+      g.dense = true
+    else:
+      g.vals = newSeq[Value](g.n)
+      for i in 0 ..< g.n: (if g.nul[i] == 0: g.vals[i] = r.rV)
 method unload*(g: Seg) =
-  g.nul = @[]; g.ints = @[]; g.flts = @[]; g.codes = @[]; g.dict = @[]; g.vals = @[]
+  g.nul = @[]; g.ints = @[]; g.flts = @[]; g.codes = @[]; g.dict = @[]; g.vals = @[]; g.dense = false
   g.dmap = initTable[string, int32]()
 proc bring(g: Seg, bin: bool) =
   charger(g, 4096):
     let s = g.fetch
     g.decode(bin, s)
     g.inscrire(g.size)
+proc decimal*(x: int64, ech: int): Value {.inline.} = dv(Dec(neg: x < 0, lo: (if x < 0: 0'u64 - cast[uint64](x) else: cast[uint64](x)), scale: ech))
 proc get*(c: ColData, i: int): Value {.inline.} =
   let g {.cursor.} = c.ch[i shr SegBits]
   if not pret(g): g.bring(c.bin)
@@ -609,32 +637,27 @@ proc get*(c: ColData, i: int): Value {.inline.} =
   of kInt:
     if c.dt: Value(kind: vDT, i: g.ints[j]) elif c.bit: Value(kind: vInt, i: g.ints[j], aux: 1) else: Value(kind: vInt, i: g.ints[j])
   of kFlt: Value(kind: vFloat, f: g.flts[j])
-  of kDict: (if c.bin: Value(kind: vBin, s: g.dict[g.codes[j]]) else: Value(kind: vStr, s: g.dict[g.codes[j]]))
-  of kVal: g.vals[j]
-var
-  mNul = Value(kind: vNull)
-  mInt = Value(kind: vInt)
-  mBit = Value(kind: vInt, aux: 1)
-  mDT = Value(kind: vDT)
-  mFlt = Value(kind: vFloat)
-  mStr = Value(kind: vStr)
-  mBin = Value(kind: vBin)
-proc emprunter*(c: ColData, i: int, v: var Value) {.inline.} =
-  ## comme get, mais sans compter la référence : la page doit être épinglée (epingler), et v doit être
-  ## remise à zéro par rendreEmprunts avant d'être détruite. Deux cœurs qui lisent la même page ne se gênent pas.
-  let g {.cursor.} = c.ch[i shr SegBits]
-  let j = i and (SegRows - 1)
-  let p = addr v
-  if g.nul[j] != 0: copyMem(p, addr mNul, sizeof(Value)); return
-  case c.k
-  of kInt:
-    copyMem(p, (if c.dt: addr mDT elif c.bit: addr mBit else: addr mInt), sizeof(Value))
-    p.i = g.ints[j]
-  of kFlt: (copyMem(p, addr mFlt, sizeof(Value)); p.f = g.flts[j])
-  of kDict:
-    copyMem(p, (if c.bin: addr mBin else: addr mStr), sizeof(Value))
-    copyMem(addr p.s, unsafeAddr g.dict[g.codes[j]], sizeof(pointer))
-  of kVal: copyMem(p, unsafeAddr g.vals[j], sizeof(Value))
+  of kDict: (if c.bin: Value(kind: vBin, s: g.dict[g.codes[j]]) else: Value(kind: vStr, aux: c.coll, s: g.dict[g.codes[j]]))
+  of kVal: (if g.dense: decimal(g.ints[j], g.ech) else: g.vals[j])
+proc serrer(g: Seg) =
+  ## segment plein : des décimaux de même échelle tiennent huit fois moins de place en entiers
+  if g.k != kVal or g.dense or not g.loaded: return
+  var sc = -1
+  for i, v in g.vals:
+    if g.nul[i] != 0: continue
+    if v.kind != vDec or v.d.hi != 0 or v.d.lo > uint64(high(int64)) or sc >= 0 and v.d.scale != sc: return
+    sc = v.d.scale
+  var xs = newSeq[int64](g.n)
+  for i, v in g.vals: (if g.nul[i] == 0: xs[i] = (if v.d.neg: -int64(v.d.lo) else: int64(v.d.lo)))
+  g.ints = xs; g.vals = @[]; g.ech = max(sc, 0); g.dense = true
+  g.account(g.size)
+proc ouvrir(g: Seg) =
+  ## avant une modification : les décimaux redeviennent des valeurs
+  if not g.dense: return
+  g.vals = newSeq[Value](g.n)
+  for i in 0 ..< g.n: (if g.nul[i] == 0: g.vals[i] = decimal(g.ints[i], g.ech))
+  g.ints = @[]; g.dense = false
+  g.account(g.size)
 proc epingler*(c: ColData, sg: int) =
   ## charge le segment sg et l'empêche de quitter la mémoire, jusqu'à liberer
   let g {.cursor.} = c.ch[sg]
@@ -642,7 +665,6 @@ proc epingler*(c: ColData, sg: int) =
   if not pret(g): (try: g.bring(c.bin) except SqlErr as e: (atomicDec g.pins; raise e))
   chaud(g)
 proc liberer*(c: ColData, sg: int) = atomicDec c.ch[sg].pins
-proc rendreEmprunts*(r: var seq[Value]) = (if r.len > 0: zeroMem(addr r[0], r.len * sizeof(Value)))
 proc code(g: Seg, v: Value): int32 =
   if g.dmap.len == 0 and g.dict.len > 0: (for i, s in g.dict: g.dmap[s[]] = i.int32)
   let k = g.dmap.getOrDefault(v.s[], -1)
@@ -653,13 +675,14 @@ proc code(g: Seg, v: Value): int32 =
   g.grow(2 * v.s[].len + 80)
 proc add*(c: ColData, v: Value) =
   if (c.len and (SegRows - 1)) == 0:
-    if c.ch.len > 0: c.ch[^1].dmap = initTable[string, int32]()
+    if c.ch.len > 0: (c.ch[^1].dmap = initTable[string, int32](); c.ch[^1].serrer)
     let g = Seg(k: c.k, main0: c.main, pinned: c.pin)
     if not c.main: g.owner(shared = c.shared)
     g.enter(200)
     c.ch.add g
   let g {.cursor.} = c.ch[^1]
   if not g.loaded: g.bring(c.bin)
+  g.ouvrir
   g.hot = true; g.dirty = true
   let nul = v.kind == vNull
   g.nul.add uint8(nul)
@@ -672,6 +695,7 @@ proc add*(c: ColData, v: Value) =
 proc put*(c: ColData, i: int, v: Value) =
   let g {.cursor.} = c.ch[i shr SegBits]
   if not g.loaded: g.bring(c.bin)
+  g.ouvrir
   g.hot = true; g.dirty = true
   let j = i and (SegRows - 1)
   g.nul[j] = uint8(v.kind == vNull)
@@ -1020,7 +1044,27 @@ const rangs = block:
       if cl == pass: (r[c] = k; inc k)
   r
 proc be(s: var string, u: uint64) = (for i in countdown(7, 0): s.add chr(int((u shr (8 * i)) and 255)))
-proc kStr(s: var string, x: string) =
+proc kBase(s: var string, b: int) =
+  if b < 128: s.add chr(rangs[b]) else: (s.add chr(0x90 or (b shr 16)); s.add chr((b shr 8) and 255); s.add chr(b and 255))
+proc kStr(s: var string, x: string, coll: int16) =
+  if (coll and CollTri) != 0:
+    let u = x.strip(leading = false, chars = {' '})
+    if (coll and CollBin) != 0:
+      for c in u: (s.add c; (if c == '\0': s.add '\xFF'))
+      s.add "\0\0"
+      return
+    let f = fold(x)
+    var two, three = ""
+    for (b, c) in foldPairs(f):
+      s.kBase b
+      if b == c: two.add '\2' else: (two.add chr(0x90 or (c shr 16)); two.add chr((c shr 8) and 255); two.add chr(c and 255))
+    s.add '\1'
+    if (coll and CollAI) == 0: (while two.len > 0 and two[^1] == '\2': two.setLen two.len - 1); s.add two; s.add '\1'
+    if (coll and CollCS) != 0:
+      for r in unicode.runes(u): three.add (if int32(unicode.toLower(r)) != int32(r): '\3' else: '\2')
+      while three.len > 0 and three[^1] == '\2': three.setLen three.len - 1
+      s.add three; s.add '\1'
+    return
   let f = fold(x)
   var asc = true
   for c in f: (if c.ord > 127: (asc = false; break))
@@ -1084,7 +1128,7 @@ proc encKey*(s: var string, t: SqlType, k: ColK, v: Value, desc: bool, side = 0)
       var u = cast[uint64](f)
       s.be (if (u shr 63) != 0: not u else: u or (1'u64 shl 63))
     of kDict:
-      if v.kind == vStr: s.kStr(v.s[])
+      if v.kind == vStr: s.kStr(v.s[], t.coll)
       elif v.kind == vBin:
         for c in v.s[]: (s.add c; (if c == '\0': s.add '\xFF'))
         s.add "\0\0"
@@ -1100,12 +1144,12 @@ proc encKey*(s: var string, t: SqlType, k: ColK, v: Value, desc: bool, side = 0)
       else:
         s.add chr(ord(v.kind)); result = false
   if desc: (for i in o ..< s.len: s[i] = chr(255 - s[i].ord))
-proc prefKey*(s: var string, x: string, desc: bool) =
+proc prefKey*(s: var string, x: string, desc: bool, coll = 0'i16) =
   ## début commun aux clés des textes qui commencent par x (les accents sont départagés plus loin dans la clé)
   let o = s.len
   s.add '\1'
-  for (b, c) in foldPairs(fold(x)):
-    if b < 128: s.add chr(rangs[b]) else: (s.add chr(0x90 or (b shr 16)); s.add chr((b shr 8) and 255); s.add chr(b and 255))
+  if (coll and CollBin) != 0: (for c in x: (s.add c; (if c == '\0': s.add '\xFF')))
+  else: (for (b, c) in foldPairs(fold(x)): s.kBase b)
   if desc: (for i in o ..< s.len: s[i] = chr(255 - s[i].ord))
 proc addRid*(s: var string, r: int) = (for i in countdown(3, 0): s.add chr((r shr (8 * i)) and 255))
 proc succ*(s: string): string =

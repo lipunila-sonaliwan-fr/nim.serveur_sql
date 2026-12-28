@@ -1,0 +1,5 @@
+OpenSSL pour Linux
+
+Placez ici libcrypto.so.3 et libssl.so.3 (ou .so.1.1).
+Même version pour les deux, et même processeur que le programme.
+Facultatif : sans eux, le serveur emploie ceux du système.

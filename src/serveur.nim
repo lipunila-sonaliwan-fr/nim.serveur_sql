@@ -2,7 +2,7 @@
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 ## Point d'entrée : configuration, écoute TCP, mode script.
 import licence, std/[os, net, strutils, parsecfg, locks, terminal, random]
-import sources, valeurs, analyse, base, moteur, tds
+import sources, fils, valeurs, analyse, base, moteur, tds, tls
 when defined(posix): import std/posix except Socket
 
 type ConSink = ref object of Sink
@@ -34,9 +34,12 @@ when defined(linux):
 #include <malloc.h>
 """.}
   proc reserves(n: cint) =
-    {.emit: """
+    {.emit: """;
+
 #ifdef __GLIBC__
     mallopt(M_ARENA_MAX, `n`);
+    mallopt(M_MMAP_THRESHOLD, 65536);     /* un grand tableau rendu l'est aussitôt au système, au lieu de trouer la réserve */
+    mallopt(M_MMAP_MAX, 20000);
 #endif
 """.}
 else:
@@ -49,7 +52,7 @@ proc readText(f: string): string =
 proc runScript(f: string, db: string, quiet: bool): int =
   let k = ConSink(quiet: quiet)
   let s = newSess(k)
-  s.user = srv.cfg.user; s.app = "script"; s.host = "local"
+  s.user = srv.cfg.user; s.ident = Ident(login: srv.cfg.user); s.app = "script"; s.host = "local"
   sessions.add s
   if db != "": s.db = findDb(db)
   prendreMoteur()
@@ -76,7 +79,6 @@ proc memLimit(v: string): int =
   if v.toLowerAscii != "auto": return parseInt(v)
   physMb() div 2
 
-var threads: seq[ref Thread[Socket]]
 const Titre = """
 
    ________    __       ____                    
@@ -84,9 +86,18 @@ const Titre = """
  _\ \/ /_/ / / /__    _\ \/ -_) __/ |/ / -_) __/
 /___/\___\_\/____/   /___/\__/_/  |___/\__/_/    
 """
+proc servir(c: Socket): bool = lancer(proc() {.gcsafe.} = serve(c))      # une procédure : chaque connexion a ainsi sa propre variable
+proc sauverIndex() =
+  ## un index vient d'être bâti : sans attendre les prochaines écritures, un point de contrôle le met sur disque
+  if not indexASauver or srv.cfg.dir == "" or srv.activeTx > 0: return
+  prendreMoteur()
+  try: checkpoint()
+  except SqlErr as e: (indexASauver = false; stderr.writeLine "Index inversés non écrits : ", e.msg)
+  finally: rendreMoteur()
 proc main() =
   randomize()
   var ini = "serveur.ini"
+  permisPile = 5 shl 20            # le fil principal n'a que la pile que lui donne le système, souvent 8 Mo
   var scripts: seq[string]
   var db = ""
   var only, quiet, compacte = false
@@ -134,10 +145,35 @@ proc main() =
     l.bindAddr(Port(cfg.port), cfg.host)
   coeursMax = (let v = g("coeurs", "auto").strip.toLowerAscii; clamp((if v in ["auto", "", "0"]: coeursMachine() else: parseInt(v)), 1, 256))
   cfg.sauveDir = g("dossier_sauvegardes", "sauvegardes")
+  cfg.histoMax = max(0, parseInt(g("historique_requetes", "5000")))
+  cfg.histoJours = clamp(parseInt(g("historique_jours", "30")), 1, 3650)
+  cfg.importDir = g("dossier_imports", "imports")
+  cfg.sansEffet = g("sans_effet", "refuser_securite").strip.toLowerAscii
+  if cfg.sansEffet notin ["refuser_securite", "refuser", "tolerer"]: quit "sans_effet : refuser_securite, refuser ou tolerer", 2
+  cfg.sansLots = lc(g("lots", "oui")) in ["non", "0", "off", "no", "false"]
   cfg.seuilPar = max(1, parseInt(g("seuil_parallele", "20000")))
   reserves(cint(if coeursMax == 1: 1 else: 2 * coeursMax))
   when defined(posix): signal(SIGPIPE, SIG_IGN)      # un client qui coupe ne doit pas arrêter le serveur
+  if collDe(cfg.collation).c < 0: quit "collation inconnue dans " & ini & " : " & cfg.collation, 2
+  cfg.echecsMax = max(0, parseInt(g("echecs_max", "5")))
+  cfg.echecsAdresse = max(0, parseInt(g("echecs_adresse_max", "50")))
+  cfg.echecsFenetre = clamp(parseInt(g("echecs_periode_min", "15")), 1, 525_600)
+  cfg.logon = g("declencheurs_connexion", "oui").strip.toLowerAscii in ["oui", "1", "true"]
+  cfg.verrouMin = clamp(parseInt(g("blocage_min", "15")), 1, 5_256_000)
   startStorage(cfg)
+  chargerEssais()
+  if not only: reprendreSuspens()
+  cfg.tls = g("chiffrement", "possible").strip.toLowerAscii
+  if cfg.tls notin ["non", "possible", "obligatoire"]: quit "chiffrement : non, possible ou obligatoire", 2
+  if cfg.tls != "non" and not only:
+    dossierSsl = g("dossier_openssl", "")
+    let cert = g("certificat", "")
+    try: tlsServeur = contexteServeur(cfg.serverName, cert, g("cle_privee", ""), cfg.dir)
+    except TlsErr, IOError, OSError:
+      let m = getCurrentExceptionMsg()
+      # un réglage explicite qui ne peut pas être tenu arrête le serveur ; le réglage par défaut se contente de prévenir
+      if cfg.tls == "obligatoire" or cert != "": quit "Chiffrement TLS impossible : " & m, 2
+      echo "ATTENTION : chiffrement TLS indisponible, connexions en clair. ", m
   if compacte:
     if cfg.dir == "": quit "Rien à recompacter : les données sont en mémoire seule.", 2
     proc mo(n: int): string = formatFloat(n * 8 / 1024, ffDecimal, 1) & " Mo"
@@ -149,21 +185,39 @@ proc main() =
   for f in scripts: bad += runScript(f, db, quiet)
   if scripts.len > 0 and quiet: echo "Scripts exécutés, ", bad, " erreur(s)"
   if only: (if cfg.dir != "": checkpoint()); quit(if bad > 0: 1 else: 0)
+  let avis = chargerHisto()
+  if avis != "": echo "ATTENTION : ", avis
+  if cfg.histoMax > 0 and cfg.dir != "":
+    var gardien {.global.}: Thread[void]
+    createThread(gardien, proc() {.thread.} =
+      while true:
+        sleep(60_000)
+        sauverHisto())
+  var porteur {.global.}: Thread[void]
+  createThread(porteur, proc() {.thread.} =
+    while true:
+      sleep(3_000)
+      {.cast(gcsafe).}:
+        reprendreReparties()
+        sauverIndex())
+  if lc(g("agent", "oui")) in ["oui", "1", "true", "on"]:
+    var agent {.global.}: Thread[void]
+    createThread(agent, proc() {.thread.} = ({.cast(gcsafe).}: boucleAgent()))
   l.listen
   echo Titre, "sonaliwan - compatible TDS, version annoncée ", cfg.version
   echo "- écoute sur ", cfg.host, ":", cfg.port
   echo "- cœurs employés : ", coeursMax, " sur ", coeursMachine()
   echo "- répertoire des données : ", (if cfg.dir == "": "aucun, mémoire seule" else: absolutePath(cfg.dir))
-  if cfg.host notin ["127.0.0.1", "localhost", "::1"]: echo "ATTENTION : écoute réseau sans chiffrement TLS ; mots de passe et données circulent en clair."
+  echo "- chiffrement TLS : ", (if tlsServeur == nil: "non" else: cfg.tls & (if tlsServeur.autosigne: ", certificat auto-signé" else: ", certificat " & g("certificat", "")) &
+    ", OpenSSL " & (if origineSsl == "": "du système" else: "de " & absolutePath(origineSsl)))
+  if cfg.host notin ["127.0.0.1", "localhost", "::1"]:
+    if tlsServeur == nil: echo "ATTENTION : écoute réseau sans chiffrement TLS ; mots de passe et données circulent en clair."
+    elif cfg.tls == "possible": echo "ATTENTION : un client peut encore choisir de ne pas chiffrer ; chiffrement = \"obligatoire\" l'interdit."
   while true:
     var c: Socket
     try:
       l.accept(c)
       c.setSockOpt(OptNoDelay, true, level = 6)
     except OSError: continue
-    var k = 0
-    while k < threads.len: (if not threads[k][].running: (joinThread(threads[k][]); threads.del k) else: inc k)
-    let t = new Thread[Socket]
-    threads.add t
-    createThread(t[], proc(s: Socket) {.thread.} = serve(s), c)
+    if not servir(c): c.close
 main()

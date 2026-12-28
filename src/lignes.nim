@@ -19,8 +19,8 @@ type
   Rows* = ref RowsObj
 
 proc rowCost*(r: Row): int =
-  result = 40 + 16 * r.len
-  for v in r: (if v.kind in {vStr, vBin}: result += v.s[].len + 24 elif v.kind == vDec: result += 40)
+  result = 48 + 16 * r.len
+  for v in r: (if v.kind in {vStr, vBin}: result += v.s[].len + 48 elif v.kind == vDec: result += 64)
 proc unpin(g: RSeg) {.inline.} = atomicDec g.pins
 proc pin(g: RSeg) {.inline.} = atomicInc g.pins
 proc `=destroy`(r: RowsObj) =
@@ -35,6 +35,7 @@ proc wT(s: var string, v: Value) =
   elif v.kind == vDT:
     s.add chr(ord(vDT) or (if v.aux != 0: 16 else: 0)); s.wI v.i
     if v.aux != 0: s.wI v.aux
+  elif v.kind == vStr and v.aux != 0: (s.add chr(ord(vStr) or 16); s.wI v.aux; s.wS v.s[])
   else: s.wV v
 proc rT(r: var Rd): Value =
   let b = r.s[r.i].ord
@@ -43,6 +44,12 @@ proc rT(r: var Rd): Value =
     r.i += 2
     let lo = cast[uint64](r.rI)
     return dv(Dec(neg: q >= 128, scale: q and 127, lo: lo, hi: cast[uint64](r.rI)))
+  if b == (ord(vStr) or 16):
+    inc r.i
+    let a = r.rI.int16
+    result = sv(r.rS)
+    result.aux = a
+    return
   if (b and 15) == ord(vDT):
     inc r.i
     result = dtv(r.rI)

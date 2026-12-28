@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 """Arrêt brutal à la n-ième écriture de page (moitié écrite), pendant évictions et points de contrôle.
-Compiler d'abord : nim c -d:panne -d:release -d:useMalloc -d:nimThreadStackSize=33554432 -o:/tmp/spanne src/serveur.nim"""
+Compiler d'abord : nim c -d:panne -d:release -d:useMalloc -o:/tmp/spanne src/serveur.nim"""
 import sys,pytds,random,subprocess,os,shutil,time,threading
 D='/tmp/dp';P=14333
 def start(n):

@@ -4,7 +4,8 @@
 import std/unicode except splitWhitespace, strip, split
 import std/[strutils, sequtils, tables, sets, os, monotimes, times]
 from std/terminal import readPasswordFromStdin
-import licence, ecran, clienttds
+import licence, ecran, clienttds, tls
+from geo as formes import nil          # affichage des formes en WKT
 
 # ---------------------------------------------------------------- thème
 func col(fg, bg: int32, bold = false, under = false): Style = Style(fg: fg, bg: bg, bold: bold, under: under)
@@ -29,13 +30,14 @@ let Kws = toHashSet(splitWhitespace("""add all alter and any apply as asc author
   if in include index inner insert instead intersect into is join key last left like local lock_timeout matched maxrecursion memory_optimized merge next nocount nolock nonclustered not null of off offset on online only open
   option or order out outer output over partition path percent persisted pivot plan preceding primary print proc procedure public raiserror range read readonly rebuild recompile references rename return returns revert revoke
   right rollback rollup row rows rowcount root save schema schemabinding scheme scroll select sequence set sets source start static statistics switch synonym system_time table target then throw ties to top tran transaction
-  trigger truncate try type unbounded union unique unpivot update use using values view waitfor when where while with within work xact_abort
-  bigint binary bit char date datetime datetime2 datetimeoffset decimal float image int money nchar ntext numeric nvarchar real smalldatetime smallint smallmoney sql_variant sysname text time timestamp tinyint uniqueidentifier varbinary varchar xml max""").mapIt(it))
-let Fns = toHashSet(splitWhitespace("""abs ascii avg cast ceiling char charindex checksum choose coalesce concat concat_ws count count_big cume_dist datalength dateadd datediff datediff_big datefromparts datename
-  datepart day db_id db_name dense_rank difference eomonth error_line error_message error_number error_procedure error_severity error_state exp first_value floor format getdate getutcdate grouping_id hashbytes iif isdate isjson
-  isnull isnumeric json_modify json_query json_value lag last_value lead len log lower ltrim max min month newid newsequentialid ntile nullif object_id object_name openjson parse patindex percent_rank power quotename rand rank replace
-  replicate reverse round row_number rtrim scope_identity serverproperty sign space sqrt square stdev string_agg string_split stuff substring sum switchoffset sysdatetime sysdatetimeoffset sysutcdatetime translate trim try_cast
-  try_convert try_parse unicode upper var xact_state year"""))
+  trigger truncate try type unbounded unlock lucene audit collection distributed logon specification union unique unpivot update use using values view waitfor when where while with within work xact_abort
+  bigint binary bit char date datetime datetime2 datetimeoffset decimal float image int money nchar ntext numeric nvarchar real smalldatetime smallint smallmoney sql_variant sysname text time timestamp tinyint uniqueidentifier varbinary varchar xml json vector geography geometry max
+  bulk openrowset formatfile datafiletype errorfile maxerrors firstrow lastrow codepage keepidentity keepnulls checkpoint dbcc checkident reseed synonym login password schemabinding xmlnamespaces""").mapIt(it))
+let Fns = toHashSet(splitWhitespace("""abs ascii avg cast ceiling char charindex checksum choose coalesce concat concat_ws containstable count count_big cume_dist datalength dateadd datediff datediff_big datefromparts datename decryptbypassphrase
+  datepart day db_id db_name dense_rank difference date_bucket datetrunc decompress compress edit_distance encryptbypassphrase eomonth error_line error_message error_number error_procedure error_severity error_state exp first_value floor eventdata format freetexttable generate_series getdate getutcdate greatest grouping_id hashbytes iif isdate isjson
+  isnull isnumeric json_array json_arrayagg json_contains json_modify json_object json_objectagg json_path_exists json_query json_value lag last_value lead loginproperty lucene least left_shift len log lower ltrim max min month newid newsequentialid ntile nullif openquery object_id object_name openjson parse patindex percent_rank power quotename rand rank replace
+  regexp_count regexp_instr regexp_like regexp_matches regexp_replace regexp_split_to_table regexp_substr replicate reverse right_shift round row_number rtrim scope_identity serverproperty sign space sqrt square stdev string_agg string_split stuff substring sum switchoffset sysdatetime sysdatetimeoffset sysutcdatetime translate trim try_cast
+  try_convert try_parse unicode unistr base64_encode base64_decode bit_count get_bit set_bit soundex upper var vector_distance vector_norm vector_normalize vector_search vectorproperty xact_state year xml_schema_namespace fn_get_audit_file freetext contains opendatasource collationproperty"""))
 
 # ---------------------------------------------------------------- modèles
 type
@@ -63,7 +65,7 @@ type
     outq: Channel[Ev]
     host, user, pwd, db: string
     port: int
-    fd: int
+    net: Canal
   Wk = ref object
     sh: ptr Shared
     th: Thread[ptr Shared]
@@ -354,7 +356,7 @@ proc worker(sh: ptr Shared) {.thread.} =
     var c: Client
     try:
       c = connect(sh.host, sh.port, sh.user, sh.pwd, sh.db)
-      sh.fd = c.fd
+      sh.net = c.net
       sh.outq.send Ev(k: evHello, n: c.spid, msg: c.db)
     except CatchableError as e:
       sh.outq.send Ev(k: evLost, msg: e.msg); return
@@ -495,7 +497,7 @@ proc cancel(d: Doc) =
   if not d.running: return
   d.q = @[]
   if d.debug: discard ctlTry("exec sp_debug_commande " & $d.wk.spid & ", 'arreter'")
-  elif d.wk.sh.fd != 0: sendAttention(d.wk.sh.fd)
+  elif d.wk.sh.net != nil: sendAttention(d.wk.sh.net)
   say("Annulation demandée…")
 
 # ---------------------------------------------------------------- débogueur
@@ -607,13 +609,26 @@ proc load(n: Node) =
   proc obj(kind, sql: string) = (for r in q(sql): n.kids.add Node(kind: kind, label: r[0] & "." & r[1], db: n.db, sch: r[0], name: r[1], depth: n.depth + 1))
   proc leaf(kind, sql: string) = (for r in q(sql): n.kids.add Node(kind: kind, label: r[0], extra: (if r.len > 1: r[1] else: ""), db: n.db, sch: n.sch, name: r[0], depth: n.depth + 1, loaded: true))
   case n.kind
-  of "serveur": (for r in q("select name from sys.databases order by case when name in ('master','tempdb','model','msdb') then 1 else 0 end, name"): n.kids.add Node(kind: "base", label: r[0], db: r[0], depth: 1))
-  of "base": (for (k, l) in [("dtable", "Tables"), ("dvue", "Vues"), ("dproc", "Procédures stockées"), ("dfonc", "Fonctions"), ("dseq", "Séquences")]: n.folder(k, l))
+  of "serveur":
+    (for r in q("select name from sys.databases order by case when name in ('master','tempdb','model','msdb') then 1 else 0 end, name"): n.kids.add Node(kind: "base", label: r[0], db: r[0], depth: 1))
+    (for (k, l) in [("dcompte", "Comptes"), ("daudit", "Audits"), ("dlie", "Serveurs liés"), ("dtsrv", "Déclencheurs du serveur"), ("dagent", "Travaux de l'Agent")]: n.folder(k, l))
+  of "base": (for (k, l) in [("dtable", "Tables"), ("dvue", "Vues"), ("dproc", "Procédures stockées"), ("dfonc", "Fonctions"), ("dseq", "Séquences"), ("dsyn", "Synonymes"), ("dxsd", "Schémas XML"), ("dluc", "Index Lucene"), ("dtdb", "Déclencheurs de la base"), ("dutil", "Utilisateurs et rôles")]:
+    if k != "dluc" or isNim: n.folder(k, l))
   of "dtable": obj("table", "select schema_name(schema_id), name from sys.tables order by 1, 2")
   of "dvue": obj("vue", "select schema_name(schema_id), name from sys.views order by 1, 2")
   of "dproc": obj("proc", "select schema_name(schema_id), name from sys.procedures order by 1, 2")
   of "dfonc": obj("fonc", "select schema_name(schema_id), name from sys.objects where type in ('FN','IF','TF') order by 1, 2")
   of "dseq": obj("seq", "select schema_name(schema_id), name from sys.sequences order by 1, 2")
+  of "dsyn": leaf("syn", "select name, 'vers ' + base_object_name from sys.synonyms order by 1")
+  of "dxsd": (for r in q("select schema_name(schema_id), name from sys.xml_schema_collections where name <> 'sys' order by 1, 2"): n.kids.add Node(kind: "xsd", label: r[0] & "." & r[1], db: n.db, sch: r[0], name: r[1], depth: n.depth + 1, loaded: true))
+  of "dluc": leaf("luc", "select name, 'sur ' + object_name + isnull(', ' + cast(documents as varchar(20)) + ' lignes, ' + cast(size_on_disk / 1024 as varchar(20)) + ' Ko', '') from sys.lucene_indexes order by 1")
+  of "dtdb": leaf("tdb", "select name, case when is_disabled = 1 then 'désactivé' else '' end from sys.triggers t where parent_class = 0 and not exists (select * from sys.server_triggers s where s.name = t.name) order by 1")
+  of "dutil": leaf("util", "select name, lower(replace(type_desc, '_', ' ')) from sys.database_principals order by case when type = 'R' then 1 else 0 end, name")
+  of "dcompte": leaf("compte", "select name, case when type = 'R' then 'rôle' when is_disabled = 1 then 'désactivé' when loginproperty(name, 'IsLocked') = 1 then 'BLOQUÉ' else '' end from sys.server_principals where name not like '##%' order by case when type = 'R' then 1 else 0 end, name")
+  of "daudit": leaf("audit", "select name, case when is_state_enabled = 1 then 'actif' else 'arrêté' end from sys.server_audits order by 1")
+  of "dlie": leaf("lie", "select name, isnull(data_source, '') from sys.servers where is_linked = 1 order by 1")
+  of "dagent": leaf("travail", "select j.name, case when j.enabled = 0 then 'suspendu' when a.start_execution_date is not null and a.stop_execution_date is null then 'EN COURS' else case v.last_run_outcome when 0 then 'échec' when 1 then 'réussi' when 3 then 'arrêté' else 'jamais lancé' end + isnull(', prochain ' + convert(varchar(16), msdb.dbo.agent_datetime(n.d, n.t), 120), '') end from msdb.dbo.sysjobs j left join msdb.dbo.sysjobservers v on v.job_id = j.job_id left join msdb.dbo.sysjobactivity a on a.job_id = j.job_id and a.session_id = (select max(session_id) from msdb.dbo.syssessions) outer apply (select top 1 x.next_run_date d, x.next_run_time t from msdb.dbo.sysjobschedules x where x.job_id = j.job_id and x.next_run_date > 0 order by 1, 2) n order by 1")
+  of "dtsrv": leaf("tsrv", "select name, case when is_disabled = 1 then 'désactivé' else '' end from sys.server_triggers order by 1")
   of "table": (for (k, l) in [("dcol", "Colonnes"), ("dix", "Index"), ("dcle", "Clés étrangères"), ("dtrig", "Déclencheurs")]: n.folder(k, l))
   of "vue": n.folder("dcol", "Colonnes")
   of "proc", "fonc": n.folder("dpar", "Paramètres")
@@ -629,7 +644,7 @@ proc flat(): seq[Node] =
   go(root)
   o
 proc toggle(n: Node) =
-  if n.kind in ["col", "ix", "fk", "par", "trig", "seq"]: return
+  if n.kind in ["col", "ix", "fk", "par", "trig", "seq", "luc", "ft", "xsd", "syn", "tdb", "tsrv", "util", "compte", "audit", "lie", "travail"]: return
   if not n.open and not n.loaded:
     try: n.load except CatchableError as e: say(e.msg, true); return
   n.open = not n.open
@@ -672,6 +687,52 @@ proc ask(label, def: string, cb: proc(t: string) {.closure.}, hide = false) =
   modal = mPrompt; mLabel = label; mText = def; mPos = def.runeLen; mHide = hide; mDone = cb
 proc menu(label: string, it: seq[Item], cb: proc(i: int) {.closure.}) =
   modal = mMenu; mLabel = label; mItems = it; mSel = 0; mTop = 0; mPick = cb
+# ---- modèles : un onglet prêt à compléter, jamais exécuté d'office
+proc clefEtTextes(n: Node): tuple[cle: string, textes: seq[string]] =
+  let oid = "object_id(" & lit(br(n.sch) & "." & br(n.name)) & ")"
+  for r in ctlTry("use " & br(n.db) & " select c.name, t.name, case when exists (select * from sys.indexes i join sys.index_columns k on k.object_id = i.object_id and k.index_id = i.index_id where i.object_id = c.object_id and i.is_unique = 1 and k.column_id = c.column_id) then 1 else 0 end from sys.columns c join sys.types t on t.user_type_id = c.user_type_id where c.object_id = " & oid & " order by c.column_id")[^1].rows:
+    if r[2] == "1" and result.cle == "": result.cle = r[0]
+    elif r[1] in ["char", "varchar", "nchar", "nvarchar", "text", "ntext", "xml"]: result.textes.add r[0]
+  if result.cle == "": result.cle = "cle"
+  if result.textes.len == 0: result.textes = @["champ"]
+proc creerLucene(n: Node): string =
+  let (k, t) = n.clefEtTextes
+  let nom = "lx_" & n.name
+  "create lucene index " & br(nom) & " on " & br(n.sch) & "." & br(n.name) & "\n    (" & br(k) & ", " & t.mapIt(br(it)).join(", ") & ");\ngo\n-- +mot exigé, -mot exclu, champ:mot, mot*, mot~1, \"une phrase\"\nselect *\nfrom lucene(" & br(nom) & ", N'mot', 1)\norder by score desc;"
+proc importer(n: Node, quoi: string): string =
+  let full = br(n.sch) & "." & br(n.name)
+  "-- le fichier est lu par le serveur ; un chemin relatif part de son dossier d'imports\nbulk insert " & full & " from '" & (case quoi
+    of "csv": n.name & ".csv'\nwith (format = 'CSV', firstrow = 2, fieldterminator = ';', maxerrors = 0);"
+    of "natif": n.name & ".bcp'\nwith (datafiletype = 'native', keepidentity);   -- fichier de « bcp … out -n »"
+    of "fmt": n.name & ".txt'\nwith (formatfile = '" & n.name & ".fmt');   -- .fmt de bcp, ou format XML"
+    else: n.name & ".parquet'\nwith (format = 'PARQUET');   -- Zstandard, LZ4, Snappy, Gzip ou aucune compression")
+proc aere(x: string): string =
+  ## un document XML d'une seule ligne, mis en retrait pour la lecture
+  if '\n' in x or "><" notin x: return x
+  var p = 0
+  var i = 0
+  while i < x.len:
+    let f = x.find('>', i)
+    if f < 0: (result.add x[i .. ^1]; break)
+    let deb = x.find('<', i)
+    if deb < 0 or deb > f: (result.add x[i .. f]; i = f + 1; continue)
+    result.add x[i ..< deb]
+    let fin = x[deb + 1] == '/'
+    if fin: p = max(0, p - 1)
+    if deb == i and result.len > 0 and result[^1] == '>': (result.add '\n'; result.add repeat("  ", p))
+    result.add x[deb .. f]
+    if not fin and x[f - 1] != '/' and x[deb + 1] notin {'?', '!'}: inc p
+    i = f + 1
+const TravailSql = """exec msdb.dbo.sp_add_job @job_name = N'Entretien de nuit';
+exec msdb.dbo.sp_add_jobstep @job_name = N'Entretien de nuit', @step_name = N'sauvegarde',
+    @database_name = N'MaBase', @on_success_action = 3,   -- étape suivante
+    @command = N'backup database MaBase to disk = ''MaBase'' with init;';
+exec msdb.dbo.sp_add_jobstep @job_name = N'Entretien de nuit', @step_name = N'contrôle',
+    @database_name = N'MaBase', @command = N'dbcc checkdb;';
+exec msdb.dbo.sp_add_jobschedule @job_name = N'Entretien de nuit', @name = N'chaque nuit',
+    @freq_type = 4, @freq_interval = 1, @active_start_time = 23000;   -- 02:30:00
+exec msdb.dbo.sp_add_jobserver @job_name = N'Entretien de nuit';
+-- essai immédiat : exec msdb.dbo.sp_start_job N'Entretien de nuit';"""
 proc nodeMenu(n: Node) =
   let full = br(n.sch) & "." & br(n.name)
   var it: seq[Item]
@@ -679,12 +740,40 @@ proc nodeMenu(n: Node) =
   of "table", "vue": it = @[("Lire les 1000 premières lignes", "top", ""), ("Compter les lignes", "count", ""), ("Modèle INSERT", "ins", ""), ("Modèle UPDATE", "upd", "")]
   of "proc": it = @[("Modifier (ALTER)", "alter", ""), ("Exécuter", "exec", ""), ("Déboguer", "dbg", "")]
   of "fonc", "trig": it = @[("Modifier (ALTER)", "alter", "")]
-  of "base": it = @[("Nouveau script dans cette base", "new", "")]
+  of "base":
+    it = @[("Nouveau script dans cette base", "new", ""), ("Sauvegarder", "sauve", ""), ("Restaurer sous un autre nom", "restaure", ""), ("Contrôler (DBCC CHECKDB)", "controle", "")]
+    if isNim: it.add ("Recompacter le fichier de données", "compacte", "")
+    it.add ("Interroger un fichier du serveur", "fichier", "")
+  of "serveur": it = @[("Nouveau script", "new", "")]
+  of "luc": it = @[("Chercher…", "cherche", ""), ("Exemples de recherche", "exemples", ""), ("Script DROP", "dropluc", "")]
+  of "dluc": it = @[("Créer un index Lucene", "newluc", "")]
+  of "xsd": it = @[("Voir le schéma", "voirxsd", ""), ("Contrôler un document", "essaixsd", ""), ("Script DROP", "dropxsd", "")]
+  of "dxsd": it = @[("Créer une collection de schémas", "newxsd", "")]
+  of "syn": it = @[("Lire les 1000 premières lignes", "topsyn", ""), ("Script DROP", "dropsyn", "")]
+  of "tdb", "tsrv": it = @[("Voir la définition", "deft", ""), ("Désactiver ou activer", "actif", ""), ("Script DROP", "dropt", "")]
+  of "dtdb": it = @[("Créer un déclencheur DDL", "newddl", "")]
+  of "dtsrv": it = @[("Créer un déclencheur de connexion", "newlogon", "")]
+  of "compte":
+    if n.extra != "rôle": it = @[("Débloquer", "debloque", ""), ("Changer le mot de passe", "mdp", ""), ("Désactiver", "desact", "")]
+  of "dcompte": it = @[("Créer un compte", "newcompte", "")]; (if isNim: it.add ("Échecs et blocages en cours", "blocages", ""))
+  of "audit": it = @[("Lire le journal", "lireaudit", ""), ((if n.extra == "actif": "Arrêter" else: "Démarrer"), "etataudit", ""), ("Script DROP", "dropaudit", "")]
+  of "travail": it = @[("Lancer maintenant", "lance", ""), ("Arrêter", "stoppe", ""), ("Historique", "histo", ""), ("Étapes et planifications", "etapes", ""), ((if n.extra == "suspendu": "Reprendre" else: "Suspendre"), "suspend", ""), ("Script DROP", "droptrav", "")]
+  of "dagent": it = @[("Créer un travail planifié", "newtrav", "")]
+  of "daudit": it = @[("Créer un audit", "newaudit", "")]
+  of "lie": it = @[("Interroger", "liequery", ""), ("Transaction répartie", "lietran", ""), ("Script DROP", "droplie", "")]
+  of "dlie": it = @[("Lier un serveur", "newlie", "")]; (if isNim: it.add ("Transactions réparties en cours", "reparties", ""))
   else: discard
   if n.kind == "vue": it.add ("Modifier (ALTER)", "alter", "")
   if n.kind == "table":
     it.add ("Script CREATE TABLE", "create", "")
     if isNim: it.add ("Occupation sur disque", "disk", "")
+    it.add ("Importer un CSV", "imp:csv", "")
+    it.add ("Importer un Parquet", "imp:parquet", "")
+    it.add ("Importer un fichier natif de bcp", "imp:natif", "")
+    it.add ("Importer avec un fichier de format", "imp:fmt", "")
+    it.add ("Compteur IDENTITY", "ident", "")
+  if n.kind in ["table", "vue"] and isNim: it.add ("Créer un index Lucene", "luc", "")
+  if n.kind == "table": it.add ("Créer un index plein texte", "ft", "")
   if n.kind in ["table", "vue", "proc", "fonc", "trig"]: it.add ("Script DROP", "drop", "")
   it.add ("Actualiser", "ref", "")
   menu(n.label, it, proc(i: int) =
@@ -714,9 +803,110 @@ proc nodeMenu(n: Node) =
         t = t.replace(";   --", "   --")
         addDoc(n.name & ".sql", t, n.db)
         if it[i].ins == "dbg": (if p.len == 0: d().run(debug = true) else: say("Renseignez les paramètres, puis Alt+F5 pour déboguer."))
+      of "luc": addDoc("lucene_" & n.name & ".sql", creerLucene(n), n.db)
+      of "newluc": addDoc("lucene.sql", "create lucene index lx_nom on dbo.MaTable\n    (Id, Titre, Texte);   -- la clé, puis les champs", n.db)
+      of "ft":
+        let (_, t) = n.clefEtTextes
+        let k = ctlTry("use " & br(n.db) & " select top 1 i.name from sys.indexes i where i.is_unique = 1 and i.object_id = object_id(" & lit(full) & ") order by i.index_id")[^1].rows
+        addDoc("texte_" & n.name & ".sql", "create fulltext index on " & full & " (" & t.mapIt(br(it)).join(", ") & ")\n    key index " & (if k.len > 0: br(k[0][0]) else: "index_unique") & ";\ngo\nselect *\nfrom " & full & "\nwhere contains(*, N'mot');", n.db)
+      of "imp:csv", "imp:parquet", "imp:natif", "imp:fmt": addDoc("import_" & n.name & ".sql", importer(n, it[i].ins[4 .. ^1]), n.db)
+      of "ident": addDoc("identity_" & n.name & ".sql", "dbcc checkident(" & lit(full)[1 .. ^1] & ", noreseed);\n-- dbcc checkident(" & lit(full)[1 .. ^1] & ", reseed, 0);", n.db)
+      of "sauve": addDoc("sauvegarde.sql", "backup database " & br(n.db) & "\nto disk = '" & n.db & "'\nwith init, stats = 10;", n.db)
+      of "restaure": addDoc("restauration.sql", "restore database " & br(n.db & "_copie") & "\nfrom disk = '" & n.db & "'\nwith stats = 10;", "master")
+      of "controle": addDoc("controle.sql", "dbcc checkdb;   -- tables, index, index inversés", n.db)
+      of "compacte": addDoc("compactage.sql", "exec sp_atlas_compacter;", n.db)
+      of "fichier": addDoc("fichier.sql", "select top (100) *\nfrom openrowset(bulk 'fichier.parquet', format = 'PARQUET') as f;\ngo\nselect top (100) *\nfrom openrowset(bulk 'fichier.csv', format = 'CSV', firstrow = 2, fieldterminator = ';')\n    with (Code int, Libelle nvarchar(100), Prix decimal(9,2)) as f;", n.db)
+      of "cherche": ask("Recherche Lucene dans " & n.name, "", proc(t: string) =
+        if t.strip != "": (addDoc("recherche.sql", "select *\nfrom lucene(" & br(n.name) & ", " & lit(t.strip) & ", 1)\norder by score desc;", n.db); d().run))
+      of "exemples":
+        let c = ctlTry("use " & br(n.db) & " select c.column_name from sys.lucene_index_columns c join sys.lucene_indexes i on i.index_id = c.index_id where i.name = " & lit(n.name) & " and c.is_key = 0 order by c.index_column_id")[^1].rows
+        let f = (if c.len > 0: c[0][0] else: "champ")
+        var t = ""
+        for (q, m) in [("chat", "le mot, dans n'importe quel champ"), ("+chat -chien", "l'un exigé, l'autre exclu"), (f & ":chat AND " & f & ":noir", "dans un champ précis"), ("\"chat noir\"~2", "les mots à deux places l'un de l'autre"), ("chat*", "les mots qui commencent ainsi"), ("chta~1", "à une faute près"), (f & ":chat^3 OR chien", "le premier compte triple")]:
+          t.add "-- " & m & "\nselect * from lucene(" & br(n.name) & ", " & lit(q) & ", 1) order by score desc;\n"
+        addDoc("exemples.sql", t, n.db)
+      of "dropluc":
+        let o = ctlTry("use " & br(n.db) & " select object_name from sys.lucene_indexes where name = " & lit(n.name))[^1].rows
+        addDoc("suppression.sql", "drop lucene index " & br(n.name) & " on " & (if o.len > 0: o[0][0].split('.').mapIt(br(it)).join(".") else: "?") & ";", n.db)
+      of "voirxsd": addDoc(n.name & ".xsd", aere(ctlTry("use " & br(n.db) & " select cast(xml_schema_namespace(" & lit(n.sch) & ", " & lit(n.name) & ") as nvarchar(max))")[^1].rows[0][0]), n.db)
+      of "essaixsd": addDoc("controle_" & n.name & ".sql", "declare @x xml(" & full & ") = N'<racine/>';\nselect @x as Document;", n.db)
+      of "dropxsd": addDoc("suppression.sql", "drop xml schema collection " & full & ";", n.db)
+      of "newxsd": addDoc("schema.sql", "create xml schema collection dbo.Commandes as N'\n<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">\n  <xs:element name=\"commandes\"><xs:complexType><xs:sequence>\n      <xs:element name=\"commande\" maxOccurs=\"unbounded\"><xs:complexType>\n        <xs:attribute name=\"id\" type=\"xs:int\" use=\"required\"/>\n        <xs:attribute name=\"jour\" type=\"xs:date\"/>\n      </xs:complexType></xs:element>\n    </xs:sequence></xs:complexType>\n" & (if isNim: "    <xs:unique name=\"Numero\"><xs:selector xpath=\"commande\"/><xs:field xpath=\"@id\"/></xs:unique>\n" else: "") & "  </xs:element>\n</xs:schema>';", n.db)
+      of "topsyn": (addDoc(n.name & ".sql", "select top (1000) *\nfrom " & br(n.name) & ";", n.db); d().run)
+      of "dropsyn": addDoc("suppression.sql", "drop synonym " & br(n.name) & ";", n.db)
+      of "deft": addDoc(n.name & ".sql", ctlTry((if n.db != "": "use " & br(n.db) else: "use master") & " select m.definition from sys." & (if n.kind == "tsrv" and not isNim: "server_sql_modules m join sys.server_triggers" else: "sql_modules m join sys.triggers") & " t on t.object_id = m.object_id where t.name = " & lit(n.name))[^1].rows[0][0], n.db)
+      of "actif": addDoc("declencheur.sql", (if n.extra == "désactivé": "enable" else: "disable") & " trigger " & br(n.name) & " on " & (if n.kind == "tdb": "database" else: "all server") & ";", n.db)
+      of "dropt": addDoc("suppression.sql", "drop trigger " & br(n.name) & " on " & (if n.kind == "tdb": "database" else: "all server") & ";", n.db)
+      of "newddl": addDoc("declencheur.sql", "create trigger garde on database\nfor drop_table, alter_table\nas\nbegin\n    print eventdata().value('(/EVENT_INSTANCE/TSQLCommand/CommandText)[1]', 'nvarchar(max)');\nend;", n.db)
+      of "newlogon": addDoc("connexion.sql", "-- s'il refuse tout le monde : relancer le serveur avec --declencheurs_connexion=non\ncreate trigger filtre on all server\nfor logon\nas\nif original_login() = 'invite' and datepart(hour, getdate()) not between 8 and 18\n    rollback;", "master")
+      of "debloque": ask("Nouveau mot de passe de " & n.name & " (vide : garder l'actuel)", "", proc(t: string) =
+        try:
+          if t == "":
+            if not isNim: raise newException(ValueError, "SQL Server exige un mot de passe pour débloquer.")
+            discard ctlTry("exec sp_atlas_blocages @liberer = " & lit(n.name))
+          else: discard ctlTry("alter login " & br(n.name) & " with password = " & lit(t) & " unlock")
+          say("Compte débloqué : " & n.name)
+        except CatchableError as e: say(e.msg, true), hide = true)
+      of "mdp": ask("Nouveau mot de passe de " & n.name, "", proc(t: string) =
+        try: (if t != "": (discard ctlTry("alter login " & br(n.name) & " with password = " & lit(t)); say("Mot de passe changé : " & n.name)))
+        except CatchableError as e: say(e.msg, true), hide = true)
+      of "desact": addDoc("compte.sql", "alter login " & br(n.name) & " disable;", "master")
+      of "newcompte": addDoc("compte.sql", "create login lecteur with password = N'à changer';\ngo\nuse MaBase;\ncreate user lecteur for login lecteur;\nalter role db_datareader add member lecteur;", "master")
+      of "blocages": (addDoc("blocages.sql", "exec sp_atlas_blocages;   -- @liberer = N'compte', une adresse, ou '*'", "master"); d().run)
+      of "lireaudit":
+        let r = ctlTry("select log_file_path, log_file_name from sys.server_file_audits where name = " & lit(n.name))[^1].rows
+        let f = (if r.len > 0: r[0][0] else: "")
+        addDoc("audit_" & n.name & ".sql", "select top (1000) event_time, action_id, succeeded, server_principal_name, database_name, object_name, statement\nfrom sys.fn_get_audit_file(" & lit(f & (if f != "" and f[^1] notin {'/', '\\'}: "/" else: "") & n.name & "*.sqlaudit") & ", default, default)\norder by event_time desc;", "master"); d().run
+      of "etataudit": addDoc("audit.sql", "alter server audit " & br(n.name) & " with (state = " & (if n.extra == "actif": "off" else: "on") & ");", "master")
+      of "lance": (addDoc("travail.sql", "exec msdb.dbo.sp_start_job " & lit(n.name) & ";", "msdb"); d().run)
+      of "stoppe": (addDoc("travail.sql", "exec msdb.dbo.sp_stop_job " & lit(n.name) & ";", "msdb"); d().run)
+      of "histo": (addDoc("historique.sql", "select top (200) msdb.dbo.agent_datetime(h.run_date, h.run_time) as Debut, h.step_id as Etape, h.step_name as Nom,\n    choose(h.run_status + 1, 'échec', 'réussi', 'reprise', 'arrêté') as Issue, h.run_duration as Duree, h.message as Message\nfrom msdb.dbo.sysjobhistory h\njoin msdb.dbo.sysjobs j on j.job_id = h.job_id\nwhere j.name = " & lit(n.name) & "\norder by h.instance_id desc;", "msdb"); d().run)
+      of "etapes": (addDoc("etapes.sql", "exec msdb.dbo.sp_help_jobstep @job_name = " & lit(n.name) & ";\nexec msdb.dbo.sp_help_jobschedule @job_name = " & lit(n.name) & ";", "msdb"); d().run)
+      of "suspend": addDoc("travail.sql", "exec msdb.dbo.sp_update_job @job_name = " & lit(n.name) & ", @enabled = " & (if n.extra == "suspendu": "1" else: "0") & ";", "msdb")
+      of "droptrav": addDoc("suppression.sql", "exec msdb.dbo.sp_delete_job @job_name = " & lit(n.name) & ";", "msdb")
+      of "newtrav": addDoc("travail.sql", TravailSql, "msdb")
+      of "dropaudit": addDoc("suppression.sql", "alter server audit " & br(n.name) & " with (state = off);\ndrop server audit " & br(n.name) & ";", "master")
+      of "newaudit": addDoc("audit.sql", "create server audit Suivi\n    to file (filepath = 'audits', maxsize = 50 MB, max_rollover_files = 10);\ncreate server audit specification SuiviServeur for server audit Suivi\n    add (failed_login_group), add (server_principal_change_group)\n    with (state = on);\nalter server audit Suivi with (state = on);\ngo\nuse MaBase;\ncreate database audit specification SuiviBase for server audit Suivi\n    add (delete, update on dbo.MaTable by public)\n    with (state = on);", "master")
+      of "liequery": addDoc(n.name & ".sql", "select * from openquery(" & br(n.name) & ", 'select name from sys.databases');\n-- ou : select * from " & br(n.name) & ".MaBase.dbo.MaTable;", d().db)
+      of "lietran": addDoc(n.name & ".sql", "set xact_abort on;\nbegin distributed transaction;\n    update dbo.Compte set Solde = Solde - 100 where Id = 1;\n    update " & br(n.name) & ".MaBase.dbo.Compte set Solde = Solde + 100 where Id = 1;\ncommit;", d().db)
+      of "droplie": addDoc("suppression.sql", "exec sp_dropserver @server = " & lit(n.name) & ", @droplogins = 'droplogins';", "master")
+      of "newlie": addDoc("serveur_lie.sql", "exec sp_addlinkedserver @server = N'DISTANT', @srvproduct = N'', @provider = N'MSOLEDBSQL', @datasrc = N'127.0.0.1,1433';\nexec sp_addlinkedsrvlogin @rmtsrvname = N'DISTANT', @useself = 'false', @rmtuser = N'sa', @rmtpassword = N'à changer';", "master")
+      of "reparties": (addDoc("reparties.sql", "exec sp_atlas_reparties;", "master"); d().run)
       of "new": addDoc("Script " & $(docs.len + 1), "", n.db)
       else: (n.load; n.open = true)
     except CatchableError as e: say(e.msg, true))
+
+# ---- F2 : outils
+type Outil = tuple[label, nom, sql: string, nim, lance: bool]
+let Outils: array[3, tuple[titre: string, l: seq[Outil]]] = [
+  ("Surveiller", @[("Sessions et verrous", "verrous", "exec sp_atlas_verrous;", true, true), ("Transactions ouvertes", "transactions", "exec sp_atlas_transactions;", true, true),
+    ("Transactions réparties", "reparties", "exec sp_atlas_reparties;", true, true), ("Requêtes les plus coûteuses", "historique", "exec sp_atlas_historique;", true, true),
+    ("Échecs de connexion et blocages", "blocages", "exec sp_atlas_blocages;", true, true), ("Index Lucene : lignes, taille, retard", "lucene", "select name, object_name, fields, documents, size_on_disk / 1024 as Ko, pending as a_relire\nfrom sys.lucene_indexes;", true, true),
+    ("Espace occupé", "espace", "exec sp_atlas_stockage;", true, true), ("Connexions en cours", "connexions", "select session_id, login_name, host_name, program_name, status\nfrom sys.dm_exec_sessions;", false, true)]),
+  ("Entretenir", @[("Contrôler la base", "controle", "dbcc checkdb;", false, false), ("Point de contrôle", "point", "checkpoint;", false, false), ("Recompacter le fichier de données", "compactage", "exec sp_atlas_compacter;", true, false),
+    ("Sauvegarder la base", "sauvegarde", "backup database {base} to disk = '{nom}' with init, stats = 10;", false, false)]),
+  ("Modèles", @[("Interroger un fichier Parquet ou CSV", "fichier", "select top (100) *\nfrom openrowset(bulk 'fichier.parquet', format = 'PARQUET') as f;\ngo\nselect top (100) *\nfrom openrowset(bulk 'fichier.csv', format = 'CSV', firstrow = 2, fieldterminator = ';')\n    with (Code int, Libelle nvarchar(100), Prix decimal(9,2)) as f;", false, false),
+    ("Fichier de format (.fmt)", "modele.fmt", "14.0\n3\n1  SQLCHAR  0  0  \";\"     1  Code     \"\"\n2  SQLCHAR  0  0  \";\"     0  Ignore   \"\"\n3  SQLCHAR  0  0  \"\\r\\n\"  2  Libelle  French_CI_AS\n", false, false),
+    ("Contrôler du XML : validate", "validate", "declare @x xml(dbo.Commandes) = N'<commandes><commande id=\"1\"/></commandes>';\nselect @x.query('validate {<commandes><commande id=\"{2 + 3}\"/></commandes>}') as Controle;", true, false),
+    ("Choisir selon un type : typeswitch", "typeswitch", "declare @x xml = N'<r><n>5</n><n>douze</n></r>';\nselect @x.query('for $n in /r/n return\n    typeswitch (if (number($n) = number($n)) then number($n) else string($n))\n        case $v as xs:double return <nombre>{$v}</nombre>\n        default $v return <texte>{$v}</texte>') as Resultat;", false, false),
+    ("Colonne json : lire, modifier, chercher", "json", "create table dbo.Fiche(Id int primary key, Doc json not null);\ninsert dbo.Fiche values (1, N'{\"nom\":\"Ada\",\"tags\":[\"vip\",\"paris\"],\"age\":36}');\nupdate dbo.Fiche set Doc.modify('$.age', 37) where Id = 1;\nselect json_value(Doc, '$.nom') as Nom, json_value(Doc, '$.age' returning int) as Age, json_contains(Doc, 'vip', '$.tags[*]') as Vip\nfrom dbo.Fiche\nwhere json_value(Doc, '$.age' returning int) between 30 and 40;", false, false),
+    ("Vecteurs : les plus proches", "vecteurs", "declare @q vector(3) = '[1, 0.1, 0]';\nselect a.Id, s.distance\nfrom vector_search(table = dbo.Article as a, column = Sens, similar_to = @q, metric = 'cosine', top_n = 10) as s\norder by s.distance;", false, false),
+    ("Index de vecteurs, de formes et de JSON", "index", "create vector index vx_Sens on dbo.Article(Sens) with (metric = 'cosine', type = 'DiskANN');\ncreate spatial index gx_Pos on dbo.Lieu(Pos);\ncreate json index jx_Doc on dbo.Fiche(Doc) for ('$.nom', '$.tags');", false, false),
+    ("Toutes les formes d'un mot", "racines", "create fulltext index on dbo.Article(Titre language 1036) key index PK_Article;\ngo\nselect * from dbo.Article where freetext(Titre, N'chanter');   -- chante, chantait, chanteront…\nselect * from dbo.Article where contains(Titre, N'formsof(inflectional, cheval)');", false, false),
+    ("Plan au format de SQL Server", "plan", "set showplan_xml on;\ngo\nselect name from sys.tables order by name;   -- montrée, non exécutée ; enregistrée en .sqlplan, SSMS la dessine\ngo\nset showplan_xml off;", false, false),
+    ("Travail planifié (SQL Agent)", "travail", TravailSql, false, false),
+    ("Géographie : distances et zones", "geographie", "declare @ici geography = geography::Point(48.8566, 2.3522, 4326);   -- latitude, longitude\ndeclare @zone geography = @ici.STBuffer(5000);                       -- mètres\nselect Nom, Pos.Lat as Latitude, Pos.Long as Longitude, Pos.STDistance(@ici) as Metres, Pos.STAsText() as Texte\nfrom dbo.Lieu\nwhere Pos.STIntersects(@zone) = 1\norder by Metres;\n-- les trois plus proches : un index spatial suffit, sans filtre\nselect top (3) Nom, Pos.STDistance(@ici) as Metres from dbo.Lieu\nwhere Pos.STDistance(@ici) is not null order by Pos.STDistance(@ici);", false, false),
+    ("Transaction répartie", "repartie", "set xact_abort on;\nbegin distributed transaction;\n    update dbo.Compte set Solde = Solde - 100 where Id = 1;\n    update DISTANT.MaBase.dbo.Compte set Solde = Solde + 100 where Id = 1;\ncommit;", false, false),
+    ("Modifier sous un curseur", "curseur", "declare c cursor for select Id, Prix from dbo.Produit for update of Prix;\ndeclare @id int, @p decimal(9,2);\nopen c;\nfetch next from c into @id, @p;\nwhile @@fetch_status = 0\nbegin\n    update dbo.Produit set Prix = @p * 1.1 where current of c;\n    fetch next from c into @id, @p;\nend;\nclose c; deallocate c;", false, false),
+    ("Chiffrer par phrase secrète", "chiffrer", "declare @c varbinary(8000) = encryptbypassphrase(N'ma phrase', N'un secret');\nselect @c as Chiffre, cast(decryptbypassphrase(N'ma phrase', @c) as nvarchar(100)) as Clair;", false, false)])]
+proc outils() =
+  menu("Outils", Outils.mapIt((it.titre, "", "")), proc(i: int) =
+    let l = Outils[i].l.filterIt(isNim or not it.nim)
+    menu(Outils[i].titre, l.mapIt((it.label, "", "")), proc(j: int) =
+      let b = d().db
+      let o = l[j]
+      addDoc((if '.' in o.nom: o.nom else: o.nom & ".sql"), o.sql.multiReplace(("{base}", br(b)), ("{nom}", b)), b)
+      if o.lance: d().run))
 
 # ---------------------------------------------------------------- saisie assistée
 proc loadMeta(base: string) =
@@ -731,6 +921,9 @@ proc loadMeta(base: string) =
       of "P": "procédure"
       else: "fonction"))
     for x in r[k + 1].rows: (for n in [x[1].toLowerAscii, x[0].toLowerAscii & "." & x[1].toLowerAscii]: metaCol.mgetOrPut(n, @[]).add (x[2], x[2], x[3]))
+    for (k, q) in [("index Lucene", (if isNim: "select '', name from sys.lucene_indexes" else: "")), ("schéma XML", "select schema_name(schema_id), name from sys.xml_schema_collections where name <> 'sys'"), ("synonyme", "select '', name from sys.synonyms"), ("serveur lié", "select '', name from sys.servers where is_linked = 1")]:
+      if q == "": continue
+      for x in ctlTry("use " & br(base) & " " & q)[^1].rows: metaObj.add ((if x[0] in ["", "dbo"]: x[1] else: x[0] & "." & x[1]), (if x[0] == "": x[1] else: x[0] & "." & x[1]), k)
   except CatchableError as e: say(e.msg, true)
 proc aliasesOf(t: string): Table[string, string] =
   let m = mots(t)
@@ -960,6 +1153,9 @@ Déboguer
   Alt+E            évaluer une expression ou une requête
   Alt+W            espionner une expression
   Entrée           sur une variable : la modifier ; sur la pile : voir l'appelant
+Outils
+  F2               surveiller, entretenir, modèles de scripts
+  Espace           dans l'explorateur : actions sur l'objet choisi
 Écran
   F6               zone suivante        F8        explorateur
   Alt+1 à Alt+5    volet du bas         Alt+Haut, Alt+Bas  sa hauteur
@@ -1037,7 +1233,7 @@ proc draw() =
   let hint = (if dDoc != nil and dDoc.debug and dPaused: "F10 pas  F11 entrer  Maj+F11 sortir  F5 continuer  Maj+F5 arrêter  Alt+E évaluer"
     elif focus == fExpl: "Entrée ouvrir  Espace actions  F5 actualiser  F6 éditeur"
     elif focus == fPanel: "Entrée détail  Ctrl+C copier  Ctrl+S exporter  F6 zone suivante"
-    else: "F5 exécuter  Alt+F5 déboguer  F9 point d'arrêt  F7 statistiques  F1 aide")
+    else: "F5 exécuter  Alt+F5 déboguer  F9 point d'arrêt  F7 statistiques  F2 outils  F1 aide")
   scr.put(1, sy, (if fresh: note else: hint), col((if fresh and noteErr: cRouge elif fresh: cTexte else: cGris), cBarre), scr.w - 22)
   let pos = "Lig " & $(d.cy + 1) & ", Col " & $(d.cx + 1) & " "
   scr.put(scr.w - rw(pos), sy, pos, col(cGris, cBarre))
@@ -1343,7 +1539,7 @@ proc panelKey(k: Key) =
       mText = ""
       for i, c in g.cols: (if g.rows[g.y][i] != NullCell and g.rows[g.y][i] != "": mText.add c.name & " : " & g.rows[g.y][i] & "\n")
       if pan == pAdv: (clip = (let q = g.cols.mapIt(it.name).find("Script"); if q >= 0 and g.rows[g.y][q] != NullCell: g.rows[g.y][q] else: clip); (if clip != "": say("Script copié : Ctrl+V dans l'éditeur.")))
-    else: (mLabel = g.cols[g.x].name & " (" & g.cols[g.x].typ & ")"; mText = (let v = g.rows[g.y][g.x]; if v == NullCell: "NULL" else: v))
+    else: (mLabel = g.cols[g.x].name & " (" & g.cols[g.x].typ & ")"; mText = (let v = g.rows[g.y][g.x]; if v == NullCell: "NULL" elif v.startsWith("<"): aere(v) else: v))
   of kChar:
     if k.ctrl and k.ch.int == ord('c'):
       if g.rows.len > 0: (let v = g.rows[g.y][g.x]; clip = (if v == NullCell: "" else: v); toClipboard(clip); say("Cellule copiée."))
@@ -1481,6 +1677,7 @@ proc key(k: Key) =
   if k.k == kF:
     case k.f
     of 1: (modal = mHelp; mTop = 0)
+    of 2: outils()
     of 3: search(true)
     of 5:
       if k.shift: (if dbg: dbgCmd("arreter") else: d().cancel)
@@ -1593,13 +1790,20 @@ proc main() =
     of "-d": db0 = arg()
     of "-Q": q = arg()
     of "-i": inp = arg()
+    of "-N", "-Nm": tlsMode = "exige"
+    of "-Ns": tlsMode = "strict"
+    of "-Nn": tlsMode = "non"
+    of "-C": tlsConfiance = true
+    of "--certificat": (tlsCertificat = arg(); if not fileExists(tlsCertificat): quit("Certificat introuvable : " & tlsCertificat, 2))
+    of "--openssl": dossierSsl = arg()
     of "--sources": src = arg()
     of "--licence", "--license": (echo Licence; quit 0)
     of "-h", "--help", "--aide":
-      echo "console [-S serveur,port] [-U utilisateur] [-P mot_de_passe] [-d base] [fichiers.sql…]\n        [-Q \"requête\" | -i fichier.sql]   exécute et affiche en texte\nLe mot de passe peut venir de la variable SQLNIM_MDP ; sinon il est demandé.\n        [--sources DOSSIER]   copie les sources du serveur joint\n        [--licence]   licence AGPL-3.0 et avis de non-affiliation à Microsoft"
+      echo "console [-S serveur,port] [-U utilisateur] [-P mot_de_passe] [-d base] [fichiers.sql…]\n        [-Q \"requête\" | -i fichier.sql]   exécute et affiche en texte\nLe mot de passe peut venir de la variable SQLNIM_MDP ; sinon il est demandé.\n        [-N]   connexion chiffrée exigée, certificat vérifié (-Ns : mode strict TDS 8, -Nn : jamais de chiffrement)\n        [-C]   avec -N : accepte le certificat sans le vérifier\n        [--certificat fichier.pem]   n'accepte que ce certificat\n        [--openssl DOSSIER]   où trouver OpenSSL\n        [--sources DOSSIER]   copie les sources du serveur joint\n        [--licence]   licence AGPL-3.0 et avis de non-affiliation à Microsoft"
       return
     else: (if a.startsWith("-"): quit("Option inconnue : " & a & " (--aide)", 2)); files.add a
     inc i
+  if tlsCertificat != "" and tlsMode == "auto": tlsMode = "exige"
   if pwd == "": pwd = readPasswordFromStdin("Mot de passe de " & user & " : ")
   if src != "":
     try:

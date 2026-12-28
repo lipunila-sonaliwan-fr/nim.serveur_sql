@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 ## JSON (chemins), XML (chemins simples), LIKE, recherche de mots.
-import std/[json, strutils, unicode, sets, tables, xmlparser, xmltree, streams, parsexml, strtabs]
-import valeurs
+import std/[json, math, strutils, unicode, sets, tables, algorithm, sequtils]
+import valeurs, inverse, racines
+export racines
 
 proc likeSimple(s, p: string): bool =
   ## textes et modèle ASCII, sans crochets : aucune allocation
@@ -14,9 +15,67 @@ proc likeSimple(s, p: string): bool =
     else: return false
   while pi < p.len and p[pi] == '%': inc pi
   pi == p.len
-proc likeMatch*(s, p: string, esc: Rune, hasEsc: bool): bool =
-  if not hasEsc and isAscii(s) and isAscii(p) and '[' notin p: return likeSimple(s, p)
-  let a = fold(s & "\1").toRunes[0 .. ^2]     # conserve les espaces finaux
+type LikeFixe* = ref object
+  ## modèle connu d'avance, fait de textes ASCII séparés par des « % » : cherché sans rien allouer
+  bouts: seq[string]
+  debut, fin: bool              ## le modèle commence, finit par un « % »
+proc likeFixe*(p: string): LikeFixe =
+  ## nil si le modèle est plus compliqué
+  if not isAscii(p) or p.len > 200: return nil
+  for c in p: (if c in {'[', '_'}: return nil)
+  result = LikeFixe(debut: p.len > 0 and p[0] == '%', fin: p.len > 0 and p[^1] == '%')
+  for x in p.split('%'): (if x.len > 0: result.bouts.add x.toLowerAscii)
+proc essai*(m: LikeFixe, s: string): int =
+  ## 1 : convient, 0 : non, -1 : à juger autrement (texte trop long ou pas en ASCII)
+  const Max = 512
+  let n = s.len
+  if n > Max: return -1
+  var b {.noinit.}: array[Max + 32, uint8]
+  var u = 0'u8
+  let p = cast[ptr UncheckedArray[uint8]](s.cstring)
+  {.push checks: off.}
+  for i in 0 ..< n:
+    let c = p[i]
+    u = u or c
+    b[i] = c + (uint8(c - 65'u8 < 26'u8) shl 5)
+  if u >= 128: return -1
+  if m.bouts.len == 0: return int(m.debut or n == 0)
+  var i = 0
+  let dernier = m.bouts.high
+  for k in 0 .. dernier:
+    let x {.cursor.} = m.bouts[k]
+    let l = x.len
+    if n - i < l: return 0
+    if k == 0 and not m.debut:
+      if not equalMem(addr b[0], x.cstring, l): return 0
+      i = l
+      if k == dernier and not m.fin: return int(i == n)
+      continue
+    if k == dernier and not m.fin: return int(equalMem(addr b[n - l], x.cstring, l))
+    let (c0, c1) = (x[0].uint8, x[l - 1].uint8)
+    var trouve = false
+    while i <= n - l:
+      # seize places d'un coup : la première et la dernière lettre conviennent-elles quelque part ?
+      let (q, q2) = (cast[ptr array[16, uint8]](addr b[i]), cast[ptr array[16, uint8]](addr b[i + l - 1]))
+      var v {.noinit.}: array[16, uint8]
+      for j in 0 .. 15: v[j] = (q[j] xor c0) or (q2[j] xor c1)
+      var z {.noinit.}: array[2, uint64]
+      copyMem(addr z[0], addr v[0], 16)
+      template nul(w: uint64): bool = ((w - 0x0101010101010101'u64) and not w and 0x8080808080808080'u64) != 0
+      if nul(z[0]) or nul(z[1]):
+        for j in 0 .. min(15, n - l - i):
+          if v[j] == 0 and equalMem(addr b[i + j], x.cstring, l): (trouve = true; i += j; break)
+        if trouve: break
+      i += 16
+    if not trouve: return 0
+    i += l
+  {.pop.}
+  1
+proc likeMatch*(s, p: string, esc: Rune, hasEsc: bool, c = 0'i16): bool =
+  let co = c
+  if (c and (CollCS or CollBin)) == 0 and not hasEsc and isAscii(s) and isAscii(p) and '[' notin p: return likeSimple(s, p)
+  var a = s.toRunes
+  for r in a.mitems: r = plier(r, co)
   let raw = p.toRunes
   type Pt = object
     k: char            # 'c' caractère, '_' , '%', '['
@@ -27,7 +86,7 @@ proc likeMatch*(s, p: string, esc: Rune, hasEsc: bool): bool =
   var i = 0
   while i < raw.len:
     let c = raw[i]
-    if hasEsc and c == esc and i + 1 < raw.len: inc i; pat.add Pt(k: 'c', r: raw[i].toLower)
+    if hasEsc and c == esc and i + 1 < raw.len: inc i; pat.add Pt(k: 'c', r: plier(raw[i], co))
     elif c == Rune('%'): pat.add Pt(k: '%')
     elif c == Rune('_'): pat.add Pt(k: '_')
     elif c == Rune('['):
@@ -36,11 +95,11 @@ proc likeMatch*(s, p: string, esc: Rune, hasEsc: bool): bool =
       if j < raw.len and raw[j] == Rune('^'): x.neg = true; inc j
       let st = j
       while j < raw.len and (raw[j] != Rune(']') or j == st):
-        if j + 2 < raw.len and raw[j+1] == Rune('-') and raw[j+2] != Rune(']'): x.rs.add (raw[j].toLower, raw[j+2].toLower); j += 3
-        else: x.rs.add (raw[j].toLower, raw[j].toLower); inc j
+        if j + 2 < raw.len and raw[j+1] == Rune('-') and raw[j+2] != Rune(']'): x.rs.add (plier(raw[j], co), plier(raw[j+2], co)); j += 3
+        else: x.rs.add (plier(raw[j], co), plier(raw[j], co)); inc j
       if j >= raw.len: return false
       pat.add x; i = j
-    else: pat.add Pt(k: 'c', r: c.toLower)
+    else: pat.add Pt(k: 'c', r: plier(c, co))
     inc i
   var (si, pi, star, mark) = (0, 0, -1, 0)
   proc one(x: Pt, r: Rune): bool =
@@ -49,7 +108,10 @@ proc likeMatch*(s, p: string, esc: Rune, hasEsc: bool): bool =
     of '_': true
     of '[':
       var ok = false
-      for (lo, hi) in x.rs: (if lo.int <= r.int and r.int <= hi.int: ok = true)
+      for (lo, hi) in x.rs:
+        # sensible à la casse, l'intervalle suit l'ordre de la collation : [A-Z] contient aussi « b » à « z »
+        if (co and CollCS) != 0 and lo != hi: (if cmpColl($lo, $r, co) <= 0 and cmpColl($r, $hi, co) <= 0: ok = true)
+        elif lo.int <= r.int and r.int <= hi.int: ok = true
       ok != x.neg
     else: false
   while si < a.len:
@@ -94,9 +156,36 @@ proc jget*(j: JsonNode, p: string): JsonNode =
     if i >= 0: result = (if result.kind == JArray and i < result.len: result[i] else: nil)
     else: result = (if result.kind == JObject and result.hasKey(k): result[k] else: nil)
   if result == nil and q.strict: raise err(13608, "Property cannot be found on the specified JSON path.")
+proc jtous*(j: JsonNode, p: string): seq[JsonNode] =
+  ## comme jget, avec [*] : tous les éléments d'un tableau
+  var l = @[j]
+  let ps = p.split("[*]")
+  for i, q in ps:
+    var m: seq[JsonNode]
+    for x in l:
+      let y = (if q == "" or q == "$": x else: jget(x, (if i == 0 or q[0] == '$': q else: "$" & q)))
+      if y == nil: continue
+      if i < ps.high: (if y.kind == JArray: m.add y.elems) else: m.add y
+    l = m
+  l
 proc jparse*(s: string): JsonNode =
   try: parseJson(s)
   except CatchableError: raise err(13609, "JSON text is not properly formatted. Unexpected character '" & (if s.strip.len > 0: s.strip[0..0] else: ".") & "' is found at position 0.")
+proc jserre*(s: string): string {.nimcall, gcsafe.} =
+  ## le document vérifié, sans ses blancs ; nombres et ordre des clés sont gardés tels quels
+  let j = (try: jparse(s) except SqlErr as e: raise e)
+  if j == nil: raise err(13609, "JSON text is not properly formatted.")
+  var dedans = false
+  var i = 0
+  while i < s.len:
+    if dedans:
+      result.add s[i]
+      if s[i] == '\\' and i + 1 < s.len: (inc i; result.add s[i])
+      elif s[i] == '"': dedans = false
+    elif s[i] notin Whitespace:
+      result.add s[i]
+      if s[i] == '"': dedans = true
+    inc i
 proc jstr*(s: string): string =
   for c in s:
     case c
@@ -153,131 +242,117 @@ proc xesc*(s: string): string =
     of '>': result.add "&gt;"
     of '\r': result.add "&#x0D;"
     else: result.add c
-proc xparse*(s: string): XmlNode =
-  ## racine artificielle : un fragment peut avoir plusieurs éléments
-  var t = s.strip
-  if t.startsWith("<?"): t = t[t.find("?>") + 2 .. ^1]
-  let noeud = t.startsWith("\x02")   # nœud issu de .nodes() : le contexte est l'élément lui-même
-  if noeud: t = t[1 .. ^1]
-  try:
-    result = parseXml(newStringStream("<_r_>" & t & "</_r_>"), {reportWhitespace})
-    if noeud and result.len > 0: result = result[0]
-  except CatchableError: raise err(9455, "XML parsing: line 1, character 1, illegal qualified name character")
-proc xtext*(n: XmlNode): string =
-  case n.kind
-  of xnText, xnCData, xnVerbatimText: result = n.text
-  of xnElement: (for c in n: result.add xtext(c))
-  else: discard
-type XRes* = object
-  n*: XmlNode
-  attr*: bool
-  s*: string
-proc xsel*(ctx: seq[XmlNode], path: string): seq[XRes] =
-  ## /a/b[2]/@c, //x, ., text(), prédicats [@a="x"], [b="x"], [n], sql:variable non géré
-  var p = path.strip
-  while p.startsWith("("):
-    let k = p.rfind(')')
-    let rest = p[k+1 .. ^1].strip
-    let inner = xsel(ctx, p[1 ..< k])
-    if rest.startsWith("["):
-      let i = parseInt(rest[1 ..< rest.find(']')])
-      return (if i <= inner.len and i > 0: @[inner[i-1]] else: @[])
-    return inner
-  var cur = ctx
-  var i = 0
-  if p == ".": (for n in cur: result.add XRes(n: n)); return
-  while i < p.len:
-    var deep = false
-    if p[i] == '/': inc i
-    if i < p.len and p[i] == '/': deep = true; inc i
-    var j = i
-    var d = 0
-    while j < p.len and (p[j] != '/' or d > 0):
-      if p[j] == '[': inc d
-      if p[j] == ']': dec d
-      inc j
-    let st = p[i ..< j]
-    i = j
-    if st == "" or st == ".": continue
-    let b = st.find('[')
-    var nm = (if b >= 0: st[0 ..< b] else: st).strip
-    if ':' in nm and not nm.startsWith("@"): nm = nm.split(':')[^1]
-    if nm.startsWith("@"):
-      for n in cur:
-        if n.kind == xnElement and n.attrs != nil:
-          for k, v in n.attrs: (if nm == "@*" or k == nm[1..^1]: result.add XRes(attr: true, s: v))
-      return
-    if nm == "text()":
-      for n in cur:
-        for c in n: (if c.kind in {xnText, xnCData}: result.add XRes(attr: true, s: c.text))
-      return
-    var nx: seq[XmlNode]
-    proc walk(n: XmlNode, all: bool, acc: var seq[XmlNode]) =
-      for c in n:
-        if c.kind == xnElement:
-          if nm == "*" or c.tag == nm or c.tag.split(':')[^1] == nm: acc.add c
-          if all: walk(c, all, acc)
-    for n in cur:
-      var g: seq[XmlNode]
-      walk(n, deep, g)
-      if b >= 0:
-        for pr in st[b+1 .. ^1].split('['):
-          let q = pr.strip(chars = {']', ' '})
-          if q.len > 0 and q.allCharsInSet(Digits): (let k = parseInt(q); g = (if k <= g.len: @[g[k-1]] else: @[]))
-          else:
-            let eq = q.split('=', 1)
-            var f: seq[XmlNode]
-            for x in g:
-              let r = xsel(@[x], eq[0].strip)
-              if eq.len == 1: (if r.len > 0: f.add x)
-              else:
-                let w = eq[1].strip.strip(chars = {'"', '\''})
-                for y in r: (if (if y.attr: y.s else: xtext(y.n)) == w: (f.add x; break))
-            g = f
-      nx.add g
-    cur = nx
-  for n in cur: result.add XRes(n: n)
-proc xmlOut*(n: XmlNode): string =
-  case n.kind
-  of xnElement:
-    result = "<" & n.tag
-    if n.attrs != nil: (for k, v in n.attrs: result.add " " & k & "=\"" & xesc(v).replace("\"", "&quot;") & "\"")
-    if n.len == 0: result.add "/>"
-    else:
-      result.add ">"
-      for c in n: result.add xmlOut(c)
-      result.add "</" & n.tag & ">"
-  of xnText, xnCData: result = xesc(n.text)
-  else: discard
-
 # ---------------------------------------------------------------- texte intégral
 proc words*(s: string): seq[string] =
-  var w = ""
-  for r in runes(fold(s)):
-    if r.isAlpha or (r.int < 128 and chr(r.int) in Digits + {'_'}): w.add $r
-    elif w != "": result.add w; w = ""
-  if w != "": result.add w
-proc ftMatch*(texts: seq[string], q: string, free: bool): bool =
-  var all: seq[seq[string]]
-  for t in texts: all.add words(t)
-  proc phrase(p: string): bool =
-    var x = p.strip.strip(chars = {'"'})
-    let pre = x.endsWith("*")
-    let ws = words(x)
-    if ws.len == 0: return false
-    for a in all:
-      for i in 0 .. a.len - ws.len:
-        var ok = true
-        for k in 0 ..< ws.len:
-          if a[i+k] != ws[k] and not (pre and k == ws.high and a[i+k].startsWith(ws[k])): ok = false; break
-        if ok: return true
-  if free:
-    for w in words(q):
-      if w.len > 2 and phrase(w): return true
-      if w.len > 4:
-        for a in all: (for x in a: (if x.startsWith(w[0 .. ^2]) or w.startsWith(x) and x.len > 3: return true))
-    return false
-  # grammaire : or / and / and not / parenthèses / "..." / near
+  for m in mots(s): result.add m
+type
+  FtK = enum fMot, fEt, fOu, fNon, fPres, fPoids
+  FtF* = ref object           ## condition de recherche analysée
+    k: FtK
+    mots: seq[string]         ## mot, ou mots d'une phrase
+    pre: bool                 ## le dernier est un préfixe
+    rac: seq[tuple[l: Langue, m: seq[string]]]      ## toutes les formes : racine de chaque mot, par langue
+    a: seq[FtF]
+    dist: int                 ## NEAR : mots permis entre le premier et le dernier ; -1 : sans limite
+    ordre: bool
+    poids: float
+    docs*: int                ## lignes contenant ce terme
+    n: int                    ## son rang parmi les termes
+  FtDoc* = seq[seq[string]]   ## mots de chaque colonne
+proc ftFeuilles*(f: FtF): seq[FtF] =
+  var l: seq[FtF]
+  proc go(f: FtF) = (if f.k == fMot: (f.n = l.len; l.add f) else: (for x in f.a: go(x)))
+  go(f)
+  l
+proc rangDe*(f: FtF): int = f.n
+proc vide*(f: FtF): bool = f.mots.len == 0
+type Possibles* = tuple[tous: bool, l: seq[int32]]          ## lignes où la condition peut être vraie ; tous : l'index n'aide pas
+proc reunion(a, b: seq[int32]): seq[int32] = (result = a & b; result.sort; result = result.deduplicate(isSorted = true))
+proc lignesDe(f: FtF, mot: proc(m: seq[string], pre: bool): seq[int32]): seq[int32] =
+  if f.mots.len == 0: return
+  if f.rac.len == 0: return mot(f.mots, f.pre)
+  # « \1 », langue, racine : l'index y répond par tous les mots de cette racine
+  for r in f.rac: result = reunion(result, mot(r.m.mapIt("\1" & $r.l & it), false))
+proc ftPossibles*(f: FtF, mot: proc(m: seq[string], pre: bool): seq[int32]): Possibles =
+  case f.k
+  of fMot: (false, f.lignesDe(mot))
+  of fNon: (true, @[])
+  of fEt, fPres:
+    var r: Possibles = (true, @[])
+    for x in f.a:
+      let q = ftPossibles(x, mot)
+      if q.tous: continue
+      if r.tous: r = q
+      else: (let h = q.l.toHashSet; r.l = r.l.filterIt(it in h))
+    r
+  of fOu, fPoids:
+    var r: Possibles
+    for x in f.a:
+      let q = ftPossibles(x, mot)
+      if q.tous: return q
+      r.l = reunion(r.l, q.l)
+    r
+proc ftDesTermes*(l: seq[FtF], mot: proc(m: seq[string], pre: bool): seq[int32]): seq[int32] =
+  ## lignes qui contiennent l'un des termes
+  for f in l: (if f.mots.len > 0: result = reunion(result, f.lignesDe(mot)))
+proc ftPositions(t: FtF, d: FtDoc): seq[int] =
+  ## où se trouve le terme ; les colonnes sont éloignées les unes des autres
+  if t.mots.len == 0: return
+  for c, a in d:
+    for i in 0 .. a.len - t.mots.len:
+      var ok = true
+      if t.rac.len > 0:
+        ok = t.rac.anyIt(block:
+          var oui = true
+          for k in 0 ..< it.m.len: (if racine(a[i + k], it.l) != it.m[k]: (oui = false; break))
+          oui)
+        if ok: result.add c * 100_000_000 + i
+        continue
+      for k in 0 ..< t.mots.len:
+        if a[i + k] != t.mots[k] and not (t.pre and k == t.mots.high and a[i + k].startsWith(t.mots[k])): (ok = false; break)
+      if ok: result.add c * 100_000_000 + i
+proc ftVrai*(f: FtF, d: FtDoc, pos: var seq[seq[int]]): bool =
+  ## la ligne répond-elle ? pos reçoit les positions de chaque terme
+  case f.k
+  of fMot:
+    if pos.len <= f.n: pos.setLen f.n + 1
+    pos[f.n] = ftPositions(f, d)
+    result = pos[f.n].len > 0
+  of fEt: (result = true; (for x in f.a: (if not ftVrai(x, d, pos): result = false)))
+  of fOu, fPoids: (for x in f.a: (if ftVrai(x, d, pos): result = true))
+  of fNon: result = not ftVrai(f.a[0], d, pos)
+  of fPres:
+    for x in f.a: (if not ftVrai(x, d, pos): return false)
+    # le choix de positions le plus serré : on part de chaque position du premier terme
+    proc essai(k, mn, mx, prec: int, pos: seq[seq[int]]): bool =
+      if k == f.a.len: return true
+      for p in pos[f.a[k].n]:
+        if f.ordre and p <= prec: continue
+        let (a, b) = (min(mn, p), max(mx, p + f.a[k].mots.len - 1))
+        if b div 100_000_000 != a div 100_000_000: continue
+        var utiles = 0
+        for q in 0 .. k: utiles += f.a[q].mots.len
+        if f.dist >= 0 and b - a + 1 - utiles > f.dist: continue
+        if essai(k + 1, a, b, p, pos): return true
+    for p in pos[f.a[0].n]: (if essai(1, p, p + f.a[0].mots.len - 1, p, pos): return true)
+const DeuxLangues* = @[lgFr, lgEn]
+proc formes(t: FtF, lg: seq[Langue]): FtF =
+  ## le terme, sous toutes ses formes
+  result = t
+  if t.pre: return
+  for l in lg: t.rac.add (l, t.mots.mapIt(racine(it, l)))
+proc ftLire*(q: string, libre: bool, lg = DeuxLangues): FtF =
+  ## lg : langues dont les règles donnent les formes d'un mot ; aucune : le mot exact
+  if libre:
+    # FREETEXT : un mot suffit, sous ses formes voisines
+    result = FtF(k: fOu)
+    let l = words(q)
+    # les mots vides ne comptent que s'il n'y a qu'eux
+    var pleins: seq[string]
+    for w in l: (if w.len > 1 and not lg.anyIt(motVide(w, it)): pleins.add w)
+    for w in (if pleins.len > 0: pleins else: l): result.a.add formes(FtF(k: fMot, mots: @[w]), lg)
+    return
+  # or / and / and not / parenthèses / "…" / near / formsof / isabout
   var tk: seq[string]
   var i = 0
   while i < q.len:
@@ -288,28 +363,116 @@ proc ftMatch*(texts: seq[string], q: string, free: bool): bool =
     elif q[i] in {'(', ')', '&', '|', ',', '~'}: tk.add $q[i]; inc i
     else:
       let st = i
-      while i < q.len and q[i] notin Whitespace + {'(', ')', '"', '&', '|', ','}: inc i
+      while i < q.len and q[i] notin Whitespace + {'(', ')', '"', '&', '|', ',', '~'}: inc i
       tk.add q[st ..< i]
   var p = 0
-  proc orE(): bool
-  proc atom(): bool =
-    if p >= tk.len: raise err(7630, "Syntax error near the end of the full-text search condition '" & q & "'.", 15)
-    if tk[p].toUpperAscii == "NOT": inc p; return not atom()
-    if tk[p] == "(": inc p; result = orE(); inc p; return
-    if tk[p].toUpperAscii == "FORMSOF":
+  proc faux() = raise err(7630, "Syntax error near '" & (if p < tk.len: tk[p] else: "<end>") & "' in the full-text search condition '" & q & "'.", 15)
+  proc est(x: string): bool = p < tk.len and tk[p].toUpperAscii == x
+  proc pris(x: string): bool = (result = est(x); (if result: inc p))
+  proc terme(): FtF =
+    if p >= tk.len or tk[p] in ["(", ")", ",", "&", "|", "~"]: faux()
+    let x = tk[p].strip(chars = {'"'})
+    inc p
+    FtF(k: fMot, mots: words(x), pre: tk[p - 1].startsWith("\"") and x.strip.endsWith("*"))
+  proc orE(): FtF
+  proc simple(): FtF =
+    if pris("("): (result = orE(); (if not pris(")"): faux()); return)
+    if est("FORMSOF") and p + 1 < tk.len and tk[p + 1] == "(":
       p += 2
-      while p < tk.len and tk[p] != ")":
-        if tk[p] != "," and tk[p].toUpperAscii notin ["INFLECTIONAL", "THESAURUS"]:
-          let w = tk[p].strip(chars = {'"'})
-          if phrase((if w.len > 4: w[0 .. ^2] else: w) & "*"): result = true
-        inc p
-      inc p; return
-    result = phrase(tk[p]); inc p
-    while p < tk.len and tk[p].toUpperAscii in ["NEAR", "~"]: inc p; result = atom() and result
-  proc andE(): bool =
-    result = atom()
-    while p < tk.len and tk[p].toUpperAscii in ["AND", "&"]: inc p; (let r = atom(); result = result and r)
-  proc orE(): bool =
+      result = FtF(k: fOu)
+      let toutes = pris("INFLECTIONAL")
+      if not (toutes or pris("THESAURUS")): faux()
+      while pris(","):
+        let t = terme()
+        result.a.add (if toutes: formes(t, lg) else: t)          # aucun thésaurus n'est fourni : le mot seul
+      if not pris(")") or result.a.len == 0: faux()
+      return
+    if est("ISABOUT") and p + 1 < tk.len and tk[p + 1] == "(":
+      p += 2
+      result = FtF(k: fPoids)
+      while true:
+        let t = (if est("FORMSOF"): simple() else: terme())
+        t.poids = 1.0
+        if pris("WEIGHT"):
+          if not pris("(") or p >= tk.len: faux()
+          t.poids = (try: clamp(parseFloat(tk[p]), 0.0, 1.0) except ValueError: (faux(); 0.0))
+          inc p
+          if not pris(")"): faux()
+        result.a.add t
+        if not pris(","): break
+      if not pris(")"): faux()
+      return
+    if est("NEAR") and p + 1 < tk.len and tk[p + 1] == "(":
+      p += 2
+      result = FtF(k: fPres, dist: -1)
+      let groupe = pris("(")
+      while true:
+        result.a.add terme()
+        if not pris(","): break
+        if not groupe and p < tk.len and tk[p].toUpperAscii == "MAX": break
+      if groupe:
+        if not pris(")"): faux()
+        if pris(","):
+          if not pris("MAX"): (result.dist = (try: parseInt(tk[p]) except CatchableError: (faux(); 0)); inc p)
+          if pris(","): (result.ordre = est("TRUE"); (if not (pris("TRUE") or pris("FALSE")): faux()))
+      if not pris(")") or result.a.len < 2: faux()
+      return
+    terme()
+  proc presE(): FtF =
+    result = simple()
+    if est("NEAR") or est("~"):
+      result = FtF(k: fPres, dist: 50, a: @[result])
+      while pris("NEAR") or pris("~"): (let t = simple(); (if t.k != fMot: faux()); result.a.add t)
+      if result.a[0].k != fMot: faux()
+  proc andE(): FtF =
+    result = presE()
+    while pris("AND") or pris("&"):
+      let non = pris("NOT") or pris("!")
+      let r = presE()
+      result = FtF(k: fEt, a: @[result, (if non: FtF(k: fNon, a: @[r]) else: r)])
+  proc orE(): FtF =
     result = andE()
-    while p < tk.len and tk[p].toUpperAscii in ["OR", "|"]: inc p; (let r = andE(); result = result or r)
-  orE()
+    while pris("OR") or pris("|"): result = FtF(k: fOu, a: @[result, andE()])
+  if tk.len == 0: raise err(7645, "Null or empty full-text predicate.", 15)
+  if est("NOT"): faux()
+  result = orE()
+  if p < tk.len: faux()
+proc ftDoc*(textes: seq[string]): FtDoc = (for t in textes: result.add words(t))
+var ftDernier {.threadvar.}: tuple[q: string, libre: bool, lg: seq[Langue], f: FtF]
+proc ftMatch*(texts: seq[string], q: string, free: bool, lg = DeuxLangues): bool =
+  if ftDernier.f == nil or ftDernier.q != q or ftDernier.libre != free or ftDernier.lg != lg: (let f = ftLire(q, free, lg); discard ftFeuilles(f); ftDernier = (q, free, lg, f))
+  var pos: seq[seq[int]]
+  ftVrai(ftDernier.f, ftDoc(texts), pos)
+proc ftOccurrences(m: int): float =
+  ## nombre de mots du texte, arrondi comme le fait SQL Server
+  for x in [16, 32, 128, 256, 512, 1024, 2048, 4096]: (if m <= x: return x.float)
+  float(m)
+proc ftRang*(f: FtF, pos: seq[seq[int]], d: FtDoc, lignes: int, moyenne: float, libre: bool): int =
+  ## pertinence de 0 à 1000, selon les formules que Microsoft publie
+  var mots = 0
+  for x in d: mots += x.len
+  if libre:                  # Okapi BM25
+    var r = 0.0
+    let k = 1.2 * (0.25 + 0.75 * mots.float / max(moyenne, 1.0))
+    for t in f.a:
+      let tf = (if t.n < pos.len: pos[t.n].len.float else: 0.0)
+      if tf == 0: continue
+      let w = max(0.05, log10((lignes.float - t.docs.float + 0.5) / (t.docs.float + 0.5) + 1.0))
+      r += w * (2.2 * tf / (k + tf))
+    return clamp(int(r * 100), 1, 1000)
+  let mx = ftOccurrences(mots)
+  # 16 fois la formule : l'arrondi à l'entier garderait sinon trop peu de degrés dans une petite table
+  proc un(t: FtF): float = (if t.n >= pos.len: 0.0 else: min(1000.0, pos[t.n].len.float * 16 * log2((2 + lignes).float / max(1, t.docs).float) / mx * 16))
+  proc go(f: FtF): float =
+    case f.k
+    of fMot: result = un(f)
+    of fEt, fPres:
+      result = 1000
+      for x in f.a: (if x.k != fNon: result = min(result, go(x)))
+    of fOu: (for x in f.a: result = max(result, go(x)))
+    of fNon: result = 0
+    of fPoids:
+      var s, c, w = 0.0
+      for x in f.a: (let r = go(x) / 1000; s += r * x.poids; c += r * r; w += x.poids * x.poids)
+      result = (if c + w - s <= 0: 0.0 else: 1000 * s / (c + w - s))
+  clamp(int(go(f)), 1, 1000)

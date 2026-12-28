@@ -54,6 +54,51 @@ chk('fin du débogage',c.attend('Terminé en'),c);c.tape('\x1b1',.3);chk('résul
 # annulation
 c.tape(F['ECHAP'],.3);c.tape('\x01');c.tape("waitfor delay '00:00:30'");c.tape(F['F5'],.6);t=time.time();c.tape(F['ECHAP'],.3);chk('annulation par Échap',c.attend('annulée',5) or c.attend('Terminé',3),c)
 c.tape('\x01');c.tape("select 1/0");c.tape(F['F5'],.6);chk('erreur dans Messages',c.attend('Divide by zero'),c)
+# explorateur : objets nouveaux, menus, F2
+k.execute("create table dbo.Livre(id int primary key, titre nvarchar(80), texte nvarchar(max)); insert Livre values(1,N'Le chat noir',N'un chat et un chien'),(2,N'Le jardin',N'un arbre')")
+k.execute("create lucene index lxl on dbo.Livre(id,titre,texte)");k.execute("create synonym dbo.Ouvrage for dbo.Livre")
+k.execute("create xml schema collection dbo.Bon as N'<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"><xs:element name=\"bon\"><xs:complexType><xs:attribute name=\"n\" type=\"xs:int\"/></xs:complexType></xs:element></xs:schema>'")
+k.execute("create trigger garde on database for drop_table as print 'non'")
+def ligne(t): return next((i for i,x in enumerate(c.scr.display) if x[:32].strip(' ▸▾').startswith(t)),-1)
+def expl():
+    if '127.0.0.1,'+P not in c.scr.display[1][:32]: c.tape(F['F8'],.3)
+    c.tape('\x1b[<0;25;2M',.2)
+    if '▾' not in c.scr.display[1][:4]: c.tape(F['DROITE'],.3)
+def va(t):
+    """curseur de l'explorateur sur un nœud"""
+    expl();c.tape('\x1b[H',.2)
+    for _ in range(80):
+        y=ligne(t)
+        if y>=0: c.tape(f'\x1b[<0;25;{y+1}M',.3);return True
+        c.tape(F['BAS']*3,.1)
+    return False
+expl();c.tape('\x1b[H'+F['F5'],.6);va('CON');c.tape(F['F5'],.6)
+chk('dossiers de la base',all(ligne(x)>=0 for x in('Synonymes','Schémas XML','Index Lucene','Déclencheurs de la base','Utilisateurs')),c)
+for d_,o in (('Index Lucene','lxl'),('Schémas XML','dbo.Bon'),('Synonymes','Ouvrage'),('Déclencheurs de la base','garde')):
+    va(d_);c.tape(F['DROITE'],.6);chk(d_+' : '+o,c.attend(o,3),c)
+va('lxl');c.tape(' ',.4);chk('menu d\'un index Lucene','Chercher' in c.ecran(),c);c.tape('\r',.3);c.tape('titre:chat -oiseau\r',1.2);chk('recherche Lucene lancée','Le chat noir' in c.ecran() and '1 ligne(s)' in c.ecran() and 'score' in c.ecran(),c);image(c,'/tmp/e_luc.png')
+va('dbo.Bon');c.tape(' ',.4);c.tape('\r',.8);chk('schéma mis en forme',any(x[32:].strip().endswith('<xs:complexType>') for x in c.scr.display),c)
+va('garde');c.tape(' ',.4);c.tape('\r',.8);chk('définition du déclencheur','create trigger garde on database' in c.ecran(),c)
+va('Tables');c.tape(F['F5'],.6);va('dbo.Livre');c.tape(' ',.4);e=c.ecran();chk('menu d\'une table : imports et index',all(x in e for x in('Importer un CSV','natif de bcp','fichier de format','index Lucene','plein texte','IDENTITY')),c)
+n=[i for i,x in enumerate([l for l in c.scr.display if '  ' in l]) if 'Créer un index Lucene' in x]
+for _ in range(20):
+    c.tape(F['BAS'],.03)
+    if c.scr.buffer[[i for i,x in enumerate(c.scr.display) if 'Créer un index Lucene' in x][0]][c.w//2-4].bg.lower()=='2c4a63': break
+c.tape('\r',.6);chk('modèle Lucene rempli avec la clé et les textes','[id], [titre], [texte]' in c.ecran().replace('\n',' '),c)
+k.execute("create login bloque with password='Mot-2-passe', check_policy=on")
+for _ in range(6):
+    try: pytds.connect('127.0.0.1','master','bloque','faux',port=int(P),login_timeout=3)
+    except Exception: pass
+va('Comptes');c.tape(F['F5'],.6);c.tape(F['DROITE'],.5);y=[x for x in c.scr.display if 'bloque' in x[:32]];chk('compte bloqué signalé',c.attend('BLOQUÉ',2),c)
+va('bloque');c.tape(' ',.4);c.tape('\r',.3);c.tape('\r',.8);k.execute("select loginproperty('bloque','IsLocked')");chk('compte débloqué',k.fetchall()[0][0]==0,c)
+c.tape(F['ECHAP'],.3);c.tape('\x1bOQ',.4);chk('F2 : outils',all(x in c.ecran() for x in('Surveiller','Entretenir','Modèles')),c);c.tape('\r',.4);chk('surveiller','Sessions et verrous' in c.ecran(),c)
+c.tape(F['BAS']*5+'\r',1);chk('index Lucene surveillés','a_relire' in c.ecran() and 'lxl' in c.ecran(),c)
+c.tape('\x1bOQ',.3);c.tape(F['BAS']*2+'\r',.3);c.tape(F['BAS']+'\r',.5);chk('modèle de fichier de format','SQLCHAR' in c.ecran() and '14.0' in c.ecran(),c)
+c.tape('\x0e',.3);c.tape("select * from lucene(lx",.2);c.tape('\0',.5);chk('index Lucene proposé à la saisie','index Lucene' in c.ecran(),c);c.tape(F['ECHAP'],.2)
+k.execute("exec msdb.dbo.sp_add_job N'Ronde'; exec msdb.dbo.sp_add_jobstep @job_name=N'Ronde',@step_name=N'e',@command=N'print 1'; exec msdb.dbo.sp_add_jobserver @job_name=N'Ronde'")
+va("Travaux de l'Agent");c.tape(F['F5'],.6);c.tape(F['DROITE'],.8);chk('travail de l’Agent','Ronde' in c.ecran() and 'jamais lancé' in c.ecran(),c)
+va('Ronde');c.tape(' ',.4);chk('menu d’un travail',all(x in c.ecran() for x in('Lancer maintenant','Historique','Suspendre')),c);c.tape('\r',1.5);k.execute("select count(*) from msdb.dbo.sysjobhistory");chk('travail lancé depuis la console',k.fetchall()[0][0]==2,c)
+k.execute("disable trigger garde on database");k.execute("drop login bloque")
 # petite fenêtre
 fcntl.ioctl(c.fd,termios.TIOCSWINSZ,struct.pack('HHHH',20,70,0,0));c.scr.resize(20,70);c.lire(1);chk('fenêtre réduite','Lig' in c.scr.display[19],c)
 c.tape('\x11',.4);c.tape(F['BAS']);c.tape('\r',2)

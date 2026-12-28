@@ -81,11 +81,16 @@ proc fracRoot(p: int, cube: bool): uint64 =
     if hi >= p.uint64: lo[bit div 32] = lo[bit div 32] and not (1'u32 shl (bit mod 32))
   (lo[1].uint64 shl 32) or lo[0].uint64
 let pr80 = primes(80)
+var
+  h256: array[8, uint32]        # constantes, calculées une fois au démarrage
+  k256: array[64, uint32]
+  h512: array[8, uint64]
+  k512: array[80, uint64]
+for i in 0..79: k512[i] = fracRoot(pr80[i], true)
+for i in 0..63: k256[i] = uint32(k512[i] shr 32)
+for i in 0..7: (h512[i] = fracRoot(pr80[i], false); h256[i] = uint32(h512[i] shr 32))
 proc sha256*(s: string): string =
-  var h: array[8, uint32]
-  var k: array[64, uint32]
-  for i in 0..7: h[i] = uint32(fracRoot(pr80[i], false) shr 32)
-  for i in 0..63: k[i] = uint32(fracRoot(pr80[i], true) shr 32)
+  var h = h256
   let m = pad(s, 64, 8, true)
   for b in 0 ..< m.len div 64:
     var w: array[64, uint32]
@@ -93,29 +98,52 @@ proc sha256*(s: string): string =
     for i in 16..63: w[i] = w[i-16] + (rr(w[i-15], 7) xor rr(w[i-15], 18) xor (w[i-15] shr 3)) + w[i-7] + (rr(w[i-2], 17) xor rr(w[i-2], 19) xor (w[i-2] shr 10))
     var v = h
     for i in 0..63:
-      let t1 = v[7] + (rr(v[4], 6) xor rr(v[4], 11) xor rr(v[4], 25)) + ((v[4] and v[5]) xor ((not v[4]) and v[6])) + k[i] + w[i]
+      let t1 = v[7] + (rr(v[4], 6) xor rr(v[4], 11) xor rr(v[4], 25)) + ((v[4] and v[5]) xor ((not v[4]) and v[6])) + k256[i] + w[i]
       let t2 = (rr(v[0], 2) xor rr(v[0], 13) xor rr(v[0], 22)) + ((v[0] and v[1]) xor (v[0] and v[2]) xor (v[1] and v[2]))
       let (nA, nE) = (t1 + t2, v[3] + t1)
       for q in countdown(7, 1): v[q] = v[q-1]
       v[0] = nA; v[4] = nE
     for i in 0..7: h[i] += v[i]
   for x in h: result.add be(x, 4)
+type Bloc512 = array[16, uint64]
+{.push checks: off.}
+proc comprime(h: var array[8, uint64], m: Bloc512) =
+  ## un bloc de 128 octets
+  var w: array[80, uint64]
+  for i in 0..15: w[i] = m[i]
+  for i in 16..79: w[i] = w[i-16] + (rr(w[i-15], 1) xor rr(w[i-15], 8) xor (w[i-15] shr 7)) + w[i-7] + (rr(w[i-2], 19) xor rr(w[i-2], 61) xor (w[i-2] shr 6))
+  var (a, b, c, d, e, f, g, x) = (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7])
+  for i in 0..79:
+    let t1 = x + (rr(e, 14) xor rr(e, 18) xor rr(e, 41)) + ((e and f) xor ((not e) and g)) + k512[i] + w[i]
+    let t2 = (rr(a, 28) xor rr(a, 34) xor rr(a, 39)) + ((a and b) xor (a and c) xor (b and c))
+    x = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2
+  h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += x
+{.pop.}
+proc bloc(m: string, a: int): Bloc512 = (for i in 0..15: (for q in 0..7: result[i] = (result[i] shl 8) or m[a + i*8 + q].uint64))
 proc sha512*(s: string): string =
-  var h: array[8, uint64]
-  var k: array[80, uint64]
-  for i in 0..7: h[i] = fracRoot(pr80[i], false)
-  for i in 0..79: k[i] = fracRoot(pr80[i], true)
+  var h = h512
   let m = pad(s, 128, 16, true)
-  for b in 0 ..< m.len div 128:
-    var w: array[80, uint64]
-    for i in 0..15: (for q in 0..7: w[i] = (w[i] shl 8) or m[b*128 + i*8 + q].uint64)
-    for i in 16..79: w[i] = w[i-16] + (rr(w[i-15], 1) xor rr(w[i-15], 8) xor (w[i-15] shr 7)) + w[i-7] + (rr(w[i-2], 19) xor rr(w[i-2], 61) xor (w[i-2] shr 6))
-    var v = h
-    for i in 0..79:
-      let t1 = v[7] + (rr(v[4], 14) xor rr(v[4], 18) xor rr(v[4], 41)) + ((v[4] and v[5]) xor ((not v[4]) and v[6])) + k[i] + w[i]
-      let t2 = (rr(v[0], 28) xor rr(v[0], 34) xor rr(v[0], 39)) + ((v[0] and v[1]) xor (v[0] and v[2]) xor (v[1] and v[2]))
-      let (nA, nE) = (t1 + t2, v[3] + t1)
-      for q in countdown(7, 1): v[q] = v[q-1]
-      v[0] = nA; v[4] = nE
-    for i in 0..7: h[i] += v[i]
+  for b in 0 ..< m.len div 128: h.comprime(bloc(m, b * 128))
   for x in h: result.add be(x, 8)
+proc pbkdf2*(mdp, sel: string, n: int): string =
+  ## PBKDF2-HMAC-SHA-512 (RFC 8018), un bloc de 64 octets
+  var k = (if mdp.len > 128: sha512(mdp) else: mdp)
+  while k.len < 128: k.add '\0'
+  var (a, b) = (k, k)
+  for i in 0..127: (a[i] = chr(k[i].ord xor 0x36); b[i] = chr(k[i].ord xor 0x5c))
+  var (ha, hb) = (h512, h512)               # états après la clé : ils servent à chaque tour
+  ha.comprime(bloc(a, 0)); hb.comprime(bloc(b, 0))
+  proc suite(h0: array[8, uint64], d: array[8, uint64]): array[8, uint64] =
+    var m: Bloc512
+    for i in 0..7: m[i] = d[i]
+    m[8] = 1'u64 shl 63; m[15] = 192 * 8
+    result = h0
+    result.comprime(m)
+  let premier = sha512(b & sha512(a & sel & "\0\0\0\1"))
+  var u: array[8, uint64]
+  for i in 0..7: (for q in 0..7: u[i] = (u[i] shl 8) or premier[i*8 + q].uint64)
+  var t = u
+  for _ in 2 .. n:
+    u = suite(hb, suite(ha, u))
+    for i in 0..7: t[i] = t[i] xor u[i]
+  for x in t: result.add be(x, 8)
