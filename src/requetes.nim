@@ -45,7 +45,7 @@ proc sortiesDe(cols: seq[RCol]): seq[string] =
   for i, c in cols:
     if c.hidden: continue
     if c.tbl != nil: result.add [c.tbl.baseDe, c.tbl.schema, c.tbl.name, c.alias, c.name].join("\2")
-    elif c.name.startsWith("\3") or c.name == "": result.add "Expr" & $(1001 + i)
+    elif c.name.startsWith("\3") or c.name.startsWith("\4") or c.name == "": result.add "Expr" & $(1001 + i)
     else: result.add c.name
 proc relier(n: StatNode, r: Rel, ent: varargs[Rel]) =
   ## l'opérateur n produit r à partir de ent
@@ -845,6 +845,11 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
   let lec = s.lecture(t, un.hints, un.rid and not un.ridLu)
   let res = result
   s.stat("scan" & un.src.alias, "Parcours", t.fullName & (if un.src.alias != "" and not ciEq(un.src.alias, t.name): " AS " & un.src.alias else: "")):
+    when defined(verif):
+      if mode == mPartage and s.dry == 0 and not t.prive and not t.acces.tient(false):
+        let i = s.instr
+        stderr.writeLine "LUE SANS LA TENIR ", t.fullName, " ", (if i != nil: i.src[][i.pos ..< min(i.fin, i.src[].len)] else: "")
+        quit 9
     # égalités colonne = expression indépendante de la table
     var eqc: seq[tuple[c: int, f: CE, e: Expr]]
     var lo, hi: tuple[c: int, f: Fn, strict: bool] = (-1, nil, false)
@@ -937,6 +942,19 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
       if pi.len > 0:
         chercher()
         relire = chercher
+    if parInv and s.reperes.t == t:
+      # lignes repérées sans tenir la table : y joindre celles que d'autres ont changées depuis, ou qu'ils changent en ce moment
+      let base = trouvees
+      let p0 = s.reperes.p
+      proc completer() =
+        if t.perdu or t.mass != nil or t.noImg notin [0, s.id]: (parInv = false; return)
+        trouvees = base
+        for i in p0 ..< t.journal.len: trouvees.add t.journal[i]
+        for r in t.chg.keys: trouvees.add r
+        if trouvees.len > base.len: (trouvees.sort; trouvees = trouvees.deduplicate(isSorted = true))
+        verInv = t.ver
+      completer()
+      relire = completer
     if parInv: ix = nil
     # TOP … ORDER BY, MIN, MAX : un index déjà trié rend les premières lignes sans tout lire
     var lim = (if parInv: 0 else: un.lim)
@@ -1111,12 +1129,14 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
         defer: atomicDec(pool.used, octets)       # les morceaux comptent dans le cache tant qu'ils ne sont pas réunis
         let dop = (if z != nil and z.serie: 1 else: max(1, s.degre(total)))
         let pas = if rangs == nil: SegRows else: 1024
+        let deb = (if rangs == nil: s.tranche.a else: 0)
         var sorties = newSeq[Rows](if z == nil: nbMorceaux(dop, total, pas) else: 0)
         var vms = newSeq[VM](dop)
         let (ps, pv) = (addr sorties, addr vms)
         var lues = 0
         let pl = addr lues
-        proc travail(w: Ouvrier, m, a, b: int) =
+        proc travail(w: Ouvrier, m, a0, b0: int) =
+          let (a, b) = (a0 + deb, b0 + deb)
           if pv[][w.k] == nil: pv[][w.k] = newVM(prog, w.c, un)
           let vm {.cursor.} = pv[][w.k]
           var o: Rows
@@ -1153,15 +1173,17 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
                   if un.rid: x.add iv(r)
                   o.add move x
           finally: vm.quitter
-          if enCols:
+          if z != nil: z.finMorceau(w, m)
+          elif enCols:
             pre[][m] = rc
             if rc != nil:
               let o = rc.n * 12 * (regs.len + 1)
               atomicInc(pool.used, o)
               if not placeVecs(atomicInc(poc[], o)): abandonner()
-          elif z == nil: ps[][m] = o
+          else: ps[][m] = o
           atomicInc pl[], lu
         if z != nil:
+          z.suite = z.filable and z.passes == 1
           if not z.executer(dop, proc(): int = (pl[] = 0; s.repartirLignes(c, dop, total, travail, pas))): return false
           read = lues; kept = z.lignes
           if n != nil and z.par > 1: n.par = max(n.par, z.par)
@@ -1271,9 +1293,11 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
           var cl = false
           for x in t.ixs: (if x.column: (cs = true; atomicInc x.scans)); (if x.clustered: (cl = true; atomicInc x.scans))
           acc = (if cs: "Columnstore Index Scan" elif cl: "Clustered Index Scan" else: "Table Scan")
-          if not aPlusieurs(t.alive.len, nil):
+          let (t0, t1) = (if s.tranche.b > 0: (s.tranche.a, min(s.tranche.b, t.alive.len)) else: (0, t.alive.len))
+          if s.tranche.b > 0: s.tranche.vue = true
+          if not aPlusieurs(t1 - t0, nil):
            c.cur[level] = addr row
-           for r in 0 ..< t.alive.len:
+           for r in t0 ..< t1:
             if not t.alive[r]: continue
             visit(r)
             if lim > 0 and kept >= lim: break
@@ -1860,8 +1884,34 @@ proc reunirCles(s: Sess, r: Rel, e: Expr, parent: Scope, level: int): ClesJ =
   if d < 512'u64 * l.len.uint64 + 65536 and d < 1'u64 shl 31:
     result.bits = newSeq[uint64](d shr 6 + 1)
     for v in l: (let k = v - result.mn; result.bits[k shr 6] = result.bits[k shr 6] or (1'u64 shl (k and 63)))
-  else: (for v in l: result.h.incl v)
+  else:
+    # clés dispersées : un petit tamis de bits écarte la plupart des valeurs sans consulter la table
+    let n = nextPowerOfTwo(max(1024, 16 * l.len))
+    result.tamis = newSeq[uint64](n div 64)
+    for v in l:
+      result.h.incl v
+      let q = (cast[uint64](v) * 0x9E3779B97F4A7C15'u64) shr 20 and uint64(n - 1)
+      result.tamis[q shr 6] = result.tamis[q shr 6] or (1'u64 shl (q and 63))
 proc nombre(k: ClesJ): int = (if k.bits.len > 0: (for b in k.bits: result += countSetBits(b)) else: result = k.h.len)
+proc contient(k: ClesJ, v: int64): bool =
+  if v < k.mn or v > k.mx: return false
+  if k.bits.len > 0: (let d = v - k.mn; (k.bits[d shr 6] shr (d and 63) and 1) != 0) else: v in k.h
+proc partDe(t: Tbl, c: int, k: ClesJ): float =
+  ## part des lignes que garderait ce filtre, sur quelques morceaux de la table
+  let n = t.alive.len
+  if n == 0: return 1
+  var (vus, oui) = (0, 0)
+  for i in 0 ..< 8:
+    let g = (n - 1) * i div 7 shr SegBits
+    let pas = max(1, SegRows div 128)
+    var r = (g shl SegBits) + i
+    while r < min(n, (g + 1) shl SegBits):
+      if t.alive[r]:
+        let v = t.data[c].get(r)
+        inc vus
+        if v.kind == vInt and k.contient(v.i): inc oui
+      r += pas
+  if vus == 0: 1.0 else: oui.float / vus.float
 proc valeursDistinctes(t: Tbl, cs: seq[int]): float =
   ## gardé tant que la table n'a pas changé de taille : une sous-requête corrélée pose la même question à chaque ligne
   let k = cs.join(",")
@@ -2377,16 +2427,21 @@ proc planGroup(s: Sess, srcs: seq[Src], preds: var seq[Pred], parent: Scope, lev
             let (ua, ub) = (units.unitsOf(a, k1), units.unitsOf(b, k1))
             if ua == {j} and ub == {uint8(bi)}: par.add (units[j].rel, a, b)
             elif ub == {j} and ua == {uint8(bi)}: par.add (units[j].rel, b, a)
+        var tris: seq[tuple[part: float, i: int, e: Expr]]
         for e in par:
           if e.b.k != ekCol: continue
           let k = un.tbl.colIdx(e.b.parts[^1])
           if k < 0 or un.tbl.cols[k].typ.id notin Ints or s.compile(e.a, Scope(cols: e.r.cols, parent: parent, level: level)).t.id notin Ints: continue
           let cles = s.reunirCles(e.r, e.a, parent, level)
-          if cles.nombre.float > 0.7 * valeursDistinctes(un.tbl, @[k]): continue
+          let part = un.tbl.partDe(k, cles)
+          if part > 0.75: continue
           s.filtres.add cles
           let t = new string
           t[] = e.b.parts[^1] & " parmi les clés de la jointure"
-          own[bi].add Expr(k: ekFunc, s: "\1dans", parts: @["\1dans"], a: @[e.b], slot: s.filtres.len - 1, src: t, pos: 0, fin: t[].len)
+          tris.add (part, tris.len, Expr(k: ekFunc, s: "\1dans", parts: @["\1dans"], a: @[e.b], slot: s.filtres.len - 1, src: t, pos: 0, fin: t[].len))
+        # le filtre qui écarte le plus passe d'abord : les colonnes des autres ne sont lues que pour ce qui reste
+        tris.sort(proc(a, b: auto): int = (result = cmp(a.part, b.part); (if result == 0: result = cmp(a.i, b.i))))
+        for x in tris: own[bi].add x.e
       ready(bi)
       s.filtres.setLen nf0
       let nom = (if un.src.alias != "": un.src.alias else: "(groupe)")
@@ -2735,6 +2790,38 @@ proc sansGroupe(s: Sess, e: Expr, g: Scope): Expr =
 proc colonnesGroupes(g: Scope): seq[RCol] =
   result = newSeq[RCol](g.slots.len)
   for x in g.slots.values: (if x.i < result.len: result[x.i] = RCol(name: "\3" & $x.i, typ: x.t, nullable: true))
+proc remplir(w: Ouvrier, z: Puits, g: VGroupes, o: Cols, ordre: seq[int32], bo: seq[int], cols: seq[RCol], defs: seq[AggDef], nk, a, b: int) =
+  ## colonnes des groupes ordre[a ..< b]
+  w.verifier
+  for j in 0 ..< nk:
+    let v {.cursor.} = o.v[j]
+    if v.cl == vcBoite: (for i in a ..< b: v.vals.l[i] = g.cles[ordre[i].int * z.nb + bo[j]])
+    else:
+      for i in a ..< b:
+        let q = ordre[i].int * z.w + GCle
+        v.i[i] = g.m[q + j]
+        v.nul[i] = uint8((g.m[q + nk] shr j) and 1)
+        if v.nul[i] != 0: v.i[i] = 0
+  for k, d in defs:
+    w.verifier
+    let v {.cursor.} = o.v[nk + k]
+    let x = z.aggs[k]
+    let t = cols[nk + k].typ
+    if d.e.s.startsWith("COUNT") and v.cl == vcInt and x.k in {'\0', 'n', 'd'}:
+      for i in a ..< b: v.i[i] = g.m[ordre[i].int * z.w + x.pos]
+    elif d.e.s == "SUM" and x.k == 's' and v.cl in {vcInt, vcDec} and v.cl == z.p.ops[x.r].cl and (v.cl == vcInt or z.p.ops[x.r].ech == t.scale):
+      for i in a ..< b:
+        let q = ordre[i].int * z.w + x.pos
+        v.i[i] = g.m[q + 1]
+        if g.m[q] == 0: (v.nul[i] = 1; v.i[i] = 0)
+        elif g.m[q + 2] != ashr(g.m[q + 1], 63) or t.id == tInt and (v.i[i] > 2147483647 or v.i[i] < -2147483648): abandonner()
+    else:
+      for i in a ..< b:
+        var y = z.cumul(g, ordre[i], k, d.rt)
+        let u = y.accEnd(d)
+        if v.cl == vcBoite: v.vals.l[i] = u
+        elif u.kind == vNull: (v.nul[i] = 1; v.i[i] = 0)
+        elif not u.enLot(v.cl, t.scale, v.i[i]): abandonner()
 proc groupesEnVecs(s: Sess, z: Puits, ordre: seq[int32], cols: seq[RCol], defs: seq[AggDef], nk, dop: int, c: Ctx): Cols =
   ## les groupes, rangés en colonnes ; nil si une valeur ne s'y prête pas
   let n = ordre.len
@@ -2751,38 +2838,7 @@ proc groupesEnVecs(s: Sess, z: Puits, ordre: seq[int32], cols: seq[RCol], defs: 
     if (z.p.ops[q].cl == vcBoite) != (o.v[j].cl == vcBoite): return nil
     if o.v[j].cl == vcDec and z.p.ops[q].ech != cols[j].typ.scale: return nil
     if o.v[j].cl == vcBoite: (bo[j] = b; inc b)
-  let g {.cursor.} = z.g[0]
-  if s.repartirLignes(c, max(1, dop), n, proc(w: Ouvrier, m, a, b: int) =
-      w.verifier
-      for j in 0 ..< nk:
-        let v {.cursor.} = o.v[j]
-        if v.cl == vcBoite: (for i in a ..< b: v.vals.l[i] = g.cles[ordre[i].int * z.nb + bo[j]])
-        else:
-          for i in a ..< b:
-            let q = ordre[i].int * z.w + GCle
-            v.i[i] = g.m[q + j]
-            v.nul[i] = uint8((g.m[q + nk] shr j) and 1)
-            if v.nul[i] != 0: v.i[i] = 0
-      for k, d in defs:
-        w.verifier
-        let v {.cursor.} = o.v[nk + k]
-        let x = z.aggs[k]
-        let t = cols[nk + k].typ
-        if d.e.s.startsWith("COUNT") and v.cl == vcInt and x.k in {'\0', 'n', 'd'}:
-          for i in a ..< b: v.i[i] = g.m[ordre[i].int * z.w + x.pos]
-        elif d.e.s == "SUM" and x.k == 's' and v.cl in {vcInt, vcDec} and v.cl == z.p.ops[x.r].cl and (v.cl == vcInt or z.p.ops[x.r].ech == t.scale):
-          for i in a ..< b:
-            let q = ordre[i].int * z.w + x.pos
-            v.i[i] = g.m[q + 1]
-            if g.m[q] == 0: (v.nul[i] = 1; v.i[i] = 0)
-            elif g.m[q + 2] != ashr(g.m[q + 1], 63) or t.id == tInt and (v.i[i] > 2147483647 or v.i[i] < -2147483648): abandonner()
-        else:
-          for i in a ..< b:
-            var y = z.cumul(ordre[i], k, d.rt)
-            let u = y.accEnd(d)
-            if v.cl == vcBoite: v.vals.l[i] = u
-            elif u.kind == vNull: (v.nul[i] = 1; v.i[i] = 0)
-            elif not u.enLot(v.cl, t.scale, v.i[i]): abandonner()) == 0: return nil
+  if s.repartirLignes(c, max(1, dop), n, proc(w: Ouvrier, m, a, b: int) = w.remplir(z, z.g[0], o, ordre, bo, cols, defs, nk, a, b)) == 0: return nil
   o.compterOctets
   o
 
@@ -2822,7 +2878,7 @@ proc groupBy(s: Sess, q: Select, r: Rel, aggs: seq[Expr], sc: Scope, c: Ctx, lev
   # les fermetures d'un puits tiennent toutes les variables d'ici, lui compris : sans les couper, rien ne serait jamais rendu
   var ouverts: seq[Puits]
   defer:
-    for z in ouverts: (z.clore = nil; z.refaire = nil; z.g = @[])
+    for z in ouverts: (z.clore = nil; z.refaire = nil; z.trier = nil; z.g = @[])
   proc puits(st: seq[Expr]): Puits =
     ## l'agrégat par lots de cet ensemble de clés, avec ce qui en écrit le résultat
     let on = surs(st)
@@ -2840,6 +2896,37 @@ proc groupBy(s: Sess, q: Select, r: Rel, aggs: seq[Expr], sc: Scope, c: Ctx, lev
         for x in d.e.a: m = m * 2 + int(not on[kcan.find(s.canon(x, sc))])
         fixes.add iv(m)
       else: fixes.add Null
+    result.filable = tri != nil and sets.len == 1 and result.dures.len == 1 and not result.serie and result.nb + result.nbo + result.nbd == 0 and result.p.ops[result.cles[result.dures[0]]].k == voCol and result.p.ops[result.cles[result.dures[0]]].cl in {vcInt, vcDT, vcDec}
+    if result.filable:
+      # HAVING, préparé pour juger mille groupes à la fois
+      let cols = g.colonnesGroupes
+      if cols.len != keys.len + defs.len or cols.anyIt(it.name == "" or classeDe(it.typ) == vcBoite) or (0 ..< keys.len).anyIt(classeDe(cols[it].typ) == vcDec and result.p.ops[result.cles[it]].ech != cols[it].typ.scale): result.filable = false
+      else:
+        let ph = newProg(Scope(cols: cols, parent: sc.parent, level: level), level, c)
+        let fh = s.predicat(ph, s.sansGroupe(q.having, g))
+        var etats = newSeq[tuple[vm: VM, o: Cols, l: seq[int32]]](coeursMax + 1)
+        let bo = newSeq[int](keys.len)
+        result.trier = proc(w: Ouvrier, g: VGroupes, a, b: int, bons: var seq[int32]) =
+          let z {.cursor.} = cast[Puits](adresse)
+          let e = addr etats[w.k]
+          if e.vm == nil:
+            e.o = Cols(n: LotN)
+            for x in cols: e.o.v.add Vec(cl: classeDe(x.typ), i: newSeq[int64](LotN), nul: newSeq[uint8](LotN))
+            e.vm = newVM(ph, Ctx(s: w.c.s, cur: w.c.cur), nil)
+            e.vm.cv[0] = e.o
+            for k in 0 ..< cols.len: e.vm.vq.add (0, k)
+            e.l = newSeq[int32](LotN)
+          var i = a
+          while i < b:
+            let n = min(LotN, b - i)
+            for j in 0 ..< n: e.l[j] = int32(i + j)
+            for v in e.o.v: zeroMem(addr v.nul[0], n)
+            w.remplir(z, g, e.o, e.l, bo, cols, defs, keys.len, 0, n)
+            e.vm.placer(0, n)
+            e.vm.calculer(fh)
+            let r = e.vm.r[fh].b
+            for j in 0 ..< n: (if r[j] == 1: bons.add int32(i + j))
+            i += n
     let n0 = res.rows.len
     let a0 = avant
     result.refaire = proc() = (res.cv = nil; res.rows.setLen n0; (if n0 == 0: res.rows = nil); avant = a0)
@@ -2865,7 +2952,7 @@ proc groupBy(s: Sess, q: Select, r: Rel, aggs: seq[Expr], sc: Scope, c: Ctx, lev
             l.sort
             var rs = l.mapIt(it.i)
             x.cols.setLen nk
-            avant += n
+            avant += n + z.ecartes
             if z.passes > 1:
               let y = Rel(cols: x.cols)
               y.cv = s.cueillir(c, [o.z, Cols(nil)], [addr rs, nil], (0 ..< nk).mapIt((c: 0, k: it)), rs.len, s.degre(rs.len))
@@ -2886,8 +2973,8 @@ proc groupBy(s: Sess, q: Select, r: Rel, aggs: seq[Expr], sc: Scope, c: Ctx, lev
         for x in on: (if x: (result.add k[j]; inc j) else: result.add Null)
         for a, d in defs:
           if fixes[a].kind != vNull: result.add fixes[a]
-          else: (var v = z.cumul(i, a, d.rt); result.add v.accEnd(d))
-      if tri != nil: avant += ordre.len
+          else: (var v = z.cumul(z.g[0], i, a, d.rt); result.add v.accEnd(d))
+      if tri != nil: avant += ordre.len + z.ecartes
       let dop = s.degre(ordre.len)
       if (enCols or tri != nil) and z.passes == 1 and ordre.len >= VecsMin and sets.len == 1 and defs.allIt(it.f != nil or it.e.s.startsWith("COUNT")):
         # beaucoup de groupes : HAVING et la suite se calculent aussi par lots
@@ -3449,7 +3536,7 @@ proc colonneDe(s: Sess, it: SelItem, i: int, rel: Rel, sc: Scope, level: int): t
   else:
     ce = s.compile(it.e, sc)
     if it.e.k == ekCol:
-      if rc.name == "": rc.name = it.e.parts[^1]
+      if rc.name == "" and not it.e.parts[^1].startsWith("\4"): rc.name = it.e.parts[^1]
       let r = sc.resolveCol(it.e.parts)
       rc.ident = r.c.ident and r.lvl == level; rc.alias = r.c.alias
       if r.lvl == level and r.c.tbl != nil: (rc.tbl = r.c.tbl; rc.ob = r.c.o + 1)
@@ -3457,6 +3544,174 @@ proc colonneDe(s: Sess, it: SelItem, i: int, rel: Rel, sc: Scope, level: int): t
   if s.masques: rc.mq = (if it.e.k == ekSlot: rel.cols[it.e.slot].mq else: s.masqueDe(it.e, sc))
   rc.typ = ce.t; rc.nullable = ce.nullable
   (rc, ce, it.e.k == ekFunc and it.e.s in ["JSON_QUERY"] or it.e.k == ekSub and it.e.sel.forKind == "JSON" and "WITHOUT_ARRAY_WRAPPER" notin it.e.sel.forOpts)
+proc copieE(e: Expr, f: proc(e: Expr): Expr): Expr =
+  ## copie de e, où f peut remplacer chaque nœud
+  if e == nil: return nil
+  let r = f(e)
+  if r != nil: return r
+  result = new Expr
+  result[] = e[]
+  for y in result.a.mitems: y = y.copieE(f)
+proc etDe(l: seq[Expr]): Expr =
+  for e in l: result = (if result == nil: e else: Expr(k: ekAnd, a: @[result, e], src: e.src, pos: e.pos, fin: e.fin))
+proc regrouperAvant(s: Sess, q: Select, parent: Scope): Select =
+  ## « clients joints à leurs commandes, une ligne par client » : regrouper les commandes d'abord, puis joindre, traite bien moins de lignes.
+  ## Possible si une clé primaire du GROUP BY détermine tout ce qui n'est pas agrégé, et si la jointure ne tient qu'à elle. Rendu : nil, ou
+  ## la requête récrite, sans GROUP BY : chaque ligne du premier côté trouve au plus un groupe de l'autre
+  if s.dry > 0 or srv.cfg.sansLots or s.masques or q.setop != "" or q.group.len == 0 or q.group.len > 16 or q.groupSets.len > 0 or q.frm.len == 0 or q.into.len > 0 or q.approx or s.candidats.t != nil: return
+  if q.items.len == 0 or q.items[0].setVar != "": return
+  type Col = tuple[u, c: int]
+  var us: seq[tuple[t: Tbl, al: string, x: Src]]
+  var eg: seq[Expr]
+  var non = false
+  let gauche = q.frm.len == 1 and q.frm[0].k == tsJoin and q.frm[0].jk == jLeft
+  proc voir(x: Src, racine = false) =
+    if x == nil or non: return
+    case x.k
+    of tsJoin:
+      if x.jk notin {jInner, jCross} and not (racine and gauche and x.l.k == tsName and x.r.k == tsName): (non = true; return)
+      voir x.l; voir x.r
+      conj(x.on, eg)
+    of tsName:
+      let t = (if x.asOf != nil or x.asOfAll or x.parts.len == 4 or x.parts.len == 1 and (parent.findCte(lc(x.parts[0])) != nil or s.frame != nil and (s.frame.ins != nil or s.frame.del != nil)): nil
+        else: (try: s.findTbl(x.parts) except SqlErr: nil))
+      if t == nil or t.isView: non = true else: us.add (t, (if x.alias != "": x.alias else: t.name), x)
+    else: non = true
+  for x in q.frm: x.voir(true)
+  if non or us.len < 2 or us.len > 60 or gauche and q.where != nil: return
+  for i in 0 ..< us.len: (for j in 0 ..< i: (if ciEq(us[i].al, us[j].al): return))
+  conj(q.where, eg)
+  proc col(e: Expr): Col =
+    result = (-1, -1)
+    if e.k != ekCol or e.parts.len == 0 or e.parts.len > 2: return
+    for i, x in us:
+      if e.parts.len == 2 and not ciEq(e.parts[0], x.al): continue
+      let k = x.t.colIdx(e.parts[^1])
+      if k < 0: continue
+      if result.u >= 0: return (-1, -1)
+      result = (i, k)
+  proc tables(e: Expr): set[uint8] =
+    ## sources nommées par e ; une sous-requête, une fenêtre, un nom inconnu : on renonce
+    var r: set[uint8]
+    walk(e, proc(x: Expr): bool =
+      if x.sel != nil or x.over != nil or x.k == ekStar: non = true
+      elif x.k == ekCol: (let c = x.col; (if c.u < 0: non = true else: r.incl c.u.uint8))
+      true)
+    r
+  proc typ(c: Col): auto = us[c.u].t.cols[c.c].typ.id
+  var ks: seq[Col]
+  for e in q.group:
+    let c = e.col
+    if c.u < 0: return
+    ks.add c
+  var liens: seq[tuple[a, b: Col, i: int]]
+  for i, e in eg:
+    if e.k == ekBin and e.op == "=":
+      let (a, b) = (e.a[0].col, e.a[1].col)
+      if a.u >= 0 and b.u >= 0 and a.u != b.u and a.typ in Ints and b.typ in Ints: liens.add (a, b, i)
+  for ia, xa in us:
+    if gauche and ia > 0: break
+    # la clé primaire d'une table, faite d'une seule colonne entière, figure au GROUP BY
+    var k = -1
+    for ix in xa.t.ixs: (if ix.pk and not ix.disabled and ix.keys.len == 1: k = ix.keys[0].c)
+    if k < 0 or xa.t.cols[k].typ.id notin Ints: continue
+    let cle: Col = (ia, k)
+    if cle notin ks: continue
+    # les tables que cette ligne détermine : reliées par leur clé primaire
+    var d = {ia.uint8}
+    var bouge = not gauche
+    while bouge:
+      bouge = false
+      for i, x in us:
+        if i.uint8 in d: continue
+        for ix in x.t.ixs:
+          if not ix.pk or ix.disabled or ix.keys.len == 0: continue
+          var tous = true
+          for y in ix.keys:
+            let c: Col = (i, y.c)
+            if not liens.anyIt(it.a == c and it.b.u.uint8 in d or it.b == c and it.a.u.uint8 in d): tous = false
+          if tous: (d.incl i.uint8; bouge = true)
+    if d.card == us.len or not ks.allIt(it.u.uint8 in d): continue
+    # conditions : égalités entre tables déterminées, conditions propres à l'autre côté, et une seule égalité entre les deux, sur la clé
+    var (dehors, dedans) = (newSeq[Expr](), newSeq[Expr]())
+    var pont: Expr
+    var bon = true
+    for i, e in eg:
+      let t = e.tables
+      if non: return
+      if t == {} or not e.sure: bon = false
+      elif t <= d: (if liens.anyIt(it.i == i): dehors.add e else: bon = false)      # un filtre écarterait des groupes : mieux vaut joindre d'abord
+      elif t * d == {}: dedans.add e
+      else:
+        var x: Expr
+        for l in liens: (if l.i == i: x = (if l.a == cle: e.a[1] elif l.b == cle: e.a[0] else: nil))
+        if x == nil or pont != nil: bon = false else: pont = x
+    if not bon or pont == nil: continue
+    # l'autre côté doit rester d'un seul tenant
+    var f: seq[int]
+    for i in 0 ..< us.len: (if i.uint8 notin d: f.add i)
+    var lie = {f[0].uint8}
+    for _ in f: (for l in liens: (if l.a.u.uint8 notin d and l.b.u.uint8 notin d and (l.a.u.uint8 in lie or l.b.u.uint8 in lie): (lie.incl l.a.u.uint8; lie.incl l.b.u.uint8)))
+    if lie.card != f.len: continue
+    let cp = pont.col
+    if us[cp.u].t.live < VecsMin: continue
+    if f.len == 1 and us[cp.u].t.live > 4 * xa.t.live and valeursDistinctes(us[cp.u].t, @[cp.c]) > 4 * xa.t.live.float: continue
+    # les agrégats passent de l'autre côté
+    let ici = Src(k: tsSub, alias: "\4x", sel: Select(src: q.src, pos: -1 - q.pos, fin: q.fin, group: @[pont], items: @[SelItem(e: pont, alias: "\4k")]))
+    var ags: seq[tuple[e: Expr, n: string]]
+    proc remplacer(x: Expr): Expr =
+      if x.sel != nil or x.over != nil or x.k == ekStar: (bon = false; return x)
+      if x.isAgg:
+        let compte = x.s in ["COUNT", "COUNT_BIG"]
+        if not compte and x.s notin ["SUM", "AVG", "MIN", "MAX"] or x.a.len != 1: (bon = false; return x)
+        let etoile = x.a[0].k == ekStar
+        if not etoile:
+          let t = x.a[0].tables
+          if non or t == {} or t * d != {} or not x.a[0].sure: (bon = false; return x)
+          if gauche:
+            # une ligne sans correspondance compte pour NULL : l'expression doit alors être nulle elle aussi
+            walk(x.a[0], proc(y: Expr): bool = ((if not (y.k in {ekCol, ekLit} or y.k == ekBin and y.op in ["+", "-", "*", "/"]): bon = false); true))
+        var n = ""
+        for a in ags: (if a.e.s == x.s and a.e.dist == x.dist and a.e.text == x.text: n = a.n)
+        if n == "":
+          n = "\4" & $ags.len
+          ags.add (x, n)
+          ici.sel.items.add SelItem(e: x, alias: n)
+        result = Expr(k: ekCol, parts: @["\4x", n], src: x.src, pos: x.pos, fin: x.fin)
+        if compte and gauche: result = Expr(k: ekFunc, s: "ISNULL", parts: @["ISNULL"], a: @[result, Expr(k: ekLit, val: iv(int64(etoile)), typ: ty(tInt), src: x.src, pos: x.pos, fin: x.fin)], src: x.src, pos: x.pos, fin: x.fin)
+        return
+      if x.k == ekCol:
+        let c = x.col
+        if c.u < 0 or c notin ks: bon = false          # l'erreur habituelle, ou un alias, se juge sur la requête d'origine
+        return x
+    let n = new Select
+    n[] = q[]
+    n.ctes = @[]; n.group = @[]; n.having = nil
+    for it in n.items.mitems: it.e = it.e.copieE(remplacer)
+    for o in n.ord.mitems:
+      if o.e.k == ekLit or o.e.k == ekCol and o.e.parts.len == 1 and q.items.anyIt(it.alias != "" and ciEq(it.alias, o.e.parts[0])): continue
+      o.e = o.e.copieE(remplacer)
+    let h = q.having.copieE(remplacer)
+    if not bon or non: (non = false; continue)
+    let tx = new string                       # texte montré par les plans
+    let g0 = xa.al & "." & xa.t.cols[k].name
+    tx[] = g0 & " = " & us[cp.u].al & "." & us[cp.u].t.cols[cp.c].name
+    let lien = Expr(k: ekBin, op: "=", a: @[Expr(k: ekCol, parts: @[xa.al, xa.t.cols[k].name], src: tx, pos: 0, fin: g0.len), Expr(k: ekCol, parts: @["\4x", "\4k"], src: tx, pos: g0.len + 3, fin: tx[].len)], src: tx, pos: 0, fin: tx[].len)
+    for i in f: ici.sel.frm.add us[i].x
+    ici.sel.where = dedans.etDe
+    if h != nil: dehors.add h
+    if gauche:
+      let j = new Src
+      j[] = q.frm[0][]
+      j.r = ici; j.on = lien
+      n.frm = @[j]; n.where = h
+    else:
+      n.frm = @[]
+      for i, x in us: (if i.uint8 in d: n.frm.add x.x)
+      n.frm.add ici
+      dehors.add lien
+      n.where = dehors.etDe
+    return n
 proc execSelect*(s: Sess, q: Select, parent: Scope, c: Ctx, top = false, enCols = false): Rel =
   ## enCols : l'appelant accepte des lignes rangées en colonnes
   gardePile()
@@ -3474,7 +3729,9 @@ proc execSelect*(s: Sess, q: Select, parent: Scope, c: Ctx, top = false, enCols 
       let self = Scope(level: lvl(parent), parent: parent, ctes: {lc(x.name): d}.toTable)
       if x.sel.setop == "UNION ALL":
         d.scope = self
-        s.stat("cte" & lc(x.name), "CTE", x.name): s.recursive(d, c)
+        try:
+          s.stat("cte" & lc(x.name), "CTE", x.name): s.recursive(d, c)
+        finally: d.scope = parent       # self et d se tiennent l'un l'autre : sans cela, ni eux ni le résultat ne seraient jamais libérés
       parent = ns
   if q.setop != "":
     let (a, b) = (s.execSelect(q.l, parent, c), s.execSelect(q.r, parent, c))
@@ -3532,6 +3789,13 @@ proc execSelect*(s: Sess, q: Select, parent: Scope, c: Ctx, top = false, enCols 
   let level = lvl(parent) + 1
   if level >= 23: raise err(191, "Some part of your SQL statement is nested too deeply. Rewrite the query or break it up into smaller queries.")
   let c = if c == nil: newCtx(s) else: c
+  if q.group.len > 0:
+    let q2 = s.regrouperAvant(q, parent)
+    if q2 != nil:
+      try: return s.execSelect(q2, parent, c, top, enCols)
+      except SqlErr as e:
+        # un calcul impossible, peut-être pour un groupe que la jointure aurait écarté : la requête telle qu'elle est écrite en décidera
+        if e.num notin [220, 232, 241, 242, 245, 517, 535, 537, 3623, 8114, 8115, 8134]: raise e
   if q.approx and s.dry == 0 and q.top != nil and not q.percent and s.candidats.t == nil and not s.sansSpeciaux:
     # recherche approchée : seuls les groupes de vecteurs les plus proches sont lus. S'il en manque, la recherche exacte prend la suite
     let k = max(0, convertTo(s.compile(q.top, parent).f(c), ty(tNull), ty(tBig)).i.int)

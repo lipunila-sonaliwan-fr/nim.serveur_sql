@@ -102,6 +102,9 @@ type
     db*: Db
     maker*: int                 ## session créatrice d'une ##table
     acc: Acces                  ## qui la lit, qui la modifie en ce moment
+    suiveurs*: int              ## sessions qui ont repéré des lignes sans tenir la table
+    journal*: seq[int32]        ## tant qu'il y en a : les lignes modifiées depuis
+    perdu*: bool                ## il y en avait trop
     autoIx*: Table[string, Index]
     probes*: Table[string, int]
     ndv*: Table[string, tuple[live: int, n: float]]     ## valeurs distinctes estimées, par colonnes
@@ -122,6 +125,7 @@ type
     created*, modified*: int64
     cur*, inc*, mn*, mx*, start*: int64
     cycle*, used*: bool
+    acc: Acces
     typ*: SqlType
     bounds*: seq[Value]
     right*: bool
@@ -146,6 +150,7 @@ type
     nid*: int
     neuf*: bool                 ## rien n'a encore été changé : rien à enregistrer
   Db* = ref object
+    sauve*: int                  ## session dont la sauvegarde attend que les transactions en cours se terminent ; 0 : aucune
     name*: string
     id*: int
     schemas*: seq[string]
@@ -217,15 +222,26 @@ var
 proc lc*(s: string): string {.inline.} = toLowerAscii(s)
 var
   vAcc, vWal, vSync: Lock
+  vSeq*: Lock                   ## écrire l'état des séquences dans l'ordre où elles avancent
   vTx*: Lock                    ## compteur de validations, versions de lignes à purger, attentes entre sessions
   walSur: int64                 ## le journal est sur le disque jusqu'à cet octet
-for v in [addr vAcc, addr vWal, addr vSync, addr vTx]: initLock(v[])
+for v in [addr vAcc, addr vWal, addr vSync, addr vTx, addr vSeq]: initLock(v[])
 proc acces*(t: Tbl): Acces =
   acquire(vAcc)
   if t.acc == nil: t.acc = Acces()
   result = t.acc
   release(vAcc)
+proc acces*(o: Obj): Acces =
+  ## une séquence se demande comme une table
+  acquire(vAcc)
+  if o.acc == nil: o.acc = Acces()
+  result = o.acc
+  release(vAcc)
 proc newId*(): int = atomicInc(srv.nextId)
+proc aSuivre*(t: Tbl, r: int) {.inline.} =
+  if atomicLoadN(addr t.suiveurs, ATOMIC_RELAXED) > 0:
+    if t.journal.len < 1_000_000: t.journal.add r.int32 else: t.perdu = true
+  elif t.journal.len > 0 or t.perdu: (t.journal = @[]; t.perdu = false)
 
 # ---------------------------------------------------------------- colonnes
 proc colKind(t: SqlType): ColK =
@@ -577,6 +593,7 @@ proc rawAdd*(t: Tbl, v: openArray[Value]): int =
   t.alive.add true
   result = t.alive.len - 1
   inc t.live; inc t.ver
+  t.aSuivre result
   for x in t.inv: x.marquer result
   t.marquerSpe result
   for x in t.ixs: t.ixAdd(x, result)
@@ -584,6 +601,7 @@ proc rawAdd*(t: Tbl, v: openArray[Value]): int =
 proc rawUndel*(t: Tbl, r: int) =
   if t.alive[r]: return
   t.alive[r] = true; inc t.live; inc t.ver
+  t.aSuivre r
   for x in t.inv: x.marquer r
   t.marquerSpe r
   for x in t.ixs: t.ixAdd(x, r)
@@ -602,6 +620,7 @@ proc rawDel*(t: Tbl, r: int) =
   for x in t.ixs: t.ixDel(x, r)
   for x in t.autoIx.values: t.ixDel(x, r)
   t.alive[r] = false; dec t.live; inc t.ver
+  t.aSuivre r
 proc rawPut*(t: Tbl, r: int, cols: openArray[int], v: openArray[Value]) =
   proc touch(x: Index, cols: openArray[int]): bool = (for k in x.keys: (if k.c in cols: return true))
   for x in t.ixs: (if x.touch(cols): t.ixDel(x, r))
@@ -612,6 +631,7 @@ proc rawPut*(t: Tbl, r: int, cols: openArray[int], v: openArray[Value]) =
   for x in t.ixs: (if x.touch(cols): t.ixAdd(x, r))
   for x in t.autoIx.values: (if x.touch(cols): t.ixAdd(x, r))
   inc t.ver
+  t.aSuivre r
 
 proc collation*(d: Db): string = (if d == nil or d.collPropre == "": srv.cfg.collation else: d.collPropre)
 proc collation*(t: SqlType, d: Db): string = (if t.collN > 0: nomColl(t.collN) else: d.collation)
@@ -1122,6 +1142,13 @@ proc rejoue(r: var Rd, fin: int, byId: var Table[int, Tbl]) =
       t.rawPut(row, cs, vs)
     of 'Z': (let t = byId[r.rI.int]; t.initData)
     of 'N': (let t = byId[r.rI.int]; t.lastId = r.rI; t.idUsed = true)
+    of 'n':
+      # numéros donnés par des insertions : les transactions ne se valident pas dans l'ordre où elles les ont pris, le compteur ne recule donc pas
+      let t = byId[r.rI.int]
+      let v = r.rI
+      var recule = false
+      for c in t.cols: (if c.identity: recule = (if c.incr < 0: v > t.lastId else: v < t.lastId))
+      if not t.idUsed or not recule: (t.lastId = v; t.idUsed = true)
     else: raise newException(ValueError, "journal illisible")
 proc appliquer*(b: string) =
   ## enregistrements d'une transaction qui attendait sa décision
@@ -1219,7 +1246,7 @@ else:
     fd >= 0 and flock(fd, 6) == 0   # LOCK_EX | LOCK_NB, gardé jusqu'à la fin du processus
 proc startStorage*(cfg: Config) =
   var fresh, old = false
-  pool.limit = cfg.bufferMb * 1048576
+  fixerLimite(cfg.bufferMb * 1048576)
   espace = nil
   pool.shared = newSpace(0)
   utf8Defaut = cfg.collation.toUpperAscii.endsWith("_UTF8")

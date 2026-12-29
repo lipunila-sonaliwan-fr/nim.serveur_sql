@@ -121,4 +121,21 @@ LENT = "select count(*) from Gros a join Gros b on a.g = b.g where cast(a.v as i
 m, v, t = pendant(LENT, 'update C1 set solde = solde where id = 5; insert Commun(qui, no) select 99, isnull(max(no), 0) + 1 from Commun where qui = 99'); vu(f'une longue lecture ne retient pas les écritures ailleurs ({m * 1000:.0f} ms sur {t:.1f} s)', v and m < .5, (m, v, t))
 m, v, t = pendant("update Gros set v = replicate('9', 1 + (select count(*) from generate_series(1, 40) s where s.value < id % 10)) where id < 150000", 'select sum(solde) from C2; update C3 set solde = solde where id = 7'); vu(f'une longue écriture ne retient pas les autres tables ({m * 1000:.0f} ms sur {t:.1f} s)', v and m < .5, (m, v, t))
 k = cx(); q(k, 'begin tran; update C0 set solde = solde where id = 1'); a = cx(); b = cx(); f = threading.Thread(target=lambda: q(a, 'update C0 set solde = solde where id = 1')); f.start(); time.sleep(.3); t = time.time(); q(b, 'update C0 set solde = solde where id = 2; select count(*) from Gros'); e = time.time() - t; q(k, 'rollback'); f.join(20); vu('une ligne verrouillée ne retient que ceux qui la veulent', e < .5 and not f.is_alive(), e)
+# ---- sauvegardes en boucle contre des transactions sur trois tables, prises dans un ordre constant : personne ne doit être victime d'un interblocage
+c = cx()
+for x in 'ZXY': q(c, f'create table V{x}(id int primary key, v int); insert V{x} select value, 0 from generate_series(1, 50)')
+er = []; nb = [0, 0]; fin = time.time() + DUREE
+def trois(i):
+    k = cx(); r = random.Random(i)
+    while time.time() < fin:
+        try: q(k, 'begin tran;' + ''.join(f'update V{x} set v = v + 1 where id = {r.randrange(1, 51)};' for x in 'XYZ') + 'commit'); nb[0] += 1
+        except pymssql.Error as e: er.append(str(e)[:200])
+def sauve(j):
+    k = cx()
+    while time.time() < fin:
+        try: q(k, f"backup database E to disk = '{D}/boucle{j}' with init"); nb[1] += 1; time.sleep(.1 * j)
+        except pymssql.Error as e: er.append('sauvegarde ' + str(e)[:200])
+th = [threading.Thread(target=trois, args=(i,)) for i in range(8)] + [threading.Thread(target=sauve, args=(j,)) for j in (1, 2)]; [t.start() for t in th]; [t.join() for t in th]
+vu(f'{nb[1]} sauvegardes pendant {nb[0]} transactions sur trois tables : aucun interblocage', not er and nb[0] > 20 and nb[1] > 1, (nb, len(er), er[:2]))
+vu('... et rien de perdu', q(c, 'select ' + '+'.join(f'(select sum(v) from V{x})' for x in 'XYZ'))[0][0] == 3 * nb[0], nb)
 print(ok, 'réussis,', ko, 'échecs'); w.kill(); sys.exit(ko > 0)

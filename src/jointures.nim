@@ -97,7 +97,7 @@ proc recolter(z: var Recolte, m: VM, regs: seq[int]) =
       v.x.l.setLen a + n
       if r.d != nil:
         let d = addr z.dico[j]
-        if d.ent != m.ent: (d.ent = m.ent; d.l.setLen 0; d.l.setLen r.d[].len)
+        if d.ent != m.ent: (d.ent = m.ent; d.l.setLen 0; d.l.setLen r.d.nbTextes)
         for i in 0 ..< n:
           if r.n != nil and r.n[i] != 0: v.x.l[a + i] = -1
           else:

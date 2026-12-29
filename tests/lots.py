@@ -4,7 +4,7 @@
 Les réponses, leurs types et les erreurs doivent être identiques.
 python3 tests/lots.py [bin/serveur] [nombre] [graine] [options des deux serveurs...]"""
 import datetime, os, random, subprocess, sys, tempfile, time, pymssql
-X = sys.argv[1] if len(sys.argv) > 1 else 'bin/serveur'; N = int(sys.argv[2]) if len(sys.argv) > 2 else 1500; G = int(sys.argv[3]) if len(sys.argv) > 3 else 1
+X = sys.argv[1] if len(sys.argv) > 1 else 'bin/serveur'; N = int(sys.argv[2]) if len(sys.argv) > 2 else 1500; G = int(sys.argv[3]) if len(sys.argv) > 3 else 1; NEUF = float(os.environ.get('NEUF', .25))      # part des essais « suite » et « avant »
 R = random.Random(G); ps, cs = [], []
 for k, o in enumerate((['--lots=oui'], ['--lots=non'])):
     ps.append(subprocess.Popen([X, '--dossier=' + tempfile.mkdtemp(), '--mot_de_passe=Test-1234', f'--port={14410 + k}', '--seuil_parallele=1500', *o, *sys.argv[4:]], stdout=subprocess.DEVNULL, stderr=(None if k == 0 else subprocess.DEVNULL)))
@@ -27,6 +27,11 @@ for nom, nb in (('T', 6000), ('U', 3000)):
     tous(f'create table {nom}({D})')
     for a in range(0, nb, 500): tous(f'insert {nom} values ' + ','.join(ligne(i) for i in range(a, a + 500)))
 tous('delete T where id % 97 = 5'); tous('update T set d = d + 1, v = null where id % 101 = 7')
+# S : rangée par k, en groupes de lignes voisines ; S2 : la même, avec quelques lignes mal placées à la fin
+C = 'k, id, i, b, s, t, d, e, m, f, j, h, v, n, o'
+for nom in ('S', 'S2'):
+    tous(f'create table {nom}({D.replace("not null primary key", "not null")}, primary key(k, id))'); tous(f'insert {nom}({C}) select {C} from (select top 100000 {C.replace("k, id", "k / 3 k, id")} from T order by k / 3, id) z')
+tous(f'insert S2({C}) select {C.replace("k, id", "k / 40, id + 10000")} from U where id % 50 = 1')
 def ch(*l): return R.choice(l)
 def nombre(p, a):
     if p <= 0 or R.random() < .3: return ch(a + ch('i', 'b', 's', 't', 'd', 'e', 'm', 'f', 'k', 'i', 'd'), str(R.randrange(-20, 20)), f'{R.randrange(500) / 100:.2f}', a + 'd', a + 'k')
@@ -80,7 +85,24 @@ def premiers():
         return f'select {t}{a}id, {ks[0]} c, {nombre(1, a)}, {texte(a)} from {j}{w} order by ' + ', '.join([ch(ks[0], 'c') + sens()] + [k + sens() for k in ks[1:]] + [a + 'id' + sens()]) + fin
     g = a + ch('k', 'i', 's', 'id'); ag = agr(a)
     return f'select {t}{g}, {ag} c, count(*) from {j}{w} group by {g} order by {ch("c", ag, "count(*)", nombre(0, "") if False else g)}{sens()}, {g}{fin}'
+def suite():
+    ## regroupement par la première clé d'une table rangée, avec HAVING
+    a = 'x.'; h = ch('count(*)', 'sum(x.s)', 'max(x.i)', 'avg(x.d)', 'min(x.e)', 'sum(x.k)', 'max(x.j)', 'count(x.i)', 'sum(x.i)+count(*)')
+    c = f"'{ch('2020-06-01', '2022-01-15')}'" if h == 'max(x.j)' else str(R.randrange(-20, 60))
+    ks = ch(['x.k'], ['x.k'], ['x.k', 'x.id'], ['x.id'], ['x.j']); w = f' where {cond(1, a)}' if R.random() < .5 else ''
+    q = f'select {",".join(ks + [agr(a) for _ in range(ch(0, 1, 2))])} from {ch("S", "S2", "T")} x{w} group by {",".join(ks)} having {h} {ch(">", "<", "=", "<>")} {c}' + (f' or {ks[0]} = {ks[0]} and count(*) = 1' if R.random() < .2 else '')
+    return f'select id, k from T where k in ({q})' if ks == ['x.k'] and q.startswith('select x.k from') else q
+def avant():
+    ## la clé primaire d'une table regroupe ce qu'une autre lui apporte : le serveur peut regrouper avant de joindre
+    b = 'y.'; ag = [ch('count(*)', f'count({b}i)', f'sum({nombre(1, b)})', f'avg({b}d)', f'min({b}j)', f'max({texte(b)})', f'count(distinct {b}{ch("i", "v")})', f'sum({b}s*{b}i)', f'count({b}v)+max({b}i)', f'sum({nombre(1, b)})-min({b}e)', 'sum(isnull(y.i,1))') for _ in range(ch(1, 2, 3))]
+    l = ['x.id'] + [f'x.{c}' for c in R.sample(['v', 'i', 'd', 'j', 'n', 'k'], ch(0, 1, 3))]; c = f' and {cond(1, b)}' if R.random() < .5 else ''
+    j = ch(f'U x left join T y on x.id=y.k{c}', f'U x left join T y on y.k=x.id{c}', f'U x join T y on x.id=y.k{c}', f'T y, U x where x.id=y.k{c}', f'T x, U y where y.k=x.id{c}', f'U x, T y, T z where x.id=y.k and z.id=x.k{c}', f'U x join T z on z.id=x.k join T y on y.k=x.id join S w on w.k=y.t', f'U x, T y, U w where x.id=y.k and w.id=y.t{c}', f'T x left join S y on x.id=y.k{c}')
+    if ' z' in j: l += ch(['z.v'], ['z.i', 'z.d'], [])
+    h = f' having {ch("count(*)", "sum(y.s)", "max(y.i)", "count(y.i)", "x.id")} {ch(">", "<")} {R.randrange(0, 40)}' if R.random() < .3 else ''
+    q = f'{",".join(ch(l, l[1:] + l[:1]) + ag)} from {j} group by {",".join(l)}{h}'
+    return (f'select top {R.randrange(1, 50)} ' + q + f' order by {ch("x.id", ag[0] + ", x.id", "count(*) desc, x.id")}') if R.random() < .3 else 'select ' + q
 def requete():
+    if R.random() < NEUF: return ch(suite, avant)()
     r = R.random(); a = 'x.'
     if r < .2: return ch(decoule, premiers)()
     r = R.random()
@@ -101,9 +123,9 @@ def rep(c, q):
     try:
         c.execute(q); r = c.fetchall()
         # après une jointure, la ligne qui donne son écriture à un groupe (abc ou ABC) dépend de l'ordre : on ne la compare pas
-        if ' join ' in q: r = [tuple(x.casefold().rstrip() if isinstance(x, str) else x for x in l) for l in r]
+        if ' join ' in q or ', ' in q.split(' from ')[1].split(' where ')[0]: r = [tuple(x.casefold().rstrip() if isinstance(x, str) else x for x in l) for l in r]
         # l'ordre des additions de réels aussi
-        if ' join ' in q: r = [tuple(float('%.11g' % x) if isinstance(x, float) else x for x in l) for l in r]
+        if ' join ' in q or ', ' in q.split(' from ')[1].split(' where ')[0]: r = [tuple(float('%.11g' % x) if isinstance(x, float) else x for x in l) for l in r]
         return [d[1] for d in c.description], sorted(repr(tuple(0.0 if type(x) is float and x == 0 else x for x in l)) for l in r)       # 0.0 et -0.0 sont égaux : lequel est le maximum dépend de l'ordre
     except pymssql.Error as e: return 'erreur', e.args[0], (str(e.args[1])[:150] if e.args[0] in (0, 50000) else '')
 def diff(a, b):

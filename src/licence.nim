@@ -3,7 +3,7 @@
 ## Nom du produit, licence, et écriture des sources sur disque
 import std/[os, strutils]
 const
-  VersionProgramme* = "1.14.0"
+  VersionProgramme* = "1.16.0"
   VersionProduit* = "15.0.2000.5"
   Copyright* = "Copyright (C) 2026 Jean-Marc Quéré, http://sonaliwan.fr"
   Spdx* = "SPDX-License-Identifier: AGPL-3.0-only"

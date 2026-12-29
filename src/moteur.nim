@@ -42,6 +42,7 @@ type
     mn*, mx*: int64
     bits*: seq[uint64]
     h*: HashSet[int64]
+    tamis*: seq[uint64]         ## avec h : un bit par valeur possible, à peu près
   EnsJ* = ref object           ## valeurs rendues par la sous-requête d'un IN, exécutée une fois
     t*: SqlType
     vide*, nul*: bool
@@ -193,6 +194,12 @@ type
     imgs*: seq[tuple[t: Tbl, r: Rows]]      ## images d'avant des lignes verrouillées une à une, table par table
     appPris*: bool              ## a demandé un verrou d'application
     aTenir*: Besoins            ## tables de la prochaine instruction partagée
+    analyses*: HashSet[string]  ## tables, déclencheurs et procédures déjà suivis pour la remplir
+    enModule*, toutX*: bool     ## suit le corps d'un déclencheur ; toute lecture demande la table pour soi
+    seqs*: seq[tuple[d: Db, o: Obj]]      ## séquences avancées, à écrire avec la validation
+    suites*: seq[tuple[t: Tbl, ev: string, ins, del: Rows, cols: seq[string]]]      ## lignes touchées par cascade : leurs déclencheurs partiront à la fin
+    tranche*: tuple[a, b: int, vue: bool]           ## le prochain parcours complet se limite à ces lignes ; vue : il en a tenu compte
+    reperes*: tuple[t: Tbl, p: int]       ## lignes repérées d'avance : celles que d'autres ont changées depuis sont dans t.journal, à partir de p
     apiEnCours*: bool           ## appel d'une procédure de curseur : ce qu'elle lit n'est pas connu d'avance
     saves*: Table[string, tuple[u: int, w: int64]]
     tbls*: seq[Tbl]             ## tables où cette session détient quelque chose
@@ -246,6 +253,8 @@ type
     tvfQ*: Select               ## fonction en ligne : requête déjà filtrée, pour le prochain appel
     ridAlias*: string
     filtres*: seq[ClesJ]       ## clés déjà réunies d'une jointure, qui filtrent la lecture de la source suivante
+    attente*, tours*: int      ## numéro de l'attente d'un verrou en cours, et nombre de fois où le blocage a été constaté
+    cycle*: seq[tuple[id, attente, tours: int]]      ## cycle d'attentes aperçu, à confirmer
     ensembles*: seq[EnsJ]
     precalc*: seq[Precalc]
     nomsOn*: seq[tuple[src: Src, hors, sur: HashSet[string]]]      ## jointures externes de la requête : noms cités ailleurs que dans leur ON, et dans leur ON

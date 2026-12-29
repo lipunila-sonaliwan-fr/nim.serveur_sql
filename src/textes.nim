@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 ## JSON (chemins), XML (chemins simples), LIKE, recherche de mots.
-import std/[json, math, strutils, unicode, sets, tables, algorithm, sequtils]
+import std/[bitops, json, math, strutils, unicode, sets, tables, algorithm, sequtils]
 import valeurs, inverse, racines
 export racines
 
@@ -25,16 +25,27 @@ proc likeFixe*(p: string): LikeFixe =
   for c in p: (if c in {'[', '_'}: return nil)
   result = LikeFixe(debut: p.len > 0 and p[0] == '%', fin: p.len > 0 and p[^1] == '%')
   for x in p.split('%'): (if x.len > 0: result.bouts.add x.toLowerAscii)
-proc essai*(m: LikeFixe, s: string): int =
+proc essai*(m: LikeFixe, s: pointer, n: int): int =
   ## 1 : convient, 0 : non, -1 : à juger autrement (texte trop long ou pas en ASCII)
   const Max = 512
-  let n = s.len
   if n > Max: return -1
   var b {.noinit.}: array[Max + 32, uint8]
   var u = 0'u8
-  let p = cast[ptr UncheckedArray[uint8]](s.cstring)
+  var haut = 0'u64
+  let p = cast[ptr UncheckedArray[uint8]](s)
   {.push checks: off.}
-  for i in 0 ..< n:
+  # huit lettres à la fois, dans un mot de 64 bits
+  template lire(q: pointer): uint64 = (var w {.noinit.}: uint64; copyMem(addr w, q, 8); w)
+  template minuscules(w: uint64): uint64 = w or (((w + 0x3f3f3f3f3f3f3f3f'u64) and not (w + 0x2525252525252525'u64) and 0x8080808080808080'u64) shr 2)
+  var o = 0
+  while o + 8 <= n:
+    let w = lire(addr p[o])
+    haut = haut or w
+    let x = minuscules(w)
+    copyMem(addr b[o], unsafeAddr x, 8)
+    o += 8
+  if (haut and 0x8080808080808080'u64) != 0: return -1
+  for i in o ..< n:
     let c = p[i]
     u = u or c
     b[i] = c + (uint8(c - 65'u8 < 26'u8) shl 5)
@@ -52,25 +63,24 @@ proc essai*(m: LikeFixe, s: string): int =
       if k == dernier and not m.fin: return int(i == n)
       continue
     if k == dernier and not m.fin: return int(equalMem(addr b[n - l], x.cstring, l))
-    let (c0, c1) = (x[0].uint8, x[l - 1].uint8)
+    let (c0, c1) = (x[0].uint64 * 0x0101010101010101'u64, x[l - 1].uint64 * 0x0101010101010101'u64)
+    let fin = n - l
     var trouve = false
-    while i <= n - l:
-      # seize places d'un coup : la première et la dernière lettre conviennent-elles quelque part ?
-      let (q, q2) = (cast[ptr array[16, uint8]](addr b[i]), cast[ptr array[16, uint8]](addr b[i + l - 1]))
-      var v {.noinit.}: array[16, uint8]
-      for j in 0 .. 15: v[j] = (q[j] xor c0) or (q2[j] xor c1)
-      var z {.noinit.}: array[2, uint64]
-      copyMem(addr z[0], addr v[0], 16)
-      template nul(w: uint64): bool = ((w - 0x0101010101010101'u64) and not w and 0x8080808080808080'u64) != 0
-      if nul(z[0]) or nul(z[1]):
-        for j in 0 .. min(15, n - l - i):
-          if v[j] == 0 and equalMem(addr b[i + j], x.cstring, l): (trouve = true; i += j; break)
-        if trouve: break
-      i += 16
+    while i <= fin and not trouve:
+      # la première et la dernière lettre conviennent-elles à l'une de ces huit places ?
+      let v = (lire(addr b[i]) xor c0) or (lire(addr b[i + l - 1]) xor c1)
+      var z = (v - 0x0101010101010101'u64) and not v and 0x8080808080808080'u64
+      while z != 0:
+        let j = (when cpuEndian == littleEndian: countTrailingZeroBits(z) shr 3 else: countLeadingZeroBits(z) shr 3)
+        if i + j > fin: break
+        if equalMem(addr b[i + j], x.cstring, l): (trouve = true; i += j; break)
+        z = z and (when cpuEndian == littleEndian: z - 1 else: not (1'u64 shl (63 - countLeadingZeroBits(z))))
+      if not trouve: i += 8
     if not trouve: return 0
     i += l
   {.pop.}
   1
+proc essai*(m: LikeFixe, s: string): int = m.essai(s.cstring, s.len)
 proc likeMatch*(s, p: string, esc: Rune, hasEsc: bool, c = 0'i16): bool =
   let co = c
   if (c and (CollCS or CollBin)) == 0 and not hasEsc and isAscii(s) and isAscii(p) and '[' notin p: return likeSimple(s, p)

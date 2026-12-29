@@ -46,6 +46,7 @@ proc rowBlk(t: Tbl, r: int, who: int, m: LkMode): int =
     if l.x != 0 and l.x != who and (l.xm or m in {lkU, lkX}): return l.x
     if m == lkX: (for q in l.s: (if q != who: return q))
 
+var attentes = 0                ## numéro de la dernière attente ; vTx
 proc deadlock(s: Sess) =
   ## cycle d'attentes : la session de moindre priorité, puis la moins engagée, est sacrifiée
   var cyc = @[s]
@@ -58,7 +59,13 @@ proc deadlock(s: Sess) =
     if q == nil or q in cyc: return
     cyc.add q
     w = srv.waits.getOrDefault(w, 0)
-  if w != s.id: return
+  if w != s.id: (s.cycle = @[]; return)
+  # chacun ne corrige sa note qu'à son réveil : un cycle fait de notes périmées n'est pas un interblocage. Il est réel si tous ses membres,
+  # restés dans la même attente, ont constaté de nouveau qu'ils sont bloqués : aucun n'a pu rendre ou prendre un verrou entre-temps
+  let vu = cyc.mapIt((id: it.id, attente: it.attente, tours: it.tours))
+  if s.cycle.len != vu.len or (0 ..< vu.len).anyIt(vu[it].id != s.cycle[it].id or vu[it].attente != s.cycle[it].attente): (s.cycle = vu; return)
+  if (0 ..< vu.len).anyIt(vu[it].tours <= s.cycle[it].tours): return
+  s.cycle = @[]
   var v = cyc[0]
   for x in cyc: (if x.victim: return)
   for x in cyc: (if (x.prio, x.undo.len) < (v.prio, v.undo.len): v = x)
@@ -78,7 +85,9 @@ proc attendre(s: Sess, t: Tbl, row: int, m: LkMode, blk: proc(): int, presse = f
   try:
     while b != 0:
       withLock vTx:                    # la liste des attentes est commune
+        if srv.waits.getOrDefault(s.id, 0) == 0: (inc attentes; s.attente = attentes; s.tours = 0; s.cycle = @[])
         srv.waits[s.id] = b
+        inc s.tours
         if not s.victim: s.deadlock
       if s.victim:
         s.victim = false; s.doomed = s.tran > 0
@@ -101,9 +110,21 @@ proc tblGrant(s: Sess, t: Tbl, m: LkMode) =
   s.note t
   for l in t.tl.mitems: (if l.who == s.id: (l.m.incl m; return))
   t.tl.add TblLk(who: s.id, m: {m})
+var sauvegardes = 0             ## sauvegardes qui attendent leurs verrous
 proc lockTbl*(s: Sess, t: Tbl, m: LkMode, presse = false) =
   if t.prive: return
+  if mode == mPartage and not t.acces.tient(true):
+    # l'analyse de l'instruction n'avait pas prévu cette table : le moteur entier, par prudence
+    when defined(verif):
+      let i = s.instr
+      stderr.writeLine "NON PREVUE ", t.fullName, " ", m, " ", (if i != nil: i.src[][i.pos ..< min(i.fin, i.src[].len)] else: "")
+      quit 9
+    monter()
   for h in t.mine(s.id): (if m in Couvre[h]: return)
+  if atomicLoadN(addr sauvegardes, ATOMIC_RELAXED) > 0 and s.tbls.len == 0:
+    # une sauvegarde attend son tour : qui ne tient encore rien la laisse passer, donc personne ne peut la croiser
+    let d = t.dbOf
+    if d != nil: s.attendre(t, -1, m, proc(): int = (if d.sauve == s.id: 0 else: d.sauve), presse)
   s.attendre(t, -1, m, proc(): int = t.tblBlk(s.id, m), presse)
   s.tblGrant(t, m)
 proc lockX*(s: Sess, t: Tbl) = s.lockTbl(t, lkSch)          ## modification de structure : personne d'autre, même en lecture sale
@@ -291,7 +312,16 @@ proc endStmt(s: Sess) =
     else:
       exclusif: rendreU()
     s.tmpU = @[]
-  if s.tran == 0 and s.inExpr == 0 and s.inStmt == 0 and s.tbls.len > 0: s.unlock
+  if s.tran == 0 and s.inExpr == 0 and s.inStmt == 0:
+    if s.seqs.len > 0:                  # SELECT NEXT VALUE FOR, ou transaction annulée : la séquence, elle, a avancé
+      var b: string
+      acquire(vSeq)
+      try:
+        for (d, o) in s.seqs: b.wObj(d, o)
+        s.seqs = @[]
+        writeWal(b, sur = false)
+      finally: release(vSeq)
+    if s.tbls.len > 0: s.unlock
 
 # ---------------------------------------------------------------- mode de lecture
 proc snapshotTs(s: Sess): int64 =

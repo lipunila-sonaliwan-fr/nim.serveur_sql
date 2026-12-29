@@ -1179,7 +1179,8 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
       if o.cur > o.mx or o.cur < o.mn:
         if not o.cycle: raise err(11728, "The sequence object '" & o.name & "' has reached its minimum or maximum value. Restart the sequence object to allow new values to be generated.")
         o.cur = (if o.inc > 0: o.mn else: o.mx)
-      ses.wal.wObj(ses.resolve(e.parts).db, o)
+      if ses.tran > 0 and ses.ddl: ses.wal.wObj(ses.resolve(e.parts).db, o)        # elle vient peut-être d'être créée par cette transaction
+      elif not ses.seqs.anyIt(it.o == o): ses.seqs.add (ses.resolve(e.parts).db, o)
       iv(o.cur))
   if e.parts.len == 2 and e.parts[0].toUpperAscii == "$PARTITION":
     let o = s.findObj(@[e.parts[1]])

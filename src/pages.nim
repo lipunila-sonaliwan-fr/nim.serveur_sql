@@ -61,14 +61,23 @@ type
     tempDir*: string
     shared*: TempSpace            ## objets volatils communs : ##tables, vues indexées, tables SCHEMA_ONLY
     tReads*, tWrites*: int        ## pages lues et écrites dans les espaces temporaires
+  Paquet* = object                ## entiers serrés : lo + p[i] × dv, sur w octets chacun (0 : tous égaux à lo)
+    lo*: int64
+    dv*: uint64
+    w*: int8
+    p*: seq[uint8]
   ColK* = enum kInt, kFlt, kDict, kVal
   Seg* = ref object of PagedObj
     k*: ColK
     n*: int
-    nul*: seq[uint8]
+    nul*: seq[uint8]              ## vide si serre et sans NULL
+    serre*: bool                  ## tel qu'il vient du disque : entiers et rangs dans paq ; une modification l'ouvre
+    paq*: Paquet                  ## kInt, kVal dense : les valeurs ; kDict : les rangs dans dict
     ints*: seq[int64]
     flts*: seq[float]
     codes*: seq[int32]
+    txt*: string                  ## kDict serré, textes presque tous différents : bout à bout, au lieu de dict
+    pos*: seq[uint32]             ## où commence chacun ; et la fin du dernier
     dict*: seq[ref string]
     dmap*: Table[string, int32]
     vals*: seq[Value]             ## kVal : valeurs, tant que dense est faux
@@ -333,24 +342,78 @@ proc close*(sp: TempSpace) =
     sp.pf.f.close
     try: removeFile(sp.path) except OSError: discard
     sp.pf = nil
+var rendu: int64                  ## mémoire du processus après la dernière restitution
 when defined(linux):
   proc malloc_trim(garde: csize_t): cint {.importc, header: "<malloc.h>".}
-  var rendu: int64                ## mémoire du processus après la dernière restitution
   proc residente(): int64 =
     ## octets que le processus occupe vraiment
     try: (let f = open("/proc/self/statm"); result = parseBiggestInt(f.readLine.split(' ')[1]) * 4096; f.close)
     except IOError, ValueError, OSError: discard
+  proc rendreAuSysteme() = discard malloc_trim(0)
+elif defined(windows):
+  type Compteurs = object         ## PROCESS_MEMORY_COUNTERS
+    cb, defauts: uint32
+    pointe, presente: csize_t
+    autres: array[4, csize_t]
+    engagee, pointeEngagee: csize_t
+  proc processus(): pointer {.importc: "GetCurrentProcess", stdcall, dynlib: "kernel32".}
+  proc compter(h: pointer, c: ptr Compteurs, n: uint32): int32 {.importc: "K32GetProcessMemoryInfo", stdcall, dynlib: "kernel32".}
+  proc heapmin(): cint {.importc: "_heapmin", header: "<malloc.h>".}
+  proc residente(): int64 =
+    ## mémoire engagée par le processus : Windows peut en avoir retiré une part de la mémoire vive, elle compte quand même
+    var c: Compteurs
+    c.cb = sizeof(c).uint32
+    if compter(processus(), addr c, c.cb) != 0: result = max(c.engagee, c.presente).int64
+  proc rendreAuSysteme() = discard heapmin()
+elif defined(macosx):
+  {.emit: """/*INCLUDESECTION*/
+#include <mach/mach.h>
+#include <malloc/malloc.h>
+""".}
+  proc residente(): int64 =
+    ## l'empreinte que montre le Moniteur d'activité
+    {.emit: """
+    task_vm_info_data_t v;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n) == KERN_SUCCESS) `result` = (NI64)v.phys_footprint;
+    """.}
+  proc rendreAuSysteme() = {.emit: "malloc_zone_pressure_relief(NULL, 0);".}
+else:
+  proc residente(): int64 = 0
+  proc rendreAuSysteme() = discard
+var ecart: int                    ## octets occupés sans être inscrits au cache : arrondis et trous de l'allocateur, catalogue, travail en cours
+const EcartMin = 256 shl 20       ## sous cette limite de cache, inutile d'être si précis
+proc permis(): int {.inline.} = pool.limit - atomicLoadN(addr ecart, ATOMIC_RELAXED)
+proc fixerLimite*(n: int) =
+  pool.limit = n
+  ecart = (if n >= EcartMin: n div 16 else: 0)
+proc mesurer() =
+  ## la limite vaut pour tout ce que le serveur occupe : le cache se fait plus petit de ce qu'il ne compte pas. Au-delà d'un quart, il
+  ## évincerait tout sans rien y gagner
+  if pool.limit < EcartMin: return
+  var r = residente()
+  if r == 0: return
+  if r - utilise() > max(pool.limit div 12, 200_000_000) and r > rendu + pool.limit div 40:
+    # l'allocateur garde pour lui ce qui a été libéré par petits morceaux : le rendre au système
+    rendreAuSysteme()
+    r = residente()
+    rendu = r
+  elif r < rendu: rendu = r
+  atomicStoreN(addr ecart, max(0, min(int(r) - utilise(), pool.limit div 4)), ATOMIC_RELAXED)
 proc restituer*() =
-  ## l'allocateur garde pour lui ce qui a été libéré par petits morceaux ; après un gros travail, le rendre au système
-  when defined(linux):
+  ## après un gros travail
+  if pool.limit >= EcartMin: mesurer()
+  else:
     let r = residente()
-    if r - utilise() > 500_000_000 and r > rendu + 200_000_000: (discard malloc_trim(0); rendu = residente())
+    if r - utilise() > 500_000_000 and r > rendu + 200_000_000: (rendreAuSysteme(); rendu = residente())
     elif r < rendu: rendu = r
 proc evictSeul(need: int) =
   ## le monde est arrêté
-  if pool.limit <= 0 or utilise() + need <= pool.limit: return
+  if pool.limit <= 0 or utilise() + need <= permis(): return
+  mesurer()
+  if utilise() + need <= permis(): return
   if souple and utilise() + need < pool.seuil: return
-  let goal = max(0, pool.limit - need - pool.limit div 16)
+  let goal = max(0, permis() - need - pool.limit div 16)
   if pool.tempDir == "" and pool.main == nil: return      # mémoire seule
   var vict: seq[Paged]
   var bytes = 0
@@ -406,9 +469,9 @@ proc evict*(need: int) =
   ## horloge : une page touchée depuis le dernier passage a droit à un tour de plus.
   ## Point sûr : l'appelant ne tient aucune adresse dans une page non épinglée.
   souffler()
-  if pool.limit <= 0 or utilise() + need <= pool.limit: return
+  if pool.limit <= 0 or utilise() + need <= permis(): return
   arreter()
-  try: (evictSeul(need); restituer())
+  try: (evictSeul(need); mesurer())
   finally: repartir()
 proc dropClean*() =
   ## vide le cache (DBCC DROPCLEANBUFFERS) : la prochaine lecture viendra du disque
@@ -511,28 +574,81 @@ proc packInts(s: var string, v: seq[int64], nul: seq[uint8]) =
   for i, x in v:
     var u = if nul[i] == 0: (cast[uint64](x) - cast[uint64](lo)) div dv else: 0'u64
     copyMem(addr s[o + i * w], addr u, w)       # petit-boutiste
-proc unpackInts(r: var Rd, n: int): seq[int64] =
-  let lo = r.rI
+proc lirePaquet(r: var Rd, n: int): Paquet =
+  ## les entiers restent serrés en mémoire comme sur disque ; ils se déplient à la lecture
+  result.lo = r.rI
   let b = r.s[r.i].ord; inc r.i
-  let w = b and 15
-  let dv = (if (b and 16) != 0: 10_000_000'u64 elif (b and 32) != 0: 864_000_000_000'u64 else: 1'u64)
-  result = newSeq[int64](n)
-  if w == 0: (for x in result.mitems: x = lo)
-  else:
-    let p = cast[ptr UncheckedArray[byte]](addr r.s[r.i])
-    template each(t: typedesc) =
-      for i in 0 ..< n: (var u: t; copyMem(addr u, addr p[i * sizeof(t)], sizeof(t)); result[i] = cast[int64](cast[uint64](lo) + uint64(u) * dv))
-    case w
+  result.w = int8(b and 15)
+  result.dv = (if (b and 16) != 0: 10_000_000'u64 elif (b and 32) != 0: 864_000_000_000'u64 else: 1'u64)
+  let k = result.w.int * n
+  if k > 0:
+    result.p = newSeqUninit[uint8](k)
+    copyMem(addr result.p[0], addr r.s[r.i], k)
+    r.i += k
+proc un*(q: Paquet, i: int): int64 {.inline.} =
+  ## l'entier de rang i
+  template mot(t: typedesc): int64 = (block:
+    var u {.noinit.}: t
+    copyMem(addr u, unsafeAddr q.p[i * sizeof(t)], sizeof(t))
+    cast[int64](cast[uint64](q.lo) + uint64(u) * q.dv))
+  case q.w
+  of 0: q.lo
+  of 1: mot(uint8)
+  of 2: mot(uint16)
+  of 4: mot(uint32)
+  else: mot(uint64)
+proc deplier*[T](q: Paquet, a, n: int, but: ptr UncheckedArray[T]) =
+  ## les entiers a ..< a + n
+  {.push checks: off.}
+  let (lo, dv) = (cast[uint64](q.lo), q.dv)
+  template each(t: typedesc) =
+    let p = cast[ptr UncheckedArray[t]](unsafeAddr q.p[a * sizeof(t)])
+    if dv == 1: (for i in 0 ..< n: but[i] = cast[T](lo + uint64(p[i])))
+    else: (for i in 0 ..< n: but[i] = cast[T](lo + uint64(p[i]) * dv))
+  if n > 0:
+    case q.w
+    of 0: (for i in 0 ..< n: but[i] = cast[T](lo))
     of 1: each(uint8)
     of 2: each(uint16)
     of 4: each(uint32)
     else: each(uint64)
-    r.i += w * n
+  {.pop.}
+proc choisir*[T](q: Paquet, sel: ptr UncheckedArray[int32], n: int, but: ptr UncheckedArray[T]) =
+  ## les entiers dont sel donne les rangs
+  {.push checks: off.}
+  let (lo, dv) = (cast[uint64](q.lo), q.dv)
+  template each(t: typedesc) =
+    let p = cast[ptr UncheckedArray[t]](unsafeAddr q.p[0])
+    if dv == 1: (for i in 0 ..< n: but[i] = cast[T](lo + uint64(p[sel[i]])))
+    else: (for i in 0 ..< n: but[i] = cast[T](lo + uint64(p[sel[i]]) * dv))
+  if n > 0:
+    case q.w
+    of 0: (for i in 0 ..< n: but[i] = cast[T](lo))
+    of 1: each(uint8)
+    of 2: each(uint16)
+    of 4: each(uint32)
+    else: each(uint64)
+  {.pop.}
+proc deplies(q: Paquet, n: int): seq[int64] =
+  result = newSeqUninit[int64](n)
+  if n > 0: q.deplier(0, n, cast[ptr UncheckedArray[int64]](addr result[0]))
+proc serrer(xs: seq[int64], nul: seq[uint8]): Paquet =
+  var s: string
+  s.packInts(xs, nul)
+  var r = Rd(s: s, i: 0)
+  result = r.lirePaquet(xs.len)
 
 # ---------------------------------------------------------------- segments de colonne
 proc cost(v: Value): int {.inline.} = 17 + (if v.kind in {vStr, vBin}: v.s[].len + 40 elif v.kind == vDec: 48 else: 0)
+proc nbTextes*(g: Seg): int {.inline.} = (if g.pos.len > 0: g.pos.len - 1 else: g.dict.len)
+proc texte*(g: Seg, k: int): ref string {.inline.} =
+  if g.pos.len == 0: return g.dict[k]
+  let (a, b) = (g.pos[k].int, g.pos[k + 1].int)
+  new result
+  result[] = newStringUninit(b - a)
+  if b > a: copyMem(addr result[][0], unsafeAddr g.txt[a], b - a)
 proc size(g: Seg): int =
-  result = g.nul.len + g.ints.len * 8 + g.flts.len * 8 + g.codes.len * 4 + 200
+  result = g.nul.len + g.paq.p.len + g.ints.len * 8 + g.flts.len * 8 + g.codes.len * 4 + g.txt.len + g.pos.len * 4 + 200
   for s in g.dict: result += s[].len + 40
   for v in g.vals: result += v.cost
 method isMain*(g: Seg): bool = g.main0
@@ -540,6 +656,14 @@ method encode*(g: Seg): string =
   result.add chr(ord(g.k))
   result.wI g.n
   var any = false
+  if g.serre:
+    # les tableaux ouverts, le temps d'écrire
+    let o = Seg(k: g.k, n: g.n, nul: g.nul, dict: g.dict, flts: g.flts, dense: g.dense, ech: g.ech)
+    o.nul.setLen g.n
+    if g.pos.len > 0: (o.dict = @[]; for k in 0 ..< g.nbTextes: o.dict.add g.texte(k))
+    if g.k == kDict: (o.codes = newSeqUninit[int32](g.n); (if g.n > 0: g.paq.deplier(0, g.n, cast[ptr UncheckedArray[int32]](addr o.codes[0])))) elif g.k == kInt or g.dense: o.ints = g.paq.deplies(g.n)
+    elif g.k == kVal: o.vals = g.vals
+    return o.encode
   for x in g.nul: (if x != 0: (any = true; break))
   result.add (if any: '\1' else: '\0')
   if any:
@@ -589,37 +713,44 @@ method encode*(g: Seg): string =
 proc decode(g: Seg, bin: bool, s: sink string) =
   var r = Rd(s: s, i: 1)
   g.n = r.rI.int
-  g.nul = newSeqOfCap[uint8](g.n); g.nul.setLen g.n
   let any = r.s[r.i] == '\1'; inc r.i
+  g.serre = true
   if any:
+    g.nul = newSeqOfCap[uint8](g.n); g.nul.setLen g.n
     for i in 0 ..< g.n: g.nul[i] = uint8((r.s[r.i + i div 8].ord shr (i and 7)) and 1)
     r.i += (g.n + 7) div 8
   case g.k
-  of kInt: g.ints = r.unpackInts(g.n)
+  of kInt: g.paq = r.lirePaquet(g.n)
   of kFlt: (g.flts = newSeq[float](g.n); (if g.n > 0: copyMem(addr g.flts[0], addr r.s[r.i], 8 * g.n)))
   of kDict:
     var ls = newSeq[int](r.rI.int)
     for x in ls.mitems: x = r.rI.int
+    # presque tous différents : une seule zone de texte, au lieu d'une allocation chacun
+    if ls.len > 16 and ls.len > g.n div 2:
+      var t = 0
+      g.pos = newSeqUninit[uint32](ls.len + 1)
+      for i, x in ls: (g.pos[i] = t.uint32; t += x)
+      g.pos[^1] = t.uint32
+      g.txt = r.s[r.i ..< r.i + t]; r.i += t
+      ls.setLen 0
     g.dict = newSeqOfCap[ref string](ls.len)
     for x in ls:
       var q: ref string
       new q
       q[] = r.s[r.i ..< r.i + x]; r.i += x
       g.dict.add q
-    let cs = r.unpackInts(g.n)
-    g.codes = newSeq[int32](g.n)
-    for i, x in cs: g.codes[i] = x.int32
+    g.paq = r.lirePaquet(g.n)
   of kVal:
     let ok = r.s[r.i] == '\1'; inc r.i
     if ok:
       g.ech = r.rI.int
-      g.ints = r.unpackInts(g.n)
+      g.paq = r.lirePaquet(g.n)
       g.dense = true
     else:
       g.vals = newSeq[Value](g.n)
-      for i in 0 ..< g.n: (if g.nul[i] == 0: g.vals[i] = r.rV)
+      for i in 0 ..< g.n: (if not any or g.nul[i] == 0: g.vals[i] = r.rV)
 method unload*(g: Seg) =
-  g.nul = @[]; g.ints = @[]; g.flts = @[]; g.codes = @[]; g.dict = @[]; g.vals = @[]; g.dense = false
+  g.nul = @[]; g.ints = @[]; g.flts = @[]; g.codes = @[]; g.dict = @[]; g.txt = ""; g.pos = @[]; g.vals = @[]; g.dense = false; g.serre = false; g.paq = Paquet()
   g.dmap = initTable[string, int32]()
 proc bring(g: Seg, bin: bool) =
   charger(g, 4096):
@@ -632,16 +763,37 @@ proc get*(c: ColData, i: int): Value {.inline.} =
   if not pret(g): g.bring(c.bin)
   chaud(g)
   let j = i and (SegRows - 1)
-  if g.nul[j] != 0: return Null
+  if g.nul.len > 0 and g.nul[j] != 0: return Null
+  template entier(): int64 = (if g.serre: g.paq.un(j) else: g.ints[j])
+  template rang(): int = (if g.serre: g.paq.un(j).int else: g.codes[j].int)
   case c.k
   of kInt:
-    if c.dt: Value(kind: vDT, i: g.ints[j]) elif c.bit: Value(kind: vInt, i: g.ints[j], aux: 1) else: Value(kind: vInt, i: g.ints[j])
+    if c.dt: Value(kind: vDT, i: entier()) elif c.bit: Value(kind: vInt, i: entier(), aux: 1) else: Value(kind: vInt, i: entier())
   of kFlt: Value(kind: vFloat, f: g.flts[j])
-  of kDict: (if c.bin: Value(kind: vBin, s: g.dict[g.codes[j]]) else: Value(kind: vStr, aux: c.coll, s: g.dict[g.codes[j]]))
-  of kVal: (if g.dense: decimal(g.ints[j], g.ech) else: g.vals[j])
+  of kDict: (if c.bin: Value(kind: vBin, s: g.texte(rang())) else: Value(kind: vStr, aux: c.coll, s: g.texte(rang())))
+  of kVal: (if g.dense: decimal(entier(), g.ech) else: g.vals[j])
 proc serrer(g: Seg) =
-  ## segment plein : des décimaux de même échelle tiennent huit fois moins de place en entiers
-  if g.k != kVal or g.dense or not g.loaded: return
+  ## segment plein : entiers sur aussi peu d'octets que possible ; des décimaux de même échelle deviennent des entiers
+  if g.serre or not g.loaded: return
+  if g.k == kInt:
+    g.paq = serrer(g.ints, g.nul); g.ints = @[]; g.serre = true
+    g.account(g.size)
+    return
+  if g.k == kDict:
+    var xs = newSeqUninit[int64](g.n)
+    for i in 0 ..< g.n: xs[i] = g.codes[i]
+    g.paq = serrer(xs, g.nul); g.codes = @[]; g.serre = true
+    if g.dict.len > 16 and g.dict.len > g.n div 2:
+      var t = 0
+      g.pos = newSeqUninit[uint32](g.dict.len + 1)
+      for i, x in g.dict: (g.pos[i] = t.uint32; t += x[].len)
+      g.pos[^1] = t.uint32
+      g.txt = newStringOfCap(t)
+      for x in g.dict: g.txt.add x[]
+      g.dict = @[]
+    g.account(g.size)
+    return
+  if g.k != kVal or g.dense: return
   var sc = -1
   for i, v in g.vals:
     if g.nul[i] != 0: continue
@@ -649,14 +801,28 @@ proc serrer(g: Seg) =
     sc = v.d.scale
   var xs = newSeq[int64](g.n)
   for i, v in g.vals: (if g.nul[i] == 0: xs[i] = (if v.d.neg: -int64(v.d.lo) else: int64(v.d.lo)))
-  g.ints = xs; g.vals = @[]; g.ech = max(sc, 0); g.dense = true
+  g.paq = serrer(xs, g.nul); g.vals = @[]; g.ech = max(sc, 0); g.dense = true; g.serre = true
   g.account(g.size)
 proc ouvrir(g: Seg) =
-  ## avant une modification : les décimaux redeviennent des valeurs
-  if not g.dense: return
-  g.vals = newSeq[Value](g.n)
-  for i in 0 ..< g.n: (if g.nul[i] == 0: g.vals[i] = decimal(g.ints[i], g.ech))
-  g.ints = @[]; g.dense = false
+  ## avant une modification : une case par valeur
+  if not g.serre: return
+  g.nul.setLen g.n
+  case g.k
+  of kInt: g.ints = g.paq.deplies(g.n)
+  of kDict:
+    g.codes = newSeq[int32](g.n)
+    if g.n > 0: g.paq.deplier(0, g.n, cast[ptr UncheckedArray[int32]](addr g.codes[0]))
+    if g.pos.len > 0:
+      g.dict = newSeqOfCap[ref string](g.nbTextes + 1)
+      for k in 0 ..< g.nbTextes: g.dict.add g.texte(k)
+      g.txt = ""; g.pos = @[]
+  of kVal:
+    if g.dense:
+      g.vals = newSeq[Value](g.n)
+      for i in 0 ..< g.n: (if g.nul[i] == 0: g.vals[i] = decimal(g.paq.un(i), g.ech))
+      g.dense = false
+  of kFlt: discard
+  g.paq = Paquet(); g.serre = false
   g.account(g.size)
 proc epingler*(c: ColData, sg: int) =
   ## charge le segment sg et l'empêche de quitter la mémoire, jusqu'à liberer

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
-"""Une requête répétée ne doit pas faire grossir le serveur (Linux). Lance son propre serveur, port 14423.
+"""Une requête répétée ne doit pas faire grossir le serveur (Linux, ou Windows sous Wine). Lance son propre serveur, port 14423.
    python3 tests/memoire.py [exécutable]"""
 import atexit, os, subprocess, sys, tempfile, time, pymssql
 X = sys.argv[1] if len(sys.argv) > 1 else 'bin/serveur'; P = 14423; D = tempfile.mkdtemp(prefix='memoire')
@@ -37,6 +37,7 @@ CAS = {
  'fenêtres': "select max(r) from (select row_number() over(partition by g order by m) r, sum(m) over(partition by g) s from a) z",
  'rollup, pivot': "select g % 10, v, sum(m) from a group by rollup(g % 10, v)",
  'cte récursive': "with r as (select 1 n union all select n + 1 from r where n < 2000) select sum(n) from r option (maxrecursion 0)",
+ 'cte récursive, écriture': "with r as (select 1 n union all select n + 1 from r where n < 2000) update a set g = g from a join r on r.n = a.id where a.id < 9 option (maxrecursion 0)",
  'vue, sous-requête liée': "select count(*) from va where s > (select avg(m) from a where a.g = va.g)",
  'fonctions, apply': "select sum(dbo.f1(id)) from a where id < 2000; select count(*) from (select top 20 * from a) a cross apply f2(a.id)",
  'procédure, erreurs': "exec p1 3000; select * from absente; exec('select 1 +')",

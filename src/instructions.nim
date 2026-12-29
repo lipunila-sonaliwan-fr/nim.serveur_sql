@@ -60,11 +60,19 @@ proc walValide(s: Sess) =
   ## écrit la validation ; si elle échoue, rien n'est validé
   if s.walKo: raise err(9002, "The transaction log could not be written during a partial rollback. Roll back the transaction.", 17, 2)
   var pos = 0'i64
-  if s.txId == 0: pos = writeWal(s.wal, sur = false)
-  else:
-    var b = "C"
-    b.wI s.txId; b.add s.wal
-    pos = writeWal(b, sur = false)
+  let sq = s.seqs.len > 0
+  if sq:
+    # leur état au moment d'écrire, une session à la fois : dans le journal, une séquence ne recule jamais
+    acquire(vSeq)
+    for (d, o) in s.seqs: s.wal.wObj(d, o)
+    s.seqs = @[]
+  try:
+    if s.txId == 0: pos = writeWal(s.wal, sur = false)
+    else:
+      var b = "C"
+      b.wI s.txId; b.add s.wal
+      pos = writeWal(b, sur = false)
+  finally: (if sq: release(vSeq))
   s.walFin
   if pos > 0 and srv.cfg.fsync:
     # le disque est lent : les tables sont rendues pendant qu'il écrit. Les verrous de lignes, eux, tiennent jusqu'au bout
@@ -142,6 +150,7 @@ template atomic*(s: Sess, body: untyped) =
     dec s.inStmt
     if solo: atomicDec srv.activeTx
     if not okk:
+      s.suites = @[]
       if s.undo.len >= u0: (s.undoTo(u0); (if auto and s.tran == 0: s.walFin else: s.walCoupe(w0)))
       if auto and s.tran == 0: (s.undo.clear; s.unlock; autoCkpt())
     elif auto and s.tran == 0:
@@ -314,22 +323,30 @@ proc fire(s: Sess, tr: seq[Obj], t: Tbl, ins, del: Rows, cols: seq[string]) =
       s.stat("trig" & o.name, "Déclencheur", o.schema & "." & o.name):
         if n != nil: n.read += ins.len + del.len
         s.rowcount = max(ins.len, del.len)
-        if auto: inc s.tran; inc srv.activeTx
+        if auto: inc s.tran; atomicInc srv.activeTx
         s.enTantQue(o):
           s.hoist(o.st.body)
           discard s.runBody(o.st.body)
         if auto:
           if s.tran == 0: raise err(3609, "The transaction ended in the trigger. The batch has been aborted.")
-          dec s.tran; dec srv.activeTx
+          dec s.tran; atomicDec srv.activeTx
         elif s.tran == 0: raise err(3609, "The transaction ended in the trigger. The batch has been aborted.")
     except SqlErr as e:
-      if auto and s.tran > 0: s.tran = 0; dec srv.activeTx
+      if auto and s.tran > 0: s.tran = 0; atomicDec srv.activeTx
       elif s.tran > 0 and s.xabort: s.doomed = true
       if s.xabort: e.abat = true
       raise e
     finally: s.xabort = xa; s.frame = fr; dec s.nest; dec s.inExpr
     s.rowcount = rc
 
+proc apres(s: Sess, t: Tbl, key, ev: string, ins, del: Rows, cols: seq[string]) =
+  ## les déclencheurs AFTER, une fois toutes les cascades faites : d'abord ceux des tables atteintes en dernier, enfin ceux de la cible
+  let l = move s.suites
+  for i in countdown(l.high, 0): s.fire(s.triggers(okey(l[i].t.schema, l[i].t.name), l[i].ev, "AFTER"), l[i].t, l[i].ins, l[i].del, l[i].cols)
+  s.fire(s.triggers(key, ev, "AFTER"), t, ins, del, cols)
+proc suite(s: Sess, c: Tbl, ev: string, ins, del: Rows, cols: seq[string]) =
+  if del.len > 0: s.suites.add (c, ev, ins, del, cols)
+proc attentifs(s: Sess, c: Tbl, ev: string): bool = c.logged and s.triggers(okey(c.schema, c.name), ev, "AFTER").len > 0
 proc coerceNoeud(v: Value, t: SqlType): Value =
   ## lève 493 si la valeur est une ligne de .nodes(), qui n'a de sens que pour les méthodes XML
   if v.kind == vStr and v.s[].startsWith("\2"): convertTo(v, t, ty(tNVarchar, -1)) else: v
@@ -430,7 +447,7 @@ proc insertRows(s: Sess, t: Tbl, cols: seq[int], types: seq[SqlType], rows: Rows
   if not last.isNull:
     s.frame.identity = last
     s.derniereId = last
-    if t.logged: s.wal.add 'N'; s.wal.wI t.id; s.wal.wI t.lastId
+    if t.logged: s.wal.add 'n'; s.wal.wI t.id; s.wal.wI t.lastId
   discard big0
 
 proc deleteRows(s: Sess, t: Tbl, ids: seq[int32], verb = "DELETE", want = true): Rows
@@ -463,8 +480,12 @@ proc deleteRows(s: Sess, t: Tbl, ids: seq[int32], verb = "DELETE", want = true):
       let k = s.findStable(c, f.cols, v)
       if k.len == 0: continue
       case f.onDel
-      of "CASCADE": s.lockTbl(c, lkIX); discard s.deleteRows(c, k.ids32, want = false)
-      of "SET NULL": (s.lockTbl(c, lkIX); var rr: Rows; (for _ in k: rr.add newSeq[Value](f.cols.len)); var tt: seq[SqlType]; (for q in f.cols: tt.add c.cols[q].typ); discard s.updateRows(c, k.ids32, f.cols, rr, tt))
+      of "CASCADE":
+        s.lockTbl(c, lkIX)
+        let (n, voulu) = (s.suites.len, s.attentifs(c, "DELETE"))
+        let d = s.deleteRows(c, k.ids32, want = voulu)
+        if voulu: (s.suite(c, "DELETE", nil, d, @[]); (if s.suites.len > n + 1: s.suites.insert(s.suites.pop, n)))         # avant ses propres cascades
+      of "SET NULL": (s.lockTbl(c, lkIX); var rr: Rows; (for _ in k: rr.add newSeq[Value](f.cols.len)); var tt: seq[SqlType]; (for q in f.cols: tt.add c.cols[q].typ); let voulu = s.attentifs(c, "UPDATE"); let z = s.updateRows(c, k.ids32, f.cols, rr, tt, want = voulu); (if voulu: s.suite(c, "UPDATE", z.ins, z.del, f.cols.mapIt(lc(c.cols[it].name)))))
       else: raise err(547, "The " & verb & " statement conflicted with the REFERENCE constraint \"" & f.name & "\". The conflict occurred in database \"" & s.db.name & "\", table \"" & c.fullName & "\", column '" & c.cols[f.cols[0]].name & "'.")
 proc updateRows(s: Sess, t: Tbl, ids: seq[int32], cols: seq[int], vals: Rows, types: seq[SqlType], want = true): tuple[ins, del: Rows] =
   let tc = s.tctx(t)
@@ -534,7 +555,9 @@ proc updateRows(s: Sess, t: Tbl, ids: seq[int32], cols: seq[int], vals: Rows, ty
         var tt: seq[SqlType]
         for _ in k: rr.add nv
         for q in f.cols: tt.add c.cols[q].typ
-        discard s.updateRows(c, k.ids32, f.cols, rr, tt)
+        let (n, voulu) = (s.suites.len, s.attentifs(c, "UPDATE"))
+        let z = s.updateRows(c, k.ids32, f.cols, rr, tt, want = voulu)
+        if voulu: (s.suite(c, "UPDATE", z.ins, z.del, f.cols.mapIt(lc(c.cols[it].name))); (if s.suites.len > n + 1: s.suites.insert(s.suites.pop, n)))
       else: raise err(547, "The UPDATE statement conflicted with the REFERENCE constraint \"" & f.name & "\". The conflict occurred in database \"" & s.db.name & "\", table \"" & c.fullName & "\", column '" & c.cols[f.cols[0]].name & "'.")
 proc coerceUpd(t: Tbl, i: int, v: Value, frm: SqlType): Value =
   if v.isNull and not t.cols[i].nullable: raise err(515, "Cannot insert the value NULL into column '" & t.cols[i].name & "', table '" & t.fullName & "'; column does not allow nulls. UPDATE fails.", 16, 2)
@@ -547,7 +570,10 @@ proc withScope(s: Sess, st: Stmt): Scope =
   for x in st.ctes:
     let d = CteDef(c: x, scope: result)
     let ns = Scope(level: -1, parent: result, ctes: {lc(x.name): d}.toTable)
-    if x.sel.setop == "UNION ALL": d.scope = ns; s.recursive(d, newCtx(s))
+    if x.sel.setop == "UNION ALL":
+      d.scope = ns
+      try: s.recursive(d, newCtx(s))
+      finally: d.scope = result        # rompt le cycle entre d et sa portée
     result = ns
 proc targetOf(s: Sess, st: Stmt): tuple[t: Tbl, alias: string, key: string, view: Obj] =
   let nm = st.tgt.parts
@@ -677,6 +703,10 @@ proc doInsert(s: Sess, st: Stmt) =
     let old = s.sink
     s.sink = k
     try: s.runStmts(@[st.exec]) finally: s.sink = old
+    if s.inExpr == 0 and mode == mPartage:
+      # maintenant la table visée, et ce que ses déclencheurs touchent
+      s.aTenir = default(Besoins); s.analyses.clear; s.enModule = false
+      if t != nil and view == nil and (t.prive or s.ecritureOk(st, t, 0)): (besoins = s.aTenir; changer()) else: monter()
     r = if k.rels.len > 0: Rel(cols: k.rels[0].cols) else: Rel(cols: @[])
     for x in k.rels: r.rows.add x.rows
     if k.rels.len == 0: s.rowcount = 0; s.sink.done((if s.nocount: -1 else: 0), 0xC3); return
@@ -699,7 +729,16 @@ proc doInsert(s: Sess, st: Stmt) =
       r.rows.add y
     for tt in types: r.cols.add RCol(typ: tt)
   else:
+    # la source se calcule sans tenir la table visée, sauf si elle la lit : les autres peuvent y travailler pendant ce temps
+    let tout = besoins
+    var allege = mode == mPartage and s.inExpr == 0 and s.inStmt == 0 and t != nil and view == nil and not t.prive and st.sel.frm.len > 0
+    if allege:
+      s.lockDml(t, st.tgt.hints, 0)
+      s.aTenir = default(Besoins); s.analyses.clear; s.enModule = false
+      allege = s.partOk(st.sel, 1) and st.ctes.allIt(s.partOk(it.sel, 1))
+      if allege: (besoins = s.aTenir; changer())
     r = s.masquer(s.execSelect(st.sel, s.withScope(st), newCtx(s)))
+    if allege: (besoins = tout; changer())
   if r.cols.len != cols.len and not st.flag: raise err((if st.cols.len == 0: 213 else: 120), (if st.cols.len == 0: "Column name or number of supplied values does not match table definition." else: "The select list for the INSERT statement contains " & (if r.cols.len < cols.len: "fewer" else: "more") & " items than the insert list. The number of SELECT values must match the number of INSERT columns."))
   if st.top != nil: (let k = s.evalK(st.top).i.int; (if r.rows.len > k: r.rows.setLen k))
   var ts: seq[SqlType]
@@ -724,7 +763,7 @@ proc doInsert(s: Sess, st: Stmt) =
       if t.logged:
         var cn: seq[string]
         for x in t.cols: cn.add lc(x.name)
-        s.fire(s.triggers(key, "INSERT", "AFTER"), t, ins, nil, cn)
+        s.apres(t, key, "INSERT", ins, nil, cn)
     s.rowcount = r.rows.len
   s.sink.done((if s.nocount: -1 else: s.rowcount), 0xC3)
 
@@ -788,6 +827,65 @@ proc ligneCourante(s: Sess, st: Stmt, t: Tbl, alias: string): tuple[r: Rel, ctx:
   rel.cols.add RCol(name: "$rid", alias: alias, typ: ty(tInt), o: 9999, hidden: true)
   rel.rows.add t.getRow(r) & @[iv(r)]
   (rel, newCtx(s), Scope(cols: rel.cols, parent: base, level: 0))
+const RepererMin = (when defined(petits): 2 else: 20_000)
+proc reperer(s: Sess, st: Stmt, t: Tbl, alias: string): bool =
+  ## UPDATE et DELETE d'une grande table sans index utile : chercher les lignes en la partageant, par lots, puis ne la prendre pour soi que
+  ## le temps d'écrire. La recherche ordinaire se refait alors sur ces seules lignes, et sur celles que d'autres ont changées entre-temps
+  if mode != mPartage or s.inExpr > 0 or t.prive or t.live < RepererMin or st.s != "" or st.frm.len > 0 or st.ctes.len > 0 or st.where == nil or st.tgt.hints.len > 0: return
+  if s.isolation notin ["READ COMMITTED", "READ UNCOMMITTED"] or s.candidats.t != nil or srv.cfg.sansLots or t.mass != nil or t.noImg != 0: return
+  var bon = true
+  walk(st.where, proc(x: Expr): bool =
+    if x.sel != nil or x.k == ekFunc and (x.parts.len > 1 or x.s.toUpperAscii in ["NEWID", "RAND", "NEWSEQUENTIALID", "CRYPT_GEN_RANDOM"]): bon = false
+    bon)
+  if not bon: return
+  var ps: seq[Expr]
+  conj(st.where, ps)
+  for p in ps:
+    if p.k in {ekBin, ekInList, ekLike, ekBetween}:
+      for x in p.a:
+        let c = (if x.k == ekCol: t.colIdx(x.parts[^1]) else: -1)
+        if c < 0: continue
+        for ix in t.ixs: (if not ix.disabled and ix.keys.len > 0 and ix.keys[0].c == c: return)
+        for ix in t.autoIx.values: (if ix.keys.len > 0 and ix.keys[0].c == c: return)
+  let tout = besoins
+  besoins = default(Besoins)
+  besoins.demander(t.acces, s.toutX)
+  changer()
+  atomicInc t.suiveurs
+  result = true
+  var l: seq[int32]
+  let rc = s.ridsCur
+  s.ridsCur = @[(t, alias)]
+  try:
+    let q = Select(src: st.src, pos: -2 - st.pos, items: @[SelItem(e: Expr(k: ekCol, parts: @[alias, "$rid"], src: st.src), alias: "$rid")], frm: @[Src(k: tsName, parts: st.tgt.parts, alias: alias, hints: @["NOLOCK"])], where: st.where)
+    # par tranches : entre deux, ceux qui attendent la table pour y écrire passent
+    let fin = t.alive.len
+    var (a, pas) = (0, 1024)
+    while a < fin:
+      let t0 = getMonoTime()
+      s.tranche = (a, min(fin, a + pas), false)
+      s.ridsCur = @[(t, alias)]
+      let r = s.execSelect(q, nil, newCtx(s))
+      for i in 0 ..< r.rows.len: l.add r.rows[i][0].i.int32
+      if not s.tranche.vue: break           # un index temporaire a tout trouvé d'un coup
+      a += pas
+      let ms = (getMonoTime() - t0).inMilliseconds
+      if ms < 25: pas *= 4 elif ms > 120: pas = max(512, pas div 2)
+      s.ceder
+  except SqlErr as e:
+    atomicDec t.suiveurs
+    if s.cancel or s.halted or s.victim: raise e
+    result = false                        # une ligne en cours de modification par un autre n'est peut-être pas calculable : la recherche ordinaire tranchera
+  finally: (s.ridsCur = rc; s.tranche = (0, 0, false))
+  if not result: (besoins = tout; changer(); return)
+  s.reperes = (t, t.journal.len)
+  besoins = tout
+  changer()
+  s.candidats = (t, l, "Lignes repérées")
+proc finReperer(s: Sess, t: Tbl) =
+  atomicDec t.suiveurs
+  s.reperes.t = nil
+  if s.candidats.t == t: s.candidats.t = nil
 proc majLignes(s: Sess, st: Stmt, t: Tbl, alias, key: string, cteQ: Select)
 proc doUpdate(s: Sess, st: Stmt) =
   let dist = s.cibleDistante(st)
@@ -839,6 +937,8 @@ proc majLignes(s: Sess, st: Stmt, t: Tbl, alias, key: string, cteQ: Select) =
   if st.output.len > 0: (for x in st.output: namesE(x.e, need))
   s.atomic:
     s.lockDml(t, st.tgt.hints, 0)
+    let rep = cteQ == nil and s.reperer(st, t, alias)
+    defer: (if rep and s.reperes.t == t: s.finReperer(t))
     let (r, c, sc) = (if st.s != "": s.ligneCourante(st, t, alias) elif cteQ == nil: s.rowsFor(st, t, alias, need) else: (block:
       s.ridTbl = t; s.ridAlias = cteQ.frm[0].alias
       let base = s.withScope(st)
@@ -846,6 +946,7 @@ proc majLignes(s: Sess, st: Stmt, t: Tbl, alias, key: string, cteQ: Select) =
       let x = try: s.execSelect(f, base, newCtx(s)) finally: s.ridTbl = nil
       for z in x.cols.mitems: z.alias = alias
       (x, newCtx(s), Scope(cols: x.cols, parent: base, level: 0))))
+    if rep: s.finReperer(t)
     s.lockDml(t, st.tgt.hints, r.rows.len)
     let rid = sc.findIn(@[(if cteQ == nil: "$rid" else: "rid0")])
     var cols: seq[int]
@@ -912,7 +1013,7 @@ proc majLignes(s: Sess, st: Stmt, t: Tbl, alias, key: string, cteQ: Select) =
           let tip = "UPDATE|" & t.fullName & "|" & cn.join(",") & "|" & $ids.len & "|" & $t.live
           if tip notin n.tips: n.tips.add tip
       s.output(st, t, res.ins, res.del, srcR)
-      if t.logged: s.fire(s.triggers(key, "UPDATE", "AFTER"), t, res.ins, res.del, cn)
+      if t.logged: s.apres(t, key, "UPDATE", res.ins, res.del, cn)
     s.rowcount = ids.len
   s.sink.done((if s.nocount: -1 else: s.rowcount), 0xC5)
 
@@ -949,7 +1050,7 @@ proc doDelete(s: Sess, st: Stmt) =
           for y in r.rows: ids.add y[0].i.int32
           let del = s.deleteRows(bt, ids)
           s.output(st, bt, nil, del)
-          s.fire(s.triggers(okey(bt.schema, bt.name), "DELETE", "AFTER"), bt, nil, del, @[])
+          s.apres(bt, okey(bt.schema, bt.name), "DELETE", nil, del, @[])
           s.rowcount = ids.len
         s.sink.done((if s.nocount: -1 else: s.rowcount), 0xC4)
         return
@@ -958,7 +1059,10 @@ proc doDelete(s: Sess, st: Stmt) =
   if st.output.len > 0: (for x in st.output: namesE(x.e, need))
   s.atomic:
     s.lockDml(t, st.tgt.hints, 0)
+    let rep = s.reperer(st, t, alias)
+    defer: (if rep and s.reperes.t == t: s.finReperer(t))
     let (r, c, sc) = (if st.s != "": s.ligneCourante(st, t, alias) else: s.rowsFor(st, t, alias, need))
+    if rep: s.finReperer(t)
     s.lockDml(t, st.tgt.hints, r.rows.len)
     let rid = sc.findIn(@["$rid"])
     var ids: seq[int32]
@@ -980,7 +1084,7 @@ proc doDelete(s: Sess, st: Stmt) =
         del = s.deleteRows(t, ids, want = st.output.len > 0 or t.logged and s.triggers(key, "DELETE", "AFTER").len > 0)
         if n != nil: n.read += r.rows.len; n.outp += ids.len; n.pages += t.pages(ids.len)
       s.output(st, t, nil, del)
-      if t.logged: s.fire(s.triggers(key, "DELETE", "AFTER"), t, nil, del, @[])
+      if t.logged: s.apres(t, key, "DELETE", nil, del, @[])
     s.rowcount = ids.len
     discard c
   s.sink.done((if s.nocount: -1 else: s.rowcount), 0xC4)
@@ -1070,6 +1174,8 @@ proc doMerge(s: Sess, st: Stmt) =
     s.rowcount = n1
     s.output(st, t, ins, del, srcR, act)
     if t.logged:
+      let l = move s.suites
+      for i in countdown(l.high, 0): s.fire(s.triggers(okey(l[i].t.schema, l[i].t.name), l[i].ev, "AFTER"), l[i].t, l[i].ins, l[i].del, l[i].cols)
       if iI.len > 0: s.fire(s.triggers(key, "INSERT", "AFTER"), t, iI, nil, @[])
       if uI.len > 0: s.fire(s.triggers(key, "UPDATE", "AFTER"), t, uI, uD, ucol)
       if dD.len > 0: s.fire(s.triggers(key, "DELETE", "AFTER"), t, nil, dD, @[])

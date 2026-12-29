@@ -304,13 +304,21 @@ proc doBackup(s: Sess, st: Stmt) =
         if s.poll != nil and s.poll(): (s.cancel = true; raise err(0, "Annulé par le client", 11))
         if s.cancelReq: s.check
         s.dormir(5)
-      var pris: seq[Tbl]
-      while true:                          # attendre un verrou laisse passer les autres : on revérifie la liste
-        var neuf = false
-        var l: seq[Tbl]
-        for o in d.objs.values: (if o.k == oTable and o.tbl notin pris: l.add o.tbl)
-        for t in l: (s.lockTbl(t, lkS); pris.add t; neuf = true)
-        if not neuf: break
+      # toutes les tables d'un coup, ou aucune : une transaction qui en touche plusieurs ne peut pas se croiser avec la sauvegarde
+      proc tables(): seq[Tbl] = (for o in d.objs.values: (if o.k == oTable: result.add o.tbl))
+      while d.sauve != 0:                  # une autre sauvegarde de la même base attend déjà
+        if s.poll != nil and s.poll(): (s.cancel = true; raise err(0, "Annulé par le client", 11))
+        if s.cancelReq: s.check
+        s.dormir(5)
+      d.sauve = s.id
+      atomicInc sauvegardes
+      try:
+        let l = tables()
+        if l.len > 0: s.attendre(l[0], -1, lkS, proc(): int = (for t in tables(): (let b = t.tblBlk(s.id, lkS); (if b != 0: return b))))
+        for t in tables(): s.tblGrant(t, lkS)
+      finally:
+        d.sauve = 0
+        atomicDec sauvegardes
       var vus: HashSet[string]
       for o in d.objs.values:
         var r = ""

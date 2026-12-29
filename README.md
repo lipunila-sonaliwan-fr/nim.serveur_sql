@@ -120,7 +120,7 @@ Et puisque nous parlons de partage, si ce travail vous intéresse, vous rend ser
 Car si la connaissance ne s'appauvrit jamais lorsqu'on la partage, le café qui accompagne les longues nuits de développement, lui, n'est malheureusement pas gratuit. Bonnes explorations, et surtout, bon débogage !
 
 Banc de mesure pour T-SQL : on y exécute ses procédures, on lit l'arbre des volumes, on corrige, puis on valide sur le vrai SQL Server.
-Nim pur, bibliothèque standard seulement (environ 14 400 lignes). Deux programmes : `serveur` et `console`.
+Nim pur, bibliothèque standard seulement (environ 20 800 lignes). Deux programmes : `serveur` et `console`.
 
 **Ce n'est pas un remplaçant de SQL Server en production** : lisez « Ce qui manque » avant de l'utiliser.
 
@@ -138,11 +138,71 @@ Ou renseignez `serveur.ini` (toute clé s'écrit aussi `--cle=valeur`). Autres o
 | `--sans-serveur` | s'arrête après les scripts |
 | `--dossier=memoire` | rien n'est écrit sur disque |
 | `--config f.ini` | autre fichier de configuration |
-| `--memoire_max_mo=512` | taille du cache de pages (`auto` : moitié de la mémoire vive ; `0` : sans limite) |
+| `--memoire_max_mo=512` | mémoire du serveur, cache compris (`auto` : moitié de la mémoire vive ; `0` : sans limite) |
 | `--reparer=oui` | journal abîmé : garde ce qui précède la partie illisible et copie l'original |
 
-Connexion : `Server=127.0.0.1,1433;User Id=sa;Password=…;Encrypt=no`.
-**`Encrypt=no` est indispensable** : le serveur ne sait pas chiffrer, et les pilotes récents chiffrent par défaut.
+Connexion : `Server=127.0.0.1,1433;User Id=sa;Password=…;TrustServerCertificate=yes` (chiffrée), ou `Encrypt=no` (en clair).
+
+## Chiffrement TLS
+
+`chiffrement` dans `serveur.ini`, ou `--chiffrement=…` :
+
+| Valeur | Effet |
+|---|---|
+| `non` | jamais de chiffrement |
+| `possible` (défaut) | le client choisit ; celui qui ne demande rien parle en clair |
+| `obligatoire` | tout est chiffré ; un client qui ne sait pas chiffrer est refusé |
+
+Le chiffrement est confié à **OpenSSL** (3 ou 1.1), non fourni. Placez ses deux bibliothèques dans le dossier de votre système :
+
+| Dossier | Système | Fichiers attendus |
+|---|---|---|
+| `linOS` | Linux | `libcrypto.so.3`, `libssl.so.3` |
+| `macOS` | macOS | `libcrypto.3.dylib`, `libssl.3.dylib` |
+| `winOS` | Windows | `libcrypto-3-x64.dll`, `libssl-3-x64.dll` |
+
+Le dossier est cherché à côté du programme, puis un niveau au-dessus (à la racine quand le programme est dans `bin`). `dossier_openssl` passe avant. Ensuite viennent les emplacements habituels : bibliothèques du système sous Linux, Homebrew (`brew install openssl@3`) et MacPorts sous macOS.
+Les deux fichiers doivent être de la même version et du même processeur que le programme. La console suit les mêmes règles ; le démarrage affiche le dossier retenu.
+
+S'il manque, `possible` prévient et continue en clair, `obligatoire` refuse de démarrer.
+
+Sans réglage, le serveur crée un certificat auto-signé, `certificat.pem` et `cle.pem` dans le dossier des données. Avec `certificat` et `cle_privee`, il présente le vôtre.
+Un certificat auto-signé protège d'une écoute, pas d'un faux serveur : pour cela, donnez `certificat.pem` au client (`ServerCertificate=` avec `Encrypt=strict` en ODBC 18, `--certificat` dans la console), ou employez un certificat signé par une autorité connue.
+
+TLS 1.2 en mode habituel, TLS 1.2 ou 1.3 en mode strict (TDS 8, `Encrypt=strict`). TLS 1.0 et 1.1 sont refusés.
+Console : chiffrée d'office si le serveur le permet ; `-N` exige un certificat vérifié, `-N -C` l'accepte sans vérifier, `-Ns` emploie le mode strict, `-Nn` reste en clair.
+Contrôle : `select encrypt_option, encrypt_protocol from sys.dm_exec_connections where session_id = @@spid`.
+
+## Comptes et droits
+
+Le compte de `serveur.ini` (`sa`) a tous les droits. Les autres se créent en T-SQL :
+
+    create login ana with password = 'Un-Mot-De-Passe';
+    use MaBase;
+    create user ana for login ana;
+    create role lecture; alter role lecture add member ana;
+    grant select on schema::dbo to lecture;
+    deny select on dbo.Salaire(Montant) to ana;
+
+Rôles fixes du serveur et des bases, `GRANT`, `DENY`, `REVOKE` (serveur, base, schéma, objet, colonne), `WITH GRANT OPTION`, `EXECUTE AS`, chaînes de propriété, masques de colonnes (`MASKED WITH`, permission `UNMASK`).
+Les mots de passe sont conservés hachés (PBKDF2-HMAC-SHA-512, 100 000 tours). Les comptes sont dans `donnees.sdb` ; les utilisateurs et droits d'une base suivent ses sauvegardes.
+Un schéma appartient à `dbo`, ou à l'utilisateur nommé par `CREATE SCHEMA … AUTHORIZATION` ; ses objets avec lui. `ALTER AUTHORIZATION` est refusé, sauf par `sp_changedbowner` pour une base.
+
+## Charger des fichiers
+
+    bulk insert dbo.Client from 'clients.csv' with (format = 'CSV', firstrow = 2);
+    select * from openrowset(bulk 'ventes*.parquet', format = 'PARQUET') v;
+    select * from openrowset(bulk 'clients.csv', format = 'CSV', header_row = true) c;
+
+CSV, textes délimités (UTF-8, UTF-16, Windows-1252 reconnus) et Parquet (Snappy, Gzip ou sans compression). Un chemin relatif part du dossier `imports`. Réservé à `sysadmin` et `bulkadmin`.
+
+## Historique des requêtes
+
+    exec sp_atlas_historique;                          les plus coûteuses, avec un constat et le script d'index
+    exec sp_atlas_historique @tri = 'evolution';       celles qui ralentissent
+    exec sp_atlas_historique @id = 12;                 une requête, heure par heure, et l'arbre de ses volumes
+
+Aussi par `sys.dm_exec_query_stats` et `sys.query_store_*`. Le suivi coûte environ une microseconde par requête.
 
 ## La console
 
@@ -247,8 +307,9 @@ Différences avec SQL Server :
 
 ## Plusieurs cœurs
 
-- **Sessions simultanées** : les `select`, les variables, les curseurs et le travail dans les tables `#temporaires` de sessions différentes s'exécutent en même temps. Une écriture dans une table permanente passe seule, entre deux groupes de lectures.
+- **Sessions simultanées** : les `select`, les variables, les curseurs et le travail dans les tables `#temporaires` de sessions différentes s'exécutent en même temps. Une écriture dans une table permanente ne retient que ceux qui emploient cette table ; plusieurs `commit` proches partagent la même attente du disque.
 - **Une seule grosse requête** : parcours, filtres, jointures, agrégats exacts, calculs et tris de plus de `seuil_parallele` lignes (20 000) se partagent entre les cœurs libres. L'arbre des volumes indique le nombre de fils.
+- **Par lots** : au-delà de 512 lignes, filtres et agrégats traitent 1 024 lignes à la fois, au fil de la lecture, sans garder les lignes. En cas de doute (dépassement, division par zéro), le calcul est refait ligne par ligne.
 - **Même résultat** : lignes, ordre, volumes et erreurs ne dépendent pas du nombre de cœurs. Les sommes de `float`, sensibles à l'ordre des additions, restent sur un seul.
 - **Réglages** : `coeurs` dans `serveur.ini` (`"auto"`, ou un nombre ; `1` : une instruction à la fois), `option (maxdop n)` pour une requête. État : `sys.dm_os_schedulers`, `sys.dm_os_workers`.
 - `kill`, `sp_who`, les connexions et `sp_atlas_verrous` n'attendent plus la fin d'une longue lecture.
@@ -302,9 +363,18 @@ Sous macOS, il faut les outils en ligne de commande de Xcode (`xcode-select --in
 
 L'archive contient des exécutables Linux et Windows. Sous macOS, compilez avant de lancer : `bin/serveur` y est au format Linux.
 
+## Recherche Lucene
+
+    CREATE LUCENE INDEX ix_articles ON dbo.article (id, titre, corps, prix)     -- la clé, puis les champs
+    SELECT * FROM lucene(ix_articles, N'titre:chat AND corps:"canapé rouge"~3 AND prix:[10 TO 20]')
+    SELECT id, score FROM lucene(ix_articles, N'chien~1 OR chat*', 1) ORDER BY score DESC
+    DROP LUCENE INDEX ix_articles ON dbo.article
+
+La fonction rend la clé et la valeur de chaque champ des lignes trouvées ; un troisième argument à 1 ajoute la colonne `score`. Sans champ précisé, un mot est cherché partout. `WITH (ANALYSEUR = 'francais')` ou `'anglais'` compare les racines des mots. C'est le langage de recherche de l'analyseur classique de Lucene, réécrit en Nim : les fichiers d'index de Lucene ne sont ni lus ni produits.
+
 ## Mesurer un traitement
 
-    SET STATISTICS TREE ON          -- alias : ARBRE, PROFILE, XML
+    SET STATISTICS TREE ON          -- alias : ARBRE
     EXEC dbo.ma_procedure           -- un jeu de résultats « arbre » s'ajoute à la fin du lot
     SET STATISTICS TREE OFF
     EXEC sp_atlas_conseils          -- améliorations proposées pour la dernière mesure
@@ -325,7 +395,16 @@ Conseils produits : index manquant (avec le script), filtre non indexable, conve
 
 **Ce qui se transpose à SQL Server : les volumes et la structure.** Les durées ne se transposent pas, les pages sont estimées, et le parcours choisi peut différer du plan réel. Confirmez toujours sur le vrai serveur.
 
-`SET STATISTICS IO` et `TIME` existent aussi.
+`SET STATISTICS IO` et `TIME` existent aussi. Pour un plan au format de SQL Server : `SET SHOWPLAN_XML ON` (estimé, rien n'est exécuté) ou `SET STATISTICS XML ON` (réel). Les coûts y sont indicatifs.
+
+## SQL Agent
+
+    EXEC msdb.dbo.sp_add_job @job_name = N'Nuit'
+    EXEC msdb.dbo.sp_add_jobstep @job_name = N'Nuit', @step_name = N'1', @database_name = N'Atelier', @command = N'DBCC CHECKDB'
+    EXEC msdb.dbo.sp_add_jobschedule @job_name = N'Nuit', @name = N'2 h', @freq_type = 4, @freq_interval = 1, @active_start_time = 020000
+    EXEC msdb.dbo.sp_add_jobserver @job_name = N'Nuit'
+
+Étapes T-SQL seulement, exécutées avec les droits du propriétaire du travail. `agent = "non"` dans `serveur.ini` arrête l'horloge.
 
 ## Ce qui fonctionne
 
@@ -337,7 +416,23 @@ Conseils produits : index manquant (avec le script), filtre non indexable, conve
 | Transactions | COMMIT, ROLLBACK, points de sauvegarde, cinq niveaux d'isolation, verrous de lignes et de tables, versions de lignes, interblocage (1205), LOCK_TIMEOUT (1222) |
 | Contraintes | clés, clés étrangères avec cascade, CHECK, DEFAULT, IDENTITY |
 | Tables temporelles | FOR SYSTEM_TIME |
-| JSON et XML | JSON_VALUE, JSON_QUERY, JSON_MODIFY, OPENJSON, FOR JSON ; .value, .query, .exist, .nodes, FOR XML (chemins simples) |
+| Fonctions récentes | GENERATE_SERIES, GREATEST, LEAST, DATE_BUCKET, STRING_SPLIT avec `ordinal`, PARSE, TRY_PARSE, COMPRESS, BASE64_ENCODE, REGEXP_LIKE et les autres REGEXP_…, fonctions de bits |
+| JSON et XML | JSON_VALUE, JSON_QUERY, JSON_MODIFY, JSON_OBJECT, JSON_ARRAY, JSON_OBJECTAGG, JSON_ARRAYAGG, JSON_CONTAINS, OPENJSON, FOR JSON ; .value, .query, .exist, .nodes, .modify, FOR XML, WITH XMLNAMESPACES ; XQuery avec typeswitch, treat as et validate |
+| Vecteurs, géographie | VECTOR_DISTANCE, VECTOR_NORM, VECTOR_NORMALIZE, VECTORPROPERTY, VECTOR_SEARCH, TOP … WITH APPROXIMATE, CREATE VECTOR INDEX ; méthodes de geometry et geography : STDistance, STArea, STIntersects, STContains, STUnion, STBuffer…, Point, Parse, STGeomFromText, UnionAggregate ; CREATE SPATIAL INDEX |
+| Index JSON | CREATE JSON INDEX : égalité, IN et intervalles de nombres sur JSON_VALUE, JSON_CONTAINS, JSON_PATH_EXISTS |
+| Plans | SET SHOWPLAN_XML, _TEXT, _ALL ; SET STATISTICS XML, PROFILE ; sys.dm_exec_query_plan |
+| SQL Agent | travaux, étapes T-SQL, planifications, historique, rôles de msdb |
+| Schémas XML | CREATE, ALTER, DROP XML SCHEMA COLLECTION ; colonnes, variables et paramètres `xml(collection)` contrôlés, valeurs par défaut posées, types vus par XQuery ; include (dossier des imports), key, unique, keyref ; pas redefine |
+| Imports | BULK INSERT et OPENROWSET(BULK) : textes, CSV, format natif de bcp, fichiers de format .fmt et XML, Parquet (Zstandard, LZ4, Snappy, Gzip) |
+| Serveurs liés | noms à quatre éléments, OPENQUERY, EXEC … AT, procédures distantes, vers un serveur TDS |
+| Transactions réparties | validation en deux temps entre exemplaires de ce serveur, reprise après panne des deux côtés ; un vrai SQL Server n'y entre qu'en dernier et sans garantie complète (option `one phase commit`) |
+| Déclencheurs DDL et LOGON | ON DATABASE, ON ALL SERVER, FOR LOGON, EVENTDATA() |
+| Audit | CREATE SERVER AUDIT vers un fichier, spécifications de serveur et de base, filtre WHERE, rotation, ON_FAILURE, sys.fn_get_audit_file |
+| Échecs de connexion | blocage par compte et par adresse, ALTER LOGIN … UNLOCK, LOGINPROPERTY |
+| Curseurs de l'API | sp_cursoropen, sp_cursorfetch, sp_cursor et les autres ; essayés avec le pilote ODBC de Microsoft |
+| Plein texte | CONTAINS, FREETEXT, CONTAINSTABLE, FREETEXTTABLE, par index inversé ; racines de mots en français et en anglais, LANGUAGE, FORMSOF |
+| Lucene | CREATE LUCENE INDEX sur une table ou une vue, fonction table lucene(index, expression) |
+| Opérateurs et chiffrement | `<<`, `>>`, `\|\|` ; ENCRYPTBYPASSPHRASE au format de SQL Server 2017, relecture de celui de 2008 |
 | Reprise | journal contrôlé ; après un arrêt brutal, seules les transactions validées reviennent |
 
 ## Accepté, mais pas comme dans SQL Server
@@ -348,26 +443,36 @@ Conseils produits : index manquant (avec le script), filtre non indexable, conve
 | Partitionnement | fonctions, schémas, `$PARTITION`, SWITCH, TRUNCATE par partition ; pas d'élimination de partition dans les lectures |
 | In-Memory OLTP | tables et procédures natives acceptées, jamais évincées du cache, limite mémoire appliquée (erreur 41805) ; pas de moteur séparé, mêmes verrous que les autres tables |
 | Vues indexées | résultat exact, mais recalculé en entier à chaque changement de la table |
-| Full-text | CONTAINS, FREETEXT, préfixes, NEAR ; pas d'index inversé, la table est parcourue |
-| Droits | GRANT, CREATE LOGIN, CREATE USER : acceptés avec un message « sans effet » |
+| Full-text | CONTAINS, FREETEXT, préfixes, NEAR ; l'index inversé est gardé dans `donnees.sdb` ; pas de dictionnaire de synonymes |
+| Index vectoriels, spatiaux, JSON | réels, gardés sur disque ; l'index vectoriel est approché |
+| Curseur DYNAMIC | rendu en KEYSET : la liste des lignes est figée à l'ouverture, leur contenu est relu |
+| Collations | règles de casse, d'accents et binaires réelles ; un seul ordre alphabétique pour toutes, celui du français. `_KS`, `_WS`, `_VSS` sont ignorés. Deux collations de mêmes règles se comparent sans erreur 468 |
+| Synonymes | réels, y compris vers une autre base ; GRANT sur un synonyme porte sur l'objet désigné |
+| WITH ENCRYPTION | texte masqué partout et brouillé sur disque, comme dans SQL Server : un voile, pas un chiffrement |
+| Statistiques, événements étendus, modèle de récupération | acceptés avec le message « sans effet » ; réglage `sans_effet` |
+| Tables externes, files, services, assemblages | **refusés** (erreur 40517) : la suite du script les chercherait en vain |
+| Politiques de sécurité, certificats, clés, `SET ENCRYPTION ON` | **refusés** (erreur 40517), pour ne pas faire croire à une protection |
 
 ## Ce qui manque
 
-- **Chiffrement TLS** : mot de passe et données circulent en clair. N'ouvrez pas le port hors d'un réseau de confiance.
-- **Authentification Windows, comptes multiples** : un seul compte, celui de la configuration.
-- **Écritures simultanées** : une seule instruction modifie les tables permanentes à la fois. Les lectures des sessions, elles, s'exécutent ensemble (voir « Plusieurs cœurs »).
+- **Chiffrement des données sur disque** : fichiers et sauvegardes sont en clair ; le chiffrement TLS ne couvre que le réseau.
+- **Authentification Windows ou externe** : comptes à mot de passe seulement, sans date d'expiration. Pas de sécurité au niveau des lignes.
+- **Fichiers importés** : ni Parquet en Brotli ou à colonnes imbriquées, ni adresses `https:`.
+- **Types** : pas de `hierarchyid`, ni d'arcs de cercle dans `geometry` et `geography`. Pas de tables de graphe, d'OPENXML, d'instantanés de base ni de registres (`LEDGER`).
+- **`sql_variant`** : la valeur est gardée, son type d'origine non ; pas de `SQL_VARIANT_PROPERTY`.
+- **Écritures simultanées** : dans des tables différentes, ensemble, déclencheurs et cascades compris ; dans la même table, la recherche des lignes se fait ensemble, l'écriture elle-même une instruction à la fois, et une longue lecture retient les écritures. Seuls les changements de structure, les écritures à travers une vue et les déclencheurs qui exécutent un texte SQL prennent encore tout le serveur.
 - **Sauvegardes** : toujours la base entière ; ni différentielle, ni journal, ni lecture des `.bak` de SQL Server.
 - **Taille d'une table** : 2,1 milliards de lignes au plus.
 - Canaux nommés, mémoire partagée, SQL Browser (nom `serveur\instance`) : utilisez l'adresse et le port.
-- SQL Agent, réplication, serveurs liés, CLR.
-- CONTAINSTABLE, FREETEXTTABLE, `.modify()`, WHERE CURRENT OF, curseurs côté serveur de l'API, déclencheurs DDL.
-- Plans d'exécution au format de SQL Server Management Studio.
+- Réplication, CLR, MS DTC, clés et certificats.
+- SQL Agent : ni courrier, ni opérateurs, ni étapes CmdExec ou PowerShell.
+- Index spéciaux : ni intervalles sur du JSON, ni tri par distance entre formes.
 
 **Identification.** Le serveur annonce la version que vous configurez, pour que les pilotes et outils l'acceptent. Il reste reconnaissable : `SERVERPROPERTY('moteur')` le nomme, et les manques ci-dessus se voient. SQL Server Management Studio et Azure Data Studio n'ont pas été essayés.
 
 ## Essais
 
-    pip install python-tds duckdb pyte
+    pip install python-tds pymssql duckdb pyarrow pyte
     bin/serveur --dossier=essai --mot_de_passe=Test-1234 --port=14330 &
     python3 tests/differentiel.py 1500 1     requêtes aléatoires comparées à DuckDB
     python3 tests/acces.py 1500 1            mêmes requêtes avec et sans index, vues, CTE, TOP trié, MIN, MAX
@@ -380,13 +485,43 @@ Conseils produits : index manquant (avec le script), filtre non indexable, conve
     python3 tests/sessions.py                débordements sur disque dans six sessions
     python3 tests/pannes_concurrentes.py 25  arrêts brutaux pendant des transactions simultanées
     python3 tests/grosses_transactions.py 1000000 64   UPDATE plus gros que la mémoire (Linux)
+    python3 tests/collation.py               COLLATE : colonnes, expressions, index, jointures, base
+    python3 tests/masse.py                   BULK INSERT et OPENROWSET, fichiers de DuckDB et pyarrow
+    python3 tests/droits.py                  comptes, rôles, permissions, EXECUTE AS, masques
+    python3 tests/reprise.py                 collations et droits après arrêt brutal, sauvegarde, restauration
+    python3 tests/historique.py              historique des requêtes et vues Query Store
+    python3 tests/fonctions.py               fonctions du langage comparées à Python (paquet google-re2 conseillé)
+    python3 tests/trompeurs.py               synonymes, WITH ENCRYPTION, SHOWPLAN, XQuery ; arrêt brutal et sauvegarde compris
+    python3 tests/langage.py                 varchar, opérateurs, chiffrement, curseurs, XML, plein texte, déclencheurs DDL (lxml et cryptography conseillés)
+    python3 tests/lies.py                    serveurs liés : deux serveurs, types, écritures, attentes, pannes
+    python3 tests/securite.py                blocage après des échecs, audit, déclencheurs LOGON
+    python3 tests/schemas.py                 schémas XML, typeswitch, documents au hasard (lxml conseillé)
+    python3 tests/curseurs.py                curseurs de l'API, par leur nom et par ODBC (mssql-python conseillé)
+    python3 tests/lucene.py                  index Lucene et index inversé, requêtes au hasard
+    python3 tests/index_disque.py            index inversés sur disque : redémarrages, arrêts brutaux, cache étroit
+    python3 tests/imports.py                 format natif, fichiers de format, Parquet Zstandard et LZ4 (pyarrow conseillé)
+    python3 tests/jointures.py               jointures au hasard, comparées à DuckDB
+    python3 tests/lots.py                    calcul par lots contre calcul ligne par ligne ; à refaire avec --memoire_tri_ko=64
+    python3 tests/objets.py                  json, vector, geometry, geography
+    python3 tests/index_speciaux.py          index vectoriels, spatiaux et JSON, avec et sans
+    python3 tests/speciaux_disque.py         ces index sur disque : arrêts brutaux, cache étroit, compactage
+    python3 tests/ecritures_simultanees.py   sessions qui écrivent ensemble : rien de perdu, qui attend qui
+    python3 tests/ecritures_liees.py         déclencheurs, cascades, historique, séquences : comptes exacts, arrêts brutaux
+    python3 tests/racines.py                 racines de mots, langues, mots vides
+    python3 tests/plans.py                   plans au format SQL Server, estimés et réels
+    python3 tests/agent.py                   SQL Agent : calendriers, reprises, droits
+    python3 tests/memoire.py                 requêtes répétées sans que la mémoire grandisse (Linux)
+    python3 tests/tpch.py 1                  les 22 requêtes de TPC-H, durées et réponses (tpchgen-cli, duckdb)
+    python3 tests/reparties.py               transactions réparties : trois serveurs, liaisons coupées, arrêts brutaux
+    python3 tests/tls.py                     chiffrement TLS, trois modes, écoute du réseau, messages malformés
     python3 tests/robustesse.py              verrous, interblocage, annulation, reprise
     python3 tests/ecritures.py 5 1           écritures aléatoires et arrêts brutaux
     python3 tests/arbre.py BASE "exec dbo.proc"
     nim c -r -d:release tests/tri.nim        tri externe
     nim c -r -d:release tests/btree.nim      ordre des clés et B+tree sous pression mémoire
-    nim c -d:panne -d:release -d:useMalloc -d:nimThreadStackSize=33554432 -o:/tmp/spanne src/serveur.nim
+    nim c -d:panne -d:release -d:useMalloc -o:/tmp/spanne src/serveur.nim
     python3 tests/pannes.py 60 1             arrêt brutal au milieu d'une écriture de page
+    python3 tests/pannes_index.py            la même chose pour les index inversés
 
 ## Remplacer @@version
 
@@ -401,6 +536,7 @@ Copyright (C) 2026 Jean-Marc Quéré, http://sonaliwan.fr
 | Code source, exécutables, scripts, essais | **AGPL-3.0-only** | `LICENSE.txt` |
 | Documentation (PDF, `LISEZMOI.md`, `LEGAL.md`) | **CC BY-SA 4.0** | `LICENSE-documentation.txt` |
 | Bibliothèque standard de Nim, liée aux exécutables | MIT | nim-lang.org |
+| OpenSSL, chargé s'il est présent, jamais fourni | Apache-2.0 (version 3) | openssl.org |
 
 `LEGAL.md` est une note juridique sur l'interopérabilité et la non-affiliation à Microsoft. `bin/serveur --licence` et `bin/console --licence` affichent la mention courte.
 

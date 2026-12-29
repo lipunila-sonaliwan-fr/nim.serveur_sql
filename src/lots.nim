@@ -58,7 +58,7 @@ type
     n: ptr UncheckedArray[uint8]        ## 1 : NULL ; nil si aucun
     ver: int                    ## sélection pour laquelle le registre est à jour
     base: ptr seq[Value]        ## colonne de Cols : ses valeurs, au rang bc (-1 : NULL)
-    d: ptr seq[ref string]      ## colonne de texte lue dans un segment : son dictionnaire, codes dans bc
+    d {.cursor.}: Seg           ## colonne de texte lue dans un segment : lui-même, pour ses textes ; leurs rangs dans bc
     bi: seq[int64]
     bf: seq[float]
     bb, bn: seq[uint8]
@@ -355,7 +355,7 @@ proc valeur(m: VM, q, i: int): Value {.inline.} =
     if r.d == nil: return r.bv[i]
     if r.n != nil and r.n[i] != 0: return Null
     let c {.cursor.} = m.un.tbl.data[m.un.map[o.col]]
-    return (if c.bin: Value(kind: vBin, s: r.d[][r.bc[i]]) else: Value(kind: vStr, aux: c.coll, s: r.d[][r.bc[i]]))
+    return (if c.bin: Value(kind: vBin, s: r.d.texte(r.bc[i])) else: Value(kind: vStr, aux: c.coll, s: r.d.texte(r.bc[i])))
   if o.cl == vcBool: return (if r.b[i] == 2: Null else: bv(r.b[i] == 1))
   if r.n != nil and r.n[i] != 0: return Null
   case o.cl
@@ -364,6 +364,7 @@ proc valeur(m: VM, q, i: int): Value {.inline.} =
   of vcDT: dtv(r.i[i])
   else: fv(r.f[i])
 {.push checks: off.}
+proc `+!`(p: cstring, k: int): pointer {.inline.} = cast[pointer](cast[int](p) + k)
 proc lireColonne(m: VM, q: int) =
   ## la colonne, aux rangs retenus du segment courant
   let r = addr m.r[q]
@@ -380,7 +381,7 @@ proc lireColonne(m: VM, q: int) =
     r.seg = m.ent
     let g {.cursor.} = cd.ch[m.seg]
     var x = 0'u8
-    for i in 0 ..< g.n: x = x or g.nul[i]
+    for i in 0 ..< g.nul.len: x = x or g.nul[i]
     r.me.setLen 1
     r.me[0] = x
   let g {.cursor.} = cd.ch[m.seg]
@@ -393,8 +394,10 @@ proc lireColonne(m: VM, q: int) =
   else: r.n = nil
   if o.cl == vcBoite:
     if cd.k == kDict:
-      r.d = addr g.dict
-      for i in 0 ..< n: r.bc[i] = g.codes[sel[i]]
+      r.d = g
+      if not g.serre: (for i in 0 ..< n: r.bc[i] = g.codes[sel[i]])
+      elif m.plein: g.paq.deplier(sel[0].int, n, cast[ptr UncheckedArray[int32]](addr r.bc[0]))
+      else: g.paq.choisir(sel, n, cast[ptr UncheckedArray[int32]](addr r.bc[0]))
     else:
       r.d = nil
       for i in 0 ..< n: r.bv[i] = cd.get(m.base + sel[i])
@@ -412,10 +415,12 @@ proc lireColonne(m: VM, q: int) =
       if nul and r.n[i] != 0: r.i[i] = 0
       elif not cd.get(m.base + sel[i]).enLot(o.cl, o.ech, r.i[i]): abandonner()
     return
-  if m.plein and not nul: r.i = cast[ptr UncheckedArray[int64]](addr g.ints[sel[0]])
+  if m.plein and not nul and not g.serre: r.i = cast[ptr UncheckedArray[int64]](addr g.ints[sel[0]])
   else:
     r.i = cast[ptr UncheckedArray[int64]](addr r.bi[0])
-    for i in 0 ..< n: r.i[i] = g.ints[sel[i]]
+    if not g.serre: (for i in 0 ..< n: r.i[i] = g.ints[sel[i]])
+    elif m.plein: g.paq.deplier(sel[0].int, n, r.i)
+    else: g.paq.choisir(sel, n, r.i)
     if nul: (for i in 0 ..< n: (if r.n[i] != 0: r.i[i] = 0))
 proc lireVec(m: VM, q: int) =
   ## la colonne, prise dans des lignes intermédiaires en colonnes
@@ -597,14 +602,21 @@ proc calculer(m: VM, q: int) =
       for i in 0 ..< n:
         let v = x.i[i]
         r.b[i] = (if v < mn or v > mx: 0'u8 else: (let d = v - mn; uint8((w[d shr 6] shr (d and 63)) and 1)))
-    else: (for i in 0 ..< n: r.b[i] = uint8(x.i[i] >= mn and x.i[i] <= mx and x.i[i] in k.h))
+    elif k.tamis.len > 0:
+      let w = cast[ptr UncheckedArray[uint64]](unsafeAddr k.tamis[0])
+      let mk = uint64(k.tamis.len * 64 - 1)
+      for i in 0 ..< n:
+        let q = (cast[uint64](x.i[i]) * 0x9E3779B97F4A7C15'u64) shr 20 and mk
+        r.b[i] = uint8((w[q shr 6] shr (q and 63)) and 1)
+      for i in 0 ..< n: (if r.b[i] != 0: r.b[i] = uint8(x.i[i] >= mn and x.i[i] <= mx and x.i[i] in k.h))
+    else: (for i in 0 ..< n: r.b[i] = 0)
     if x.n != nil: (for i in 0 ..< n: (if x.n[i] != 0: r.b[i] = 0))
   of voDico:
     m.calculer(o.a)
     let x = addr m.r[o.a]
     m.c.cur[m.p.level] = addr m.ligne
     r.n = nil
-    let nt = (if x.base != nil: x.base[].len elif x.d != nil: x.d[].len else: 0)
+    let nt = (if x.base != nil: x.base[].len elif x.d != nil: x.d.nbTextes else: 0)
     if nt == 0 or x.base != nil and nt > 200_000:
       for i in 0 ..< n: (m.ligne[o.col] = m.valeur(o.a, i); o.ranger(r, i, o.f(m.c)))
     else:
@@ -620,7 +632,7 @@ proc calculer(m: VM, q: int) =
         if r.me[k] == 0:
           if o.lf != nil and k != dernier:
             let coll = (if x.d != nil: m.un.tbl.data[m.un.map[m.p.ops[o.a].col]].coll.int16 elif x.base[][k].kind == vStr: x.base[][k].aux else: CollCS.int16)
-            let u = (if (collChoix(coll, o.laux) and (CollCS or CollBin)) != 0: -1 elif x.d != nil: o.lf.essai(x.d[][k][]) else: o.lf.essai(x.base[][k].s[]))
+            let u = (if (collChoix(coll, o.laux) and (CollCS or CollBin)) != 0: -1 elif x.d != nil and x.d.pos.len > 0: o.lf.essai(x.d.txt.cstring +! x.d.pos[k].int, int(x.d.pos[k + 1] - x.d.pos[k])) elif x.d != nil: o.lf.essai(x.d.dict[k][]) else: o.lf.essai(x.base[][k].s[]))
             if u >= 0:
               r.me[k] = 1; r.mi[k] = int64((u == 1) != o.lneg)
               r.b[i] = uint8(r.mi[k])
@@ -724,6 +736,8 @@ type
     hache: bool                 ## la table de hachage sert
     neufs: seq[int32]           ## lignes du lot qui ouvrent un groupe
     ens: seq[Distincts]         ## valeurs vues de chaque COUNT(DISTINCT …)
+    deb: int                    ## au fil : premier groupe du morceau en cours
+    bornes: seq[tuple[m: int, a, b: int64]]      ## au fil : première et dernière clé de chaque morceau
   Puits = ref object of RootObj
     ## agrégat qui consomme les lignes à mesure qu'elles sont trouvées
     p: VProg
@@ -734,6 +748,9 @@ type
     aggs: seq[VAgg]
     w, nb, nbo, nbd: int        ## mots par groupe ; clés et valeurs gardées à part, par groupe ; COUNT(DISTINCT …)
     un, serie, fait, deborde, vain: bool     ## vain : essayé, sans succès
+    filable, suite, desordre: bool           ## suite : la table paraît rangée par clé, les groupes se terminent au fil de la lecture
+    trier: proc(w: Ouvrier, g: VGroupes, a, b: int, bons: var seq[int32])      ## au fil : ceux des groupes a ..< b que HAVING garde
+    ecartes: int                ## au fil : groupes que HAVING a déjà écartés
     passes, passe, lim: int
     large: int                 ## octets par fil si le cache a la place ; lim : ce qui est toujours permis
     g: seq[VGroupes]
@@ -808,7 +825,7 @@ proc nommer(g: VGroupes, m: VM, q, j: int, b: ptr UncheckedArray[int64]) =
         b[i] = c.l[x]
   elif r.d != nil:
     let c = addr g.codes[j]
-    if c.seg != m.ent: (c.seg = m.ent; c.l.setLen 0; c.l.setLen r.d[].len)
+    if c.seg != m.ent: (c.seg = m.ent; c.l.setLen 0; c.l.setLen r.d.nbTextes)
     for i in 0 ..< n:
       if r.n != nil and r.n[i] != 0: (b[i] = 0; continue)
       let x = r.bc[i]
@@ -956,7 +973,21 @@ proc absorber(z: Puits, m: VM, k: int, rangs: ptr UncheckedArray[int64]) =
         gid[i] = x.int32
         inc gm[x * w + GNb]
     var direct = false
-    if nd == 1 and not g.hache and m.p.ops[z.cles[z.dures[0]]].cl in {vcInt, vcDec, vcDT} and m.r[z.cles[z.dures[0]]].n == nil:
+    if z.suite:
+      # clés croissantes : une ligne continue le dernier groupe ou en ouvre un autre
+      let p = kp[0]
+      if m.r[z.cles[z.dures[0]]].n != nil: (z.desordre = true; abandonner())
+      var x = g.n - 1
+      var c = (if x >= g.deb: gm[x * w + GCle + z.dures[0]] else: low(int64))
+      for i in 0 ..< n:
+        if p[i] != c or x < g.deb:
+          if p[i] < c: (z.desordre = true; abandonner())
+          c = p[i]
+          x = ouvrir(i)
+        gid[i] = x.int32
+        inc gm[x * w + GNb]
+      direct = true
+    elif nd == 1 and not g.hache and m.p.ops[z.cles[z.dures[0]]].cl in {vcInt, vcDec, vcDT} and m.r[z.cles[z.dures[0]]].n == nil:
       let p = kp[0]
       var (lo, hi) = (p[0], p[0])
       for i in 1 ..< n: (lo = min(lo, p[i]); hi = max(hi, p[i]))
@@ -1136,6 +1167,37 @@ proc aTour(dop, n: int, corps: proc(i: int)) =
       let i = atomicInc(p[]) - 1
       if i >= n: break
       corps(i))
+proc finMorceau(z: Puits, w: Ouvrier, m: int) =
+  ## au fil : sauf le premier et le dernier, que le morceau voisin peut compléter, les groupes du morceau sont terminés
+  if not z.suite or z.g[w.k] == nil: return
+  let g {.cursor.} = z.g[w.k]
+  let (a, b, cle) = (g.deb, g.n, GCle + z.dures[0])
+  if b == a: return
+  g.bornes.add (m, g.m[a * z.w + cle], g.m[(b - 1) * z.w + cle])
+  if b - a > 2:
+    var bons: seq[int32]
+    z.trier(w, g, a + 1, b - 1, bons)
+    var o = a + 1
+    for i in bons:
+      if i.int != o: copyMem(addr g.m[o * z.w], addr g.m[i.int * z.w], 8 * z.w)
+      inc o
+    copyMem(addr g.m[o * z.w], addr g.m[(b - 1) * z.w], 8 * z.w)
+    g.n = o + 1
+    atomicInc z.ecartes, b - g.n
+  g.deb = g.n
+proc recoudre(z: Puits): bool =
+  ## au fil : les morceaux se suivent-ils bien ? Si oui, les groupes à cheval sur deux morceaux se réunissent
+  var l: seq[tuple[m: int, a, b: int64]]
+  for g in z.g: (if g != nil: l.add g.bornes)
+  l.sort
+  for i in 1 ..< l.len: (if l[i].a < l[i - 1].b: return false)
+  let r = VGroupes(hache: true)
+  var rg = 0
+  for g in z.g:
+    if g != nil: (for i in 0 ..< g.n: discard z.reunir(r, g, i, z.empreinteDe(g, i), -1, rg))
+  for g in z.g.mitems: g = nil
+  z.g[0] = r
+  true
 proc fondre(z: Puits, k: int): bool =
   ## réunit les groupes de tous les fils dans ceux du premier
   let (w, nc) = (z.w, z.cles.len)
@@ -1273,9 +1335,8 @@ proc parRang(z: Puits): seq[int32] =
     swap(t, result)
     dec += 11
 {.pop.}
-proc cumul(z: Puits, i, a: int, rt: SqlType): Acc =
+proc cumul(z: Puits, g: VGroupes, i, a: int, rt: SqlType): Acc =
   ## l'état final de l'agrégat a du groupe i, sous la forme que connaît accEnd
-  let g {.cursor.} = z.g[0]
   let x = z.aggs[a]
   let q = i * z.w + x.pos
   result.n = g.m[q].int
@@ -1330,15 +1391,19 @@ proc executer(z: Puits, k0: int, tour: proc(): int): bool =
       z.passe = p; z.deborde = false
       z.g = newSeq[VGroupes](k0)
       if z.compte > 0: (atomicDec(pool.used, z.compte); atomicDec(groupesOctets, z.compte); z.compte = 0)
+      z.desordre = false; z.ecartes = 0
       let k = tour()
       if k == 0:
+        if z.desordre: (z.suite = false; recommence = true; break)
         if not z.deborde or z.un or z.passes > 4096: return false
         z.passes *= 4
         recommence = true
         break
       z.par = max(z.par, k)
       try:
-        if not z.fondre(k0): return false
+        if z.suite:
+          if not z.recoudre: (z.suite = false; recommence = true; break)
+        elif not z.fondre(k0): return false
         z.clore(k)
       except SqlErr: return false         # la voie ordinaire rendra la même erreur
     if not recommence: break
