@@ -21,7 +21,7 @@ proc garderEssais() =
   var b = "blocages1"
   b.wI essais.len
   for k, e in essais: (b.wS k; b.wI e.n; b.wI e.premier; b.wI e.dernier; b.wI e.jusqu)
-  try: (writeFile(f & ".neuf", b); moveFile(f & ".neuf", f))
+  try: (writeFile(f & ".neuf", b); remplacer(f & ".neuf", f))
   except IOError, OSError: stderr.writeLine "blocages.dat : ", getCurrentExceptionMsg()
 proc chargerEssais*() =
   let f = fichierBlocages()

@@ -723,6 +723,8 @@ proc aere(x: string): string =
     result.add x[deb .. f]
     if not fin and x[f - 1] != '/' and x[deb + 1] notin {'?', '!'}: inc p
     i = f + 1
+const SqlJournal = "declare @f nvarchar(200) = N'{nom}_journal_' + format(sysdatetime(), 'yyyyMMdd_HHmmss');\nbackup log {base} to disk = @f;"
+const SqlInstant = "restore headeronly from disk = '{nom}';\n-- la complète, la différentielle s'il y en a une, puis chaque journal dans l'ordre\nrestore database {copie} from disk = '{nom}' with norecovery;\n-- restore database {copie} from disk = '{nom}_diff' with norecovery;\nrestore log {copie} from disk = '{nom}_journal_…' with norecovery;\nrestore log {copie} from disk = '{nom}_journal_…' with stopat = '2026-01-01T12:00:00', recovery;"
 const TravailSql = """exec msdb.dbo.sp_add_job @job_name = N'Entretien de nuit';
 exec msdb.dbo.sp_add_jobstep @job_name = N'Entretien de nuit', @step_name = N'sauvegarde',
     @database_name = N'MaBase', @on_success_action = 3,   -- étape suivante
@@ -741,7 +743,8 @@ proc nodeMenu(n: Node) =
   of "proc": it = @[("Modifier (ALTER)", "alter", ""), ("Exécuter", "exec", ""), ("Déboguer", "dbg", "")]
   of "fonc", "trig": it = @[("Modifier (ALTER)", "alter", "")]
   of "base":
-    it = @[("Nouveau script dans cette base", "new", ""), ("Sauvegarder", "sauve", ""), ("Restaurer sous un autre nom", "restaure", ""), ("Contrôler (DBCC CHECKDB)", "controle", "")]
+    it = @[("Nouveau script dans cette base", "new", ""), ("Sauvegarder", "sauve", ""), ("Sauvegarde différentielle", "sauvediff", ""), ("Sauvegarder le journal", "sauvelog", ""),
+      ("Restaurer sous un autre nom", "restaure", ""), ("Revenir à un instant", "instant", ""), ("Contrôler (DBCC CHECKDB)", "controle", "")]
     if isNim: it.add ("Recompacter le fichier de données", "compacte", "")
     it.add ("Interroger un fichier du serveur", "fichier", "")
   of "serveur": it = @[("Nouveau script", "new", "")]
@@ -812,6 +815,9 @@ proc nodeMenu(n: Node) =
       of "imp:csv", "imp:parquet", "imp:natif", "imp:fmt": addDoc("import_" & n.name & ".sql", importer(n, it[i].ins[4 .. ^1]), n.db)
       of "ident": addDoc("identity_" & n.name & ".sql", "dbcc checkident(" & lit(full)[1 .. ^1] & ", noreseed);\n-- dbcc checkident(" & lit(full)[1 .. ^1] & ", reseed, 0);", n.db)
       of "sauve": addDoc("sauvegarde.sql", "backup database " & br(n.db) & "\nto disk = '" & n.db & "'\nwith init, stats = 10;", n.db)
+      of "sauvediff": addDoc("sauvegarde.sql", "backup database " & br(n.db) & "\nto disk = '" & n.db & "_diff'\nwith differential, init, stats = 10;", n.db)
+      of "sauvelog": addDoc("journal.sql", SqlJournal.multiReplace(("{base}", br(n.db)), ("{nom}", n.db)), n.db)
+      of "instant": addDoc("restauration.sql", SqlInstant.multiReplace(("{copie}", br(n.db & "_copie")), ("{nom}", n.db)), "master")
       of "restaure": addDoc("restauration.sql", "restore database " & br(n.db & "_copie") & "\nfrom disk = '" & n.db & "'\nwith stats = 10;", "master")
       of "controle": addDoc("controle.sql", "dbcc checkdb;   -- tables, index, index inversés", n.db)
       of "compacte": addDoc("compactage.sql", "exec sp_atlas_compacter;", n.db)
@@ -882,9 +888,13 @@ let Outils: array[3, tuple[titre: string, l: seq[Outil]]] = [
   ("Surveiller", @[("Sessions et verrous", "verrous", "exec sp_atlas_verrous;", true, true), ("Transactions ouvertes", "transactions", "exec sp_atlas_transactions;", true, true),
     ("Transactions réparties", "reparties", "exec sp_atlas_reparties;", true, true), ("Requêtes les plus coûteuses", "historique", "exec sp_atlas_historique;", true, true),
     ("Échecs de connexion et blocages", "blocages", "exec sp_atlas_blocages;", true, true), ("Index Lucene : lignes, taille, retard", "lucene", "select name, object_name, fields, documents, size_on_disk / 1024 as Ko, pending as a_relire\nfrom sys.lucene_indexes;", true, true),
+    ("Sauvegardes faites", "sauvegardes", "select database_name, type, backup_finish_date, backup_size / 1024 as Ko, physical_device_name\nfrom msdb.dbo.backupset b join msdb.dbo.backupmediafamily m on m.media_set_id = b.media_set_id\norder by backup_set_id desc;", false, true),
     ("Espace occupé", "espace", "exec sp_atlas_stockage;", true, true), ("Connexions en cours", "connexions", "select session_id, login_name, host_name, program_name, status\nfrom sys.dm_exec_sessions;", false, true)]),
   ("Entretenir", @[("Contrôler la base", "controle", "dbcc checkdb;", false, false), ("Point de contrôle", "point", "checkpoint;", false, false), ("Recompacter le fichier de données", "compactage", "exec sp_atlas_compacter;", true, false),
-    ("Sauvegarder la base", "sauvegarde", "backup database {base} to disk = '{nom}' with init, stats = 10;", false, false)]),
+    ("Sauvegarder la base", "sauvegarde", "backup database {base} to disk = '{nom}' with init, stats = 10;", false, false),
+    ("Sauvegarder les changements seuls", "differentielle", "backup database {base} to disk = '{nom}_diff' with differential, init, stats = 10;", false, false),
+    ("Sauvegarder le journal", "journal", SqlJournal, false, false), ("Revenir à un instant", "instant", SqlInstant, false, false),
+    ("Restaurer un .bak de SQL Server", "bak", "restore headeronly from disk = 'C:\\chemin\\base.bak';\nrestore filelistonly from disk = 'C:\\chemin\\base.bak';\nrestore database MaBase from disk = 'C:\\chemin\\base.bak' with stats = 10;", true, false)]),
   ("Modèles", @[("Interroger un fichier Parquet ou CSV", "fichier", "select top (100) *\nfrom openrowset(bulk 'fichier.parquet', format = 'PARQUET') as f;\ngo\nselect top (100) *\nfrom openrowset(bulk 'fichier.csv', format = 'CSV', firstrow = 2, fieldterminator = ';')\n    with (Code int, Libelle nvarchar(100), Prix decimal(9,2)) as f;", false, false),
     ("Fichier de format (.fmt)", "modele.fmt", "14.0\n3\n1  SQLCHAR  0  0  \";\"     1  Code     \"\"\n2  SQLCHAR  0  0  \";\"     0  Ignore   \"\"\n3  SQLCHAR  0  0  \"\\r\\n\"  2  Libelle  French_CI_AS\n", false, false),
     ("Contrôler du XML : validate", "validate", "declare @x xml(dbo.Commandes) = N'<commandes><commande id=\"1\"/></commandes>';\nselect @x.query('validate {<commandes><commande id=\"{2 + 3}\"/></commandes>}') as Controle;", true, false),
@@ -905,7 +915,7 @@ proc outils() =
     menu(Outils[i].titre, l.mapIt((it.label, "", "")), proc(j: int) =
       let b = d().db
       let o = l[j]
-      addDoc((if '.' in o.nom: o.nom else: o.nom & ".sql"), o.sql.multiReplace(("{base}", br(b)), ("{nom}", b)), b)
+      addDoc((if '.' in o.nom: o.nom else: o.nom & ".sql"), o.sql.multiReplace(("{base}", br(b)), ("{nom}", b), ("{copie}", br(b & "_copie"))), b)
       if o.lance: d().run))
 
 # ---------------------------------------------------------------- saisie assistée

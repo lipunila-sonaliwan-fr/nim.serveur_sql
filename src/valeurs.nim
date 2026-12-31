@@ -2,7 +2,8 @@
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 ## Types SQL, valeurs, décimaux exacts, dates, conversions, comparaison avec collation.
 import std/[strutils, math, hashes, unicode, times, locks]
-import fils
+import fils, codepages
+export codepages
 
 type
   SqlErr* = ref object of CatchableError
@@ -17,7 +18,7 @@ type
     tJson, tVector, tGeog, tGeom        ## à la fin : le rang d'un type est écrit sur disque
   SqlType* = object
     id*: Tid
-    len*: int          ## caractères ou octets ; -1 = max
+    len*: int          ## caractères ou octets ; -1 = max ; pour tDec, 1 = déclaré numeric
     prec*, scale*: int
     coll*: int16       ## collation : voir CollCS… ; 0 = insensible à la casse, sensible aux accents
     collN*: int16      ## rang de son nom dans nomsColl, plus un
@@ -369,7 +370,8 @@ proc parseDT*(txt: string, off: var int): int64 =
           inc i
           var k = 0
           while i < s.len and s[i] in Digits:
-            if k < 7: frac = frac * 10 + ord(s[i]) - 48; inc k
+            if k < 7: (frac = frac * 10 + ord(s[i]) - 48; inc k)
+            elif k == 7: ((if s[i] >= '5': inc frac); k = 8)          # au-delà de 7 chiffres : arrondi
             inc i
           while k < 7: frac *= 10; inc k
     while i < s.len and s[i] == ' ': inc i
@@ -388,6 +390,7 @@ proc parseDT*(txt: string, off: var int): int64 =
       if i < s.len and s[i] == ':': inc i
       off = sg * (oh * 60 + rd(i))
   if i < s.len: return -1
+  if y == 9999 and m == 12 and d == 31 and h == 23 and mi == 59 and sec == 59 and frac > 9_999_999: frac = 9_999_999
   mkTicks(y, m, d, h, mi, sec, frac)
 
 # ---------------------------------------------------------------- texte / collation (insensible à la casse, sensible aux accents)
@@ -434,6 +437,9 @@ var
   nomsColl: seq[string]
   vColl: Lock
 initLock(vColl)
+var
+  pagesColl: array[4096, int32]   ## collN -> page de codes, puis les cinq octets du réseau ; remplis par collDe, jamais modifiés
+  tdsColl: array[4096, string]
 proc nomColl*(n: int16): string =
   {.cast(gcsafe).}:
     withLock vColl:
@@ -452,7 +458,9 @@ proc collDe*(nom: string): tuple[c, n: int16] =
   {.cast(gcsafe).}:
     withLock vColl:
       var k = nomsColl.find(nom)
-      if k < 0: (nomsColl.add nom; k = nomsColl.high)
+      if k < 0:
+        nomsColl.add nom; k = nomsColl.high
+        if k + 1 < 4096: (let d = decrireColl(nom); pagesColl[k + 1] = d.page.int32; tdsColl[k + 1] = d.tds)
       result.n = int16(k + 1)
 proc avecColl*(t: SqlType, nom: string): SqlType =
   result = t
@@ -532,7 +540,7 @@ proc typeName*(t: SqlType): string =
   of tBig: "bigint"
   of tReal: "real"
   of tFloat: "float"
-  of tDec: "decimal(" & $t.prec & "," & $t.scale & ")"
+  of tDec: (if t.len == 1: "numeric(" else: "decimal(") & $t.prec & "," & $t.scale & ")"
   of tMoney: "money"
   of tSmallMoney: "smallmoney"
   of tChar: "char" & l(t)
@@ -563,7 +571,7 @@ proc typeName*(t: SqlType): string =
 proc nu*(v: sink Value): Value =
   ## sans collation : valeur rangée dans une variable
   result = v
-  if result.kind == vStr: result.aux = 0
+  if result.kind == vStr: result.aux = result.aux and 0x7000      # garde le type d'origine d'un sql_variant
 proc baseName*(t: SqlType): string = t.typeName.split('(')[0]
 proc maxLen*(t: SqlType): int =
   ## octets, comme sys.columns.max_length
@@ -607,7 +615,11 @@ proc guidStr*(b: string): string =
   for k in [3, 2, 1, 0, -1, 5, 4, -1, 7, 6, -1, 8, 9, -1, 10, 11, 12, 13, 14, 15]:
     if k < 0: result.add '-' else: result.add toHex(b[k].ord, 2)
 proc parseGuid*(s: string): string =
-  let h = s.multiReplace(("-", ""), ("{", ""), ("}", "")).strip
+  ## xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx, seul ou entre accolades ; comme SQL Server, ce qui suit est ignoré
+  var s = s
+  if s.startsWith("{"): s = (if s.len >= 38 and s[37] == '}': s[1 .. 36] else: "")
+  elif s.len > 36: s.setLen 36
+  let h = (if s.len == 36 and s[8] == '-' and s[13] == '-' and s[18] == '-' and s[23] == '-': s.replace("-", "") else: "")
   if h.len != 32: raise err(8169, "Conversion failed when converting from a character string to uniqueidentifier.")
   let b = try: parseHexStr(h) except ValueError: raise err(8169, "Conversion failed when converting from a character string to uniqueidentifier.")
   for k in [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]: result.add b[k]
@@ -623,6 +635,7 @@ proc dtStyle*(t: int64, id: Tid, scale, style, off: int): string =
   let ap = if h < 12: "AM" else: "PM"
   let hms = p2(h) & ":" & p2(mi) & ":" & p2(s)
   let ms3 = align($ms, 3, '0')
+  let fin = id in {tDateTime2, tDTO, tTime} and scale > 0          # ces types montrent leur fraction entière, après un point
   case style
   of 1: p2(m) & "/" & p2(d) & "/" & yy
   of 101: p2(m) & "/" & p2(d) & "/" & y4
@@ -634,7 +647,9 @@ proc dtStyle*(t: int64, id: Tid, scale, style, off: int): string =
   of 104: p2(d) & "." & p2(m) & "." & y4
   of 5: p2(d) & "-" & p2(m) & "-" & yy
   of 105: p2(d) & "-" & p2(m) & "-" & y4
+  of 6: p2(d) & " " & Mois[m-1] & " " & yy
   of 106: p2(d) & " " & Mois[m-1] & " " & y4
+  of 7: Mois[m-1] & " " & p2(d) & ", " & yy
   of 107: Mois[m-1] & " " & p2(d) & ", " & y4
   of 8, 24, 108: hms
   of 10: p2(m) & "-" & p2(d) & "-" & yy
@@ -643,11 +658,30 @@ proc dtStyle*(t: int64, id: Tid, scale, style, off: int): string =
   of 111: y4 & "/" & p2(m) & "/" & p2(d)
   of 12: yy & p2(m) & p2(d)
   of 112: y4 & p2(m) & p2(d)
-  of 13, 113: p2(d) & " " & Mois[m-1] & " " & y4 & " " & hms & ":" & ms3
-  of 14, 114: hms & ":" & ms3
+  of 13, 113: p2(d) & " " & Mois[m-1] & " " & y4 & " " & (if fin: fmtTime(tod, scale) else: hms & ":" & ms3)
+  of 14, 114: (if fin: fmtTime(tod, scale) else: hms & ":" & ms3)
+  of 22: p2(m) & "/" & p2(d) & "/" & yy & " " & align($h12, 2) & ":" & p2(mi) & ":" & p2(s) & " " & ap
+  of 130, 131:
+    # calendrier de l'hégire, algorithme dit koweïtien (arithmétique : un jour d'écart possible avec l'observation de la lune)
+    var l = int(t div TicksDay) + 1721427 - 1948440 + 10632          # d'après SQL Server 2025 : le 6 mai 2024 est le 28 du mois 10
+    let n = (l - 1) div 10631
+    l = l - 10631 * n + 354
+    let j = ((10985 - l) div 5316) * ((50 * l) div 17719) + (l div 5670) * ((43 * l) div 15238)
+    l = l - ((30 - j) div 15) * ((17719 * j) div 50) - (j div 16) * ((15238 * j) div 43) + 29
+    let hm = (24 * l) div 709
+    let hd = l - (709 * hm) div 24
+    let ha = 30 * n + j - 30
+    const Hegire = ["محرم", "صفر", "ربيع الاول", "ربيع الثاني", "جمادى الاولى", "جمادى الثانية", "رجب", "شعبان", "رمضان", "شوال", "ذو القعدة", "ذو الحجة"]
+    align($hd, 2) & (if style == 131: "/" & p2(hm) & "/" else: " " & Hegire[hm - 1] & " ") & $ha & " " & align($h12, 2) & ":" & p2(mi) & ":" & p2(s) & ":" & ms3 & ap
   of 20, 120: fmtDate(t) & " " & hms
   of 23: fmtDate(t)
-  of 126, 127: fmtDate(t) & "T" & hms & (if ms == 0 and id != tDateTime2: "" else: "." & (if id == tDateTime2: fmtTime(tod, max(scale, 1))[9..^1] else: ms3))
+  of 126, 127:
+    # la fraction n'apparaît que si elle n'est pas nulle ; 127 : heure universelle, suivie de Z, pour un datetimeoffset
+    let u = (if id == tDTO and style == 127: t - int64(off) * 60 * TicksSec else: t)
+    let h = u mod TicksDay
+    let nue = (h div TicksSec * TicksSec == h)
+    fmtDate(u) & "T" & (if id in {tDateTime2, tDTO, tTime} and not nue: fmtTime(h, max(scale, 1)) elif nue: fmtTime(h, 7)[0 .. 7] else: hms & "." & ms3) &
+      (if id != tDTO: "" elif style == 127: "Z" else: (if off < 0: "-" else: "+") & align($(abs(off) div 60), 2, '0') & ":" & align($(abs(off) mod 60), 2, '0'))
   of 21, 25, 121, -1:
     case id
     of tDate: fmtDate(t)
@@ -657,8 +691,9 @@ proc dtStyle*(t: int64, id: Tid, scale, style, off: int): string =
       let o = abs(off)
       fmtDate(t) & " " & fmtTime(tod, scale) & (if off < 0: " -" else: " +") & p2(o div 60) & ":" & p2(o mod 60)
     else: fmtDate(t) & " " & hms & "." & ms3
-  of 9, 109: Mois[m-1] & " " & align($d, 2) & " " & y4 & " " & align($h12, 2) & ":" & p2(mi) & ":" & p2(s) & ":" & ms3 & ap
-  else: Mois[m-1] & " " & align($d, 2) & " " & y4 & " " & align($h12, 2) & ":" & p2(mi) & ap
+  of 9, 109: Mois[m-1] & " " & align($d, 2) & " " & y4 & " " & align($h12, 2) & ":" & p2(mi) & ":" & p2(s) & (if fin: fmtTime(tod, scale)[8 .. ^1] else: ":" & ms3) & ap
+  of 0, 100: Mois[m-1] & " " & align($d, 2) & " " & y4 & " " & align($h12, 2) & ":" & p2(mi) & ap
+  else: raise err(281, $style & " is not a valid style number when converting from " & ty(id).baseName & " to a character string.")
 
 var
   versJson*: proc(s: string): string {.nimcall, gcsafe.}         ## vérifie un texte JSON et retire ses blancs
@@ -729,8 +764,17 @@ proc toStr*(v: Value, t: SqlType, style = 0): string =
   of vNull: ""
   of vInt: $v.i
   of vFloat:
-    if style in 1..3: formatFloat(v.f, ffScientific, (if style == 1: 7 else: 15)) else: fmtFloat(v.f, t.id == tReal)
-  of vDec: (if t.id in {tMoney, tSmallMoney} and style < 2: $v.d.rescale(2) else: $v.d)
+    if style in 1..3:
+      let r = formatFloat(v.f, ffScientific, (if t.id == tReal and style == 3: 8 elif style == 1: 7 elif style == 2: 15 else: 16))
+      let k = r.find('e')
+      if k < 0: r else: r[0 .. k + 1] & align(r[k + 2 .. ^1].strip(trailing = false, chars = {'0'}), 3, '0')
+    else: fmtFloat(v.f, t.id == tReal)
+  of vDec:
+    if t.id in {tMoney, tSmallMoney} and style < 2:
+      var r = $v.d.rescale(2)
+      if style == 1: (var k = r.len - 6; while k > (if r[0] == '-': 1 else: 0): (r.insert(",", k); k -= 3))
+      r
+    else: $v.d
   of vStr: v.s[]
   of vBin:
     if t.id == tGuid: guidStr(v.s[])
@@ -742,27 +786,23 @@ proc toStr*(v: Value, t: SqlType, style = 0): string =
   of vDT:
     if t.id in {tDate, tTime, tDateTime2, tDTO} and style == 0: dtStyle(v.i, t.id, t.scale, 121, 0)
     else: dtStyle(v.i, t.id, t.scale, style, 0)
-  of vDto: dtStyle(v.i + int64(v.aux) * 60 * TicksSec, tDTO, (if t.id == tDTO: t.scale else: 7), (if style == 0: 121 else: style), v.aux)
+  of vDto: dtStyle(v.i + int64(v.aux) * 60 * TicksSec, tDTO, (if t.id == tDTO: t.scale else: 7), (if style == 0: 121 else: style), v.aux)  &
+      # tout style qui montre l'heure montre aussi le décalage ; 121, 126 et 127 l'ont déjà écrit à leur façon
+      (if style in [8, 108, 24, 9, 109, 13, 113, 14, 114, 20, 120, 22, 100, 130, 131]: (if v.aux < 0: " -" else: " +") & align($(abs(v.aux.int) div 60), 2, '0') & ":" & align($(abs(v.aux.int) mod 60), 2, '0') else: "")
 
-const Cp1252* = [0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F,
-  0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178]
-proc de1252*(s: string): string =
-  for c in s: (if c < '\x80': result.add c else: result.add $Rune(if c.ord < 0xA0: Cp1252[c.ord - 0x80] else: c.ord))
-proc toCp*(s: string): string =
-  ## texte en Windows-1252, un octet par caractère ; « ? » pour ce que cette page de codes n'a pas
-  var a = true
-  for c in s: (if c.ord >= 128: (a = false; break))
-  if a: return s
-  for r in runes(s):
-    let c = r.int
-    if c < 128 or (c >= 160 and c < 256): result.add chr(c)
-    else:
-      let k = Cp1252.find(c)
-      result.add (if k >= 0: chr(128 + k) else: '?')
-var utf8Defaut*: bool             ## la collation du serveur finit par _UTF8
-proc enUtf8*(t: SqlType): bool =
-  ## ce varchar se range-t-il en UTF-8 (collation …_UTF8) plutôt qu'en Windows-1252 ?
-  if t.collN > 0: nomColl(t.collN).toUpperAscii.endsWith("_UTF8") else: utf8Defaut
+var
+  pageServeur* = 1252             ## page de codes de la collation du serveur ; 65001 : UTF-8
+  pageBase* {.threadvar.}: int    ## celle de la base courante, pour les textes sans collation propre ; 0 : celle du serveur
+proc pageDe*(t: SqlType): int {.inline.} =
+  ## page de codes où SQL Server rangerait ce varchar
+  if t.collN > 0 and t.collN < 4096: pagesColl[t.collN].int elif pageBase != 0: pageBase else: pageServeur
+proc octetsColl*(n: int16): string = ({.cast(gcsafe).}: (if n > 0 and n < 4096: tdsColl[n] else: ""))
+proc de1252*(s: string): string = dePage(s, 1252)
+proc deCp*(s: string, page: int): string = (if page == 65001: s else: dePage(s, page))
+proc toCp*(s: string, page: int): string =
+  ## texte dans une page de codes ; la lettre sans accent, ou « ? », pour ce que la page n'a pas
+  if page == 65001: s else: versPage(s, page)
+proc enUtf8*(t: SqlType): bool = t.pageDe == 65001          ## ce varchar se range-t-il en UTF-8 (collation …_UTF8) ?
 var verifXml*: proc(s: string, garder: bool, coll = 0, document = false): string {.nimcall, gcsafe.}     ## vérifie un texte XML et rend sa forme normale
 proc octetsN*(s: string): string =
   ## texte national en UTF-16 petit-boutiste, comme SQL Server le range
@@ -798,7 +838,7 @@ proc roundDatetime*(t: int64): int64 =
   day * TicksDay + s * TicksSec + (r * 10 + 1) div 3 * 10_000
 proc datetimeUnits*(tod: int64): int64 = (tod * 3 + 50_000) div 100_000
 
-proc cutU(s: string, n: int): string =
+proc cutU*(s: string, n: int): string =
   if n < 0 or s.len <= n: return s
   var k = 0
   var i = 0
@@ -812,14 +852,43 @@ proc overflow(v: Value, vt, t: SqlType) =
   if v.kind == vStr: raise err(248, "The conversion of the " & vt.baseName & " value '" & v.s[] & "' overflowed an " & t.baseName & " column.")
   raise err(8115, "Arithmetic overflow error converting " & (if vt.id == tNull: "expression" else: vt.baseName) & " to data type " & t.baseName & ".")
 
+proc marquer*(v: Value, t: SqlType): Value =
+  ## valeur rangée dans un sql_variant : elle garde le type d'où elle vient (aux)
+  result = v
+  case v.kind
+  of vNull, vDto: discard
+  of vInt: (if t.id == tBit: result.aux = 1 elif t.id != tNull: result.aux = int16(100 + ord(t.id)))
+  of vDec: result.aux = (if t.id in {tMoney, tSmallMoney}: int16(100 + ord(t.id)) elif t.len == 1: int16(240 + max(t.prec, 1)) else: int16(200 + max(t.prec, 1)))
+  of vDT: result.aux = (if t.id == tDateTime2: int16(300 + t.scale) elif t.id == tTime: int16(310 + t.scale) else: int16(100 + ord(t.id)))
+  of vStr: result.aux = (v.aux and 0xFFF) or (case t.id
+    of tVarchar, tText: 0x1000'i16
+    of tChar: 0x2000'i16
+    of tNChar: 0x4000'i16
+    else: 0'i16)
+  of vFloat, vBin: result.aux = int16(100 + ord(t.id))
+proc typeVariant*(v: Value): SqlType =
+  ## type de base d'une valeur de sql_variant
+  let a = v.aux.int
+  case v.kind
+  of vNull: ty(tNull)
+  of vInt: (if a == 1: ty(tBit) elif a >= 100: ty(Tid(a - 100)) elif v.i in -2147483648 .. 2147483647: ty(tInt) else: ty(tBig))
+  of vFloat: (if a >= 100: ty(Tid(a - 100)) else: ty(tFloat))
+  of vDec: (if a in 201 .. 238: ty(tDec, 0, a - 200, v.d.scale) elif a in 241 .. 278: ty(tDec, 1, a - 240, v.d.scale) elif a >= 100 and a < 200: ty(Tid(a - 100)) else: ty(tDec, 0, 38, v.d.scale))
+  of vDT: (if a in 310 .. 317: ty(tTime, 0, 0, a - 310) elif a in 300 .. 307: ty(tDateTime2, 0, 0, a - 300) elif a >= 100 and a < 200: ty(Tid(a - 100)) else: ty(tDateTime))
+  of vDto: ty(tDTO, 0, 0, 7)
+  of vBin: (if a >= 100 and Tid(a - 100) == tBinary: ty(tBinary, max(1, v.s[].len)) elif a >= 100 and Tid(a - 100) == tGuid: ty(tGuid) else: ty(tVarbinary, max(1, v.s[].len)))
+  of vStr:
+    let n = max(1, v.s[].runeLen)
+    if (a and 0x1000) != 0: ty(tVarchar, n) elif (a and 0x2000) != 0: ty(tChar, n) elif (a and 0x4000) != 0: ty(tNChar, n) else: ty(tNVarchar, n)
 proc convertTo*(v: Value, frm, t: SqlType, style = 0): Value =
   if v.kind == vNull: return Null
+  if frm.id == tVariant and t.id notin {tVariant, tNull}: return convertTo(v, v.typeVariant, t, style)          # selon le type que la valeur a gardé
   if frm.id in {tVector, tGeog, tGeom} and t.id notin Strs + {tVector, tGeog, tGeom, tVariant, tNull} and not (frm.id in Geos and t.id in Bins):
     raise err(529, "Explicit conversion from data type " & frm.baseName & " to " & t.baseName & " is not allowed.")
   case t.id
   of tNull, tVariant, tTable, tCursor:
     if t.id == tVariant and frm.id in Opaques: raise err(206, "Operand type clash: " & frm.baseName & " is incompatible with sql_variant")
-    return v
+    return (if t.id == tVariant and frm.id notin {tVariant, tNull}: v.marquer(frm) else: v)
   of tJson:
     if frm.id == tJson: return v
     if frm.id == tVector: return sv(texteVecteur(v.s[], frm.scale == 1, true))
@@ -872,6 +941,7 @@ proc convertTo*(v: Value, frm, t: SqlType, style = 0): Value =
       for k in max(0, b.len - 8) ..< b.len: u = (u shl 8) or b[k].uint64
       x = if t.id == tInt: int64(cast[int32](uint32(u and 0xffffffff'u64))) elif t.id == tBig: cast[int64](u) else: int64(u and 0xffff)
     of vDT:
+      if frm.id in {tDate, tTime, tDateTime2} : raise err(529, "Explicit conversion from data type " & frm.baseName & " to " & t.baseName & " is not allowed.")
       if t.id == tBig or t.id == tInt: x = (v.i + TicksDay div 2) div TicksDay - Day1900
       else: overflow(v, frm, t)
     else: overflow(v, frm, t)
@@ -880,7 +950,10 @@ proc convertTo*(v: Value, frm, t: SqlType, style = 0): Value =
       of tSmall: (-32768'i64, 32767'i64)
       of tInt: (-2147483648'i64, 2147483647'i64)
       else: (low(int64), high(int64))
-    if x < lo or x > hi: overflow(v, frm, t)
+    if x < lo or x > hi:
+      if v.kind == vFloat: raise err(232, "Arithmetic overflow error for type " & t.baseName & ", value = " & formatFloat(v.f, ffDecimal, 6) & ".")
+      if v.kind == vInt and frm.id == tInt: raise err(220, "Arithmetic overflow error for data type " & t.baseName & ", value = " & $x & ".")
+      overflow(v, frm, t)
     return iv(x)
   of tReal, tFloat:
     var f: float
@@ -890,7 +963,7 @@ proc convertTo*(v: Value, frm, t: SqlType, style = 0): Value =
     of vDec: f = v.d.toFloat
     of vStr:
       let s = v.s[].strip
-      try: f = (if s == "": 0.0 else: parseFloat(s))
+      try: f = (if s == "": 0.0 elif s.allCharsInSet(Digits + {'+', '-', '.', 'e', 'E', 'd', 'D'}): parseFloat(s.multiReplace(("d", "e"), ("D", "e"))) else: raise newException(ValueError, s))
       except ValueError: raise err(8114, "Error converting data type " & frm.baseName & " to " & t.baseName & ".")
     of vDT: f = (v.i - Day1900 * TicksDay).float / TicksDay.float
     else: overflow(v, frm, t)
@@ -919,10 +992,19 @@ proc convertTo*(v: Value, frm, t: SqlType, style = 0): Value =
       if d == nil:
         if t.id == tDec: raise err(8114, "Error converting data type " & frm.baseName & " to numeric.")
         raise err(235, "Cannot convert a char value to money. The char value has incorrect syntax.")
+    of vBin:
+      # forme binaire de SQL Server : précision, échelle, 0, signe, puis la valeur, octet faible en tête ; money : entier de 8 octets
+      let b = v.s[]
+      if t.id != tDec: (var u = 0'u64; (for k in max(0, b.len - 8) ..< b.len: u = (u shl 8) or b[k].uint64); d = decOf(cast[int64](u), 4))
+      else:
+        if b.len < 5 or b[0].ord notin 1 .. 38 or b[1].ord > b[0].ord: raise err(8114, "Error converting data type " & frm.baseName & " to numeric.")
+        d = Dec(neg: b[3] == '\0', scale: b[1].ord)
+        for k in 4 ..< min(b.len, 20): (if k < 12: d.lo = d.lo or b[k].uint64 shl (8 * (k - 4)) else: d.hi = d.hi or b[k].uint64 shl (8 * (k - 12)))
     of vDT: d = decOf((v.i - Day1900 * TicksDay) div 864).rescale(9); d = divDec(decOf((v.i - Day1900 * TicksDay)), decOf(TicksDay), max(t.scale, 1))
     else: overflow(v, frm, t)
     result = dv(d.rescale(t.scale))
-    if result.d.digits.len > t.prec: overflow(v, SqlType(id: (if frm.id == tNull: tNull else: frm.id)), t)
+    if t.id in {tMoney, tSmallMoney} and (result.d.hi != 0 or result.d.lo > (if t.id == tMoney: 9223372036854775807'u64 else: 2147483647'u64) + uint64(ord(result.d.neg))): overflow(v, SqlType(id: (if frm.id == tNull: tNull else: frm.id)), t)
+    if result.d.digits.len > t.prec: raise err(8115, "Arithmetic overflow error converting " & (if frm.id == tNull: "expression" elif frm.id == tDec: "numeric" else: frm.baseName) & " to data type " & (if t.id == tDec: "numeric" else: t.baseName) & ".")
     return
   of tChar, tVarchar, tNChar, tNVarchar, tText, tNText, tXml:
     var s: string
@@ -942,7 +1024,7 @@ proc convertTo*(v: Value, frm, t: SqlType, style = 0): Value =
     else:
       s = toStr(v, frm, style)
       if v.kind == vBin and frm.id != tGuid and style notin 1 .. 2:
-        if t.id in NStrs: s = texteN(s) elif not t.enUtf8 or validateUtf8(s) >= 0: s = de1252(s)
+        if t.id in NStrs: s = texteN(s) elif not t.enUtf8: s = deCp(s, t.pageDe) elif validateUtf8(s) >= 0: s = de1252(s)
       if t.len >= 0 and v.kind in {vInt, vDec, vFloat} and s.len > t.len:
         if v.kind == vInt and t.id in {tVarchar, tChar}: return sv("*")
         raise err(8115, "Arithmetic overflow error converting " & (if frm.id == tDec: "numeric" else: frm.baseName) & " to data type " & t.baseName & ".")
@@ -962,7 +1044,7 @@ proc convertTo*(v: Value, frm, t: SqlType, style = 0): Value =
         try: s = parseHexStr(s) except ValueError: raise err(8114, "Error converting data type varchar to varbinary.")
       elif frm.id in NStrs:
         s = octetsN(s)
-      elif not frm.enUtf8: s = toCp(s)
+      elif not frm.enUtf8: s = toCp(s, frm.pageDe)
     of vInt:
       let n = if frm.id == tBig: 8 elif frm.id == tSmall: 2 elif frm.id in {tTiny, tBit}: 1 else: 4
       for k in countdown(n - 1, 0): s.add chr((v.i shr (8 * k)) and 255)
@@ -971,7 +1053,32 @@ proc convertTo*(v: Value, frm, t: SqlType, style = 0): Value =
     of vFloat:
       let u = cast[uint64](v.f)
       for k in countdown(7, 0): s.add chr(int((u shr (8 * k)) and 255))
-    of vDec: s = $v.d
+      if frm.id == tReal: (s = ""; let w = cast[uint32](float32(v.f)); (for k in countdown(3, 0): s.add chr(int((w shr (8 * k)) and 255))))
+    of vDec:
+      if frm.id in {tMoney, tSmallMoney}:
+        let w = v.d.rescale(4)
+        let u = (if w.neg: not w.lo + 1 else: w.lo)
+        for k in countdown((if frm.id == tMoney: 7 else: 3), 0): s.add chr(int((u shr (8 * k)) and 255))
+      else:
+        let p = (if frm.id == tDec and frm.prec > 0: frm.prec else: max(v.d.digits.len, v.d.scale))
+        s = chr(p) & chr(v.d.scale) & "\0" & (if v.d.neg: '\0' else: '\1')
+        for k in 0 ..< (if p <= 9: 4 elif p <= 19: 8 elif p <= 28: 12 else: 16): s.add chr(int(((if k < 8: v.d.lo shr (8 * k) else: v.d.hi shr (8 * (k - 8)))) and 255))
+    of vDT, vDto:
+      # datetime : jours depuis 1900 puis 1/300 s, octet fort en tête ; types récents : précision, heure, jours depuis l'an 1, octet faible en tête
+      proc be(x: int64, n: int): string = (for k in countdown(n - 1, 0): result.add chr(int((x shr (8 * k)) and 255)))
+      proc le2(x: int64, n: int): string = (for k in 0 ..< n: result.add chr(int((x shr (8 * k)) and 255)))
+      let (j, h) = (v.i div TicksDay, v.i mod TicksDay)
+      proc heure(e: int): string =
+        var q = h
+        for _ in e ..< 7: q = q div 10
+        chr(e) & le2(q, (if e <= 2: 3 elif e <= 4: 4 else: 5))
+      case frm.id
+      of tDate: s = le2(j, 3)
+      of tTime: s = heure(frm.scale)
+      of tSmallDT: s = be(j - Day1900, 2) & be(h div (60 * TicksSec), 2)
+      of tDateTime2: s = heure(frm.scale) & le2(j, 3)
+      of tDTO: s = heure(frm.scale) & le2(j, 3) & le2(v.aux.int64, 2)
+      else: s = be(j - Day1900, 4) & be((h * 3 + 50_000) div 100_000, 4)
     else: s = toStr(v, frm, 121)
     if t.len > 0 and s.len > t.len: s = s[0 ..< t.len]
     if t.id == tBinary and s.len < t.len: s.add repeat('\0', t.len - s.len)
@@ -989,10 +1096,45 @@ proc convertTo*(v: Value, frm, t: SqlType, style = 0): Value =
     of vStr:
       let st = if style in {103, 3, 104, 4, 105, 5}: (let p = v.s[].strip.split({'/', '.', '-'}, 2); (if p.len == 3 and p[0].len <= 2: (if jourDabord: p[0] & "/" & p[1] else: p[1] & "/" & p[0]) & "/" & p[2] else: v.s[])) else: v.s[]
       x = parseDT(st, off)
+      if x >= 0 and t.id notin {tDateTime, tSmallDT}:
+        # les types récents ne lisent ni une date suivie d'un décalage sans heure, ni une date ISO sous un style jour/mois ou mois/jour
+        let q = v.s[].strip
+        if off != 0 and ':' notin q[0 ..< max(0, q.rfind({'+', '-'}))]: x = -1
+        elif style in {101, 103, 104, 105, 110} and q.len >= 10 and q[4] == '-' and q[0 .. 3].allCharsInSet(Digits): x = -1
+      if t.id in {tDateTime, tSmallDT} and x >= 0:
+        # ces deux types ne lisent ni plus de trois décimales, ni décalage horaire (Z excepté)
+        let q = v.s[].strip
+        let k = q.rfind(':')
+        if k >= 0:
+          let pt = q.find('.', k)
+          var fr = 0
+          if pt >= 0: (while pt + 1 + fr < q.len and q[pt + 1 + fr] in Digits: inc fr)
+          if fr > 3 or off != 0 or q.find('+', max(0, q.find(':'))) >= 0: x = -1
       if x < 0:
-        if t.id in {tDateTime, tSmallDT}:
-          raise err(241, "Conversion failed when converting date and/or time from character string.")
+        if t.id == tSmallDT: raise err(295, "Conversion failed when converting character string to smalldatetime data type.")
         raise err(241, "Conversion failed when converting date and/or time from character string.")
+    of vBin:
+      let b = v.s[]
+      proc be(i, n: int): int64 = (for k in i ..< min(b.len, i + n): result = (result shl 8) or b[k].int64)
+      proc le2(i, n: int): int64 = (for k in countdown(min(b.len, i + n) - 1, i): result = (result shl 8) or b[k].int64)
+      template illisible = raise err(241, "Conversion failed when converting date and/or time from character string.")
+      case t.id
+      of tDateTime:
+        let p = (if b.len < 8: repeat('\0', 8 - b.len) & b else: b)
+        proc be4(i: int): int64 = (for k in i ..< i + 4: result = (result shl 8) or p[k].int64)
+        x = (cast[int32](uint32(be4(p.len - 8))).int64 + Day1900) * TicksDay + be4(p.len - 4) * 100_000 div 3
+      of tSmallDT: (if b.len < 4: illisible()); x = (be(b.len - 4, 2) + Day1900) * TicksDay + be(b.len - 2, 2) * 60 * TicksSec
+      of tDate: (if b.len != 3: illisible()); x = le2(0, 3) * TicksDay
+      else:
+        if b.len < 4 or b[0].ord > 7: illisible()
+        let e = b[0].ord
+        let n = (if e <= 2: 3 elif e <= 4: 4 else: 5)
+        if b.len != 1 + n + (if t.id == tTime: 0 elif t.id == tDTO: 5 else: 3): illisible()
+        x = le2(1, n)
+        for _ in e ..< 7: x *= 10
+        if t.id != tTime: x += le2(1 + n, 3) * TicksDay
+        if t.id == tDTO: (off = cast[int16](uint16(le2(1 + n + 3, 2))).int; x += int64(off) * 60 * TicksSec)
+      if x < 0 or x >= 3652059 * TicksDay: illisible()
     of vInt:
       if t.id notin {tDateTime, tSmallDT}: raise err(529, "Explicit conversion from data type int to " & t.baseName & " is not allowed.")
       x = (v.i + Day1900) * TicksDay
@@ -1002,7 +1144,7 @@ proc convertTo*(v: Value, frm, t: SqlType, style = 0): Value =
     case t.id
     of tDate: x = x div TicksDay * TicksDay
     of tTime: x = roundTicks(x mod TicksDay, t.scale) mod TicksDay
-    of tSmallDT: x = (x + 30 * TicksSec) div (60 * TicksSec) * (60 * TicksSec)
+    of tSmallDT: x = (roundDatetime(x) + 30 * TicksSec) div (60 * TicksSec) * (60 * TicksSec)
     of tDateTime:
       if frm.id == tTime: x = x mod TicksDay + Day1900 * TicksDay
       if x < 639905 * TicksDay: raise err(242, "The conversion of a " & frm.baseName & " data type to a datetime data type resulted in an out-of-range value.")

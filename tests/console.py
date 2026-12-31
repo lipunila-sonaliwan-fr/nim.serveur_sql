@@ -77,6 +77,7 @@ chk('dossiers de la base',all(ligne(x)>=0 for x in('Synonymes','Schémas XML','I
 for d_,o in (('Index Lucene','lxl'),('Schémas XML','dbo.Bon'),('Synonymes','Ouvrage'),('Déclencheurs de la base','garde')):
     va(d_);c.tape(F['DROITE'],.6);chk(d_+' : '+o,c.attend(o,3),c)
 va('lxl');c.tape(' ',.4);chk('menu d\'un index Lucene','Chercher' in c.ecran(),c);c.tape('\r',.3);c.tape('titre:chat -oiseau\r',1.2);chk('recherche Lucene lancée','Le chat noir' in c.ecran() and '1 ligne(s)' in c.ecran() and 'score' in c.ecran(),c);image(c,'/tmp/e_luc.png')
+va('CON');c.tape(' ',.4);chk('menu d\'une base : sauvegardes',all(x in c.ecran() for x in('Sauvegarder','Sauvegarde différentielle','Sauvegarder le journal','Revenir à un instant')),c);c.tape(F['BAS']*3+'\r',.6);chk('script du journal','backup log [CON]' in c.ecran(),c)
 va('dbo.Bon');c.tape(' ',.4);c.tape('\r',.8);chk('schéma mis en forme',any(x[32:].strip().endswith('<xs:complexType>') for x in c.scr.display),c)
 va('garde');c.tape(' ',.4);c.tape('\r',.8);chk('définition du déclencheur','create trigger garde on database' in c.ecran(),c)
 va('Tables');c.tape(F['F5'],.6);va('dbo.Livre');c.tape(' ',.4);e=c.ecran();chk('menu d\'une table : imports et index',all(x in e for x in('Importer un CSV','natif de bcp','fichier de format','index Lucene','plein texte','IDENTITY')),c)

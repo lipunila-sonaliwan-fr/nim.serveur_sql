@@ -101,7 +101,7 @@ essai('WITH INIT remplace',sql("backup database Copie to disk='un' with init")==
 q(m,"backup database SV to disk='un' with init, no_compression")
 os.makedirs(S+'/autre');open(S+'/autre/photo.jpg','w').write('x')
 essai('refus : un dossier qui n\'est pas une sauvegarde n\'est jamais effacé',sql("backup database SV to disk='autre' with init")==3201 and os.path.exists(S+'/autre/photo.jpg'))
-essai('refus : dans une transaction, journal, tempdb, absent',(sql("begin tran backup database SV to disk='z'"),sql("rollback"),sql("backup log SV to disk='z'"),sql("backup database tempdb to disk='z'"),sql("restore database Z from disk='rien'"),sql("backup database Absente to disk='z'"))==(3021,0,3013,3147,3201,911))
+essai('refus : dans une transaction, journal, tempdb, absent',(sql("begin tran backup database SV to disk='z'"),sql("rollback"),sql("backup log SV to disk='z'"),sql("backup database tempdb to disk='z'"),sql("restore database Z from disk='rien'"),sql("backup database Absente to disk='z'"))==(3021,0,4208,3147,3201,911))
 essai('refus : base système',sql("restore database master from disk='un' with replace")==3154)
 # ---- 3. fichiers abîmés ou modifiés
 R2=random.Random(4);f=S+'/un/vente.cde.parquet';orig=open(f,'rb').read();mauvais=[]

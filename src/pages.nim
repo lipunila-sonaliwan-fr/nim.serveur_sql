@@ -521,7 +521,9 @@ proc wI*(s: var string, x: int64) =
   s.add chr(int(u))
 proc wS*(s: var string, x: string) = s.wI x.len; s.add x
 proc wV*(s: var string, v: Value) =
-  s.add chr(ord(v.kind) or (if v.kind == vInt and v.aux == 1: 16 else: 0))
+  let marque = v.aux > 1 and v.kind != vDto and (v.kind != vStr or (v.aux and 0x7000) != 0)       # valeur de sql_variant
+  s.add chr(ord(v.kind) or (if v.kind == vInt and v.aux == 1: 16 else: 0) or (if marque: 32 else: 0))
+  if marque: s.wI v.aux
   case v.kind
   of vNull: discard
   of vInt, vDT: s.wI v.i
@@ -543,15 +545,17 @@ proc rI*(r: var Rd): int64 =
 proc rS*(r: var Rd): string = (let n = r.rI.int; result = r.s[r.i ..< r.i + n]; r.i += n)
 proc rV*(r: var Rd): Value =
   let b = r.s[r.i].ord; inc r.i
-  case Kind(b and 15)
-  of vNull: Null
-  of vInt: (if (b and 16) != 0: bv(r.rI != 0) else: iv(r.rI))
-  of vDT: dtv(r.rI)
-  of vDto: (let i = r.rI; Value(kind: vDto, i: i, aux: r.rI.int16))
-  of vFloat: (var f: float; copyMem(addr f, addr r.s[r.i], 8); r.i += 8; fv(f))
-  of vDec: dv(parseDec(r.rS))
-  of vStr: sv(r.rS)
-  of vBin: binv(r.rS)
+  let aux = (if (b and 32) != 0: r.rI.int16 else: 0'i16)
+  result = case Kind(b and 15)
+    of vNull: Null
+    of vInt: (if (b and 16) != 0: bv(r.rI != 0) else: iv(r.rI))
+    of vDT: dtv(r.rI)
+    of vDto: (let i = r.rI; Value(kind: vDto, i: i, aux: r.rI.int16))
+    of vFloat: (var f: float; copyMem(addr f, addr r.s[r.i], 8); r.i += 8; fv(f))
+    of vDec: dv(parseDec(r.rS))
+    of vStr: sv(r.rS)
+    of vBin: binv(r.rS)
+  if aux != 0: result.aux = aux
 proc packInts(s: var string, v: seq[int64], nul: seq[uint8]) =
   ## écart au minimum, sur 0, 1, 2, 4 ou 8 octets
   var lo = high(int64)

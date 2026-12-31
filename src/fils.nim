@@ -2,14 +2,18 @@
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 ## Fils d'exécution à grande pile. createThread de Nim n'en donne que 2 Mo : une requête de 1 600 conditions les épuisait,
 ## et une pile épuisée arrête tout le serveur. La mémoire n'est occupée qu'à mesure des besoins.
+import arret
 const Pile* = 32 shl 20
 type Tache = ref object
   f: proc() {.gcsafe.}
 proc executer(p: pointer) {.inline.} =
   let t = cast[Tache](p)
-  t.f()
+  proteger()
+  try: t.f()
+  except Exception as e: noterFaute("exception perdue dans un fil : " & $e.name & ", " & e.msg)
   t.f = nil
   GC_unref t
+  delier()
 # Une fermeture créée dans une boucle partage ses variables d'un tour à l'autre : l'appelant passe par une procédure.
 when defined(windows):
   proc CreateThread(sec: pointer, pile: csize_t, f: proc(p: pointer): int32 {.stdcall.}, p: pointer, options: int32, id: ptr int32): int {.stdcall, dynlib: "kernel32", importc.}

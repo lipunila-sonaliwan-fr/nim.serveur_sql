@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 ## Protocole TDS 7.1 à 7.4 : trames, connexion, lots, RPC, transactions, copie en masse.
-import std/[net, nativesockets, strutils, unicode, tables, os, monotimes, times]
-import valeurs, analyse, base, moteur, tdstypes, tls
+import std/[sets, sequtils, math, net, nativesockets, strutils, unicode, tables, os, monotimes, times]
+import arret, valeurs, codepages, analyse, base, moteur, tdstypes, tls
 export tdstypes
 when defined(windows): import std/winlean else: import std/posix
 
@@ -12,6 +12,7 @@ type
     loginSeul: bool       ## TLS ne couvre que l'identification
     s*: Sess
     outb*: string
+    reste: int            ## au début de outb : la fin de ce qui est déjà parti en partie, à ne pas couper
     ptype: int
     pkt: int
     seqn: int
@@ -20,7 +21,12 @@ type
     dead: bool
     json: bool            ## le client a demandé le type json (sinon : nvarchar(max))
     vect: int             ## 1 : vecteurs de float32 ; 2 : aussi de float16 (sinon : varchar(max))
-    bulk: tuple[t: Tbl, cols: seq[string]]
+    utf8: bool                    ## le client sait lire les varchar en UTF-8
+    reprise: bool                 ## le pilote sait reprendre une connexion coupée : il garde l'état de la session
+    etatDit: string               ## dernier état annoncé
+    reprenableDit: bool
+    seqEtat: int
+    bulk: tuple[t: Tbl, longs: Table[string, int], options: HashSet[string]]          ## INSERT BULK en cours : longueurs annoncées, options
   TdsSink* = ref object of Sink
     c {.cursor.}: Conn
     cols: seq[RCol]
@@ -28,6 +34,7 @@ type
     pendSt: int
     rpc: bool
     sansMeta: bool
+    fixes: seq[bool]      ## par colonne : type fixe, sans octet de longueur
 
 # ---- envoi ----
 proc send(c: Conn, last: bool) =
@@ -45,13 +52,39 @@ proc send(c: Conn, last: bool) =
     i += k
     if fin: break
   c.outb = (if i >= c.outb.len: "" else: c.outb[i .. ^1])
+  c.reste = c.outb.len
   if o.len > 0:
     try: c.net.envoyer(o)
     except OSError, TlsErr: c.dead = true
 
 # ---- types ----
-const Colla = "\x0C\x04\xD0\x00\x00"
+proc sansPage(t: SqlType): SqlType =
+  ## rdType note dans prec la page de codes d'un varchar reçu ; le moteur, lui, n'en veut pas
+  result = t
+  if t.id in Strs: result.prec = 0
+proc colla(c: Conn, t: SqlType): string =
+  ## collation annoncée : celle du texte, à défaut celle de la base
+  result = octetsColl(t.collN)
+  if result == "": result = octetsColl(collDe(c.s.db.collation).n)
+  if result.len < 5: result = "\x0C\x04\xD0\x00\x00"
+  if not c.utf8 and (result[3].ord and 4) != 0: result[3] = chr(result[3].ord and not 4)          # client qui ne lit pas l'UTF-8 : sa page usuelle
+proc pageReseau(c: Conn, t: SqlType): int = (let p = t.pageDe; if p == 65001 and not c.utf8: pageTds(c.colla(t)) else: p)
 proc natif(c: Conn, t: SqlType): bool = c.vect > t.scale
+proc fixe(t: SqlType): char =
+  ## type d'une colonne qui n'est jamais nulle : le client n'attend alors aucun octet de longueur devant les valeurs (SqlClient, .NET)
+  case t.id
+  of tBit: '\x32'
+  of tTiny: '\x30'
+  of tSmall: '\x34'
+  of tInt: '\x38'
+  of tBig: '\x7F'
+  of tReal: '\x3B'
+  of tFloat: '\x3E'
+  of tMoney: '\x3C'
+  of tSmallMoney: '\x7A'
+  of tDateTime: '\x3D'
+  of tSmallDT: '\x3A'
+  else: '\0'
 proc tinfo(c: Conn, t: SqlType): string =
   let old = c.ver < 0x73000000'u32
   case t.id
@@ -66,14 +99,14 @@ proc tinfo(c: Conn, t: SqlType): string =
   of tSmallMoney: "\x6E\x04"
   of tDateTime: "\x6F\x08"
   of tSmallDT: "\x6F\x04"
-  of tDec: "\x6A" & chr(if t.prec <= 9: 5 elif t.prec <= 19: 9 elif t.prec <= 28: 13 else: 17) & chr(t.prec) & chr(t.scale)
+  of tDec: (if t.len == 1: "\x6C\x11" else: "\x6A\x11") & chr(t.prec) & chr(t.scale)           # 17 quelle que soit la précision, comme SQL Server : SqlBulkCopy recopie cette longueur
   of tGuid: "\x24\x10"
   of tVarchar, tText, tChar:
     let n = if t.len < 0 or t.id == tText: 65535 else: max(1, t.len)
-    (if t.id == tChar: "\xAF" else: "\xA7") & chr(n and 255) & chr(n shr 8) & Colla
+    (if t.id == tChar: "\xAF" else: "\xA7") & chr(n and 255) & chr(n shr 8) & c.colla(t)
   of tNVarchar, tNText, tNChar:
     let n = if t.len < 0 or t.len > 4000 or t.id == tNText: 65535 else: max(1, t.len) * 2
-    (if t.id == tNChar: "\xEF" else: "\xE7") & chr(n and 255) & chr(n shr 8) & Colla
+    (if t.id == tNChar: "\xEF" else: "\xE7") & chr(n and 255) & chr(n shr 8) & c.colla(t)
   of tVarbinary, tImage, tBinary, tTimestamp:
     let n = if t.len < 0 or t.id == tImage: 65535 else: max(1, t.len)
     (if t.id in {tBinary, tTimestamp}: "\xAD" else: "\xA5") & chr(n and 255) & chr(n shr 8)
@@ -97,7 +130,7 @@ proc timeB(ticks: int64, scale: int): string =
   var p = 1'i64
   for _ in scale ..< 7: p *= 10
   result.le ticks div p, (if scale <= 2: 3 elif scale <= 4: 4 else: 5)
-proc rawVal(v: Value, t: SqlType): string =
+proc rawVal(c: Conn, v: Value, t: SqlType): string =
   ## octets de la valeur, sans préfixe de longueur
   case t.id
   of tBit, tTiny: result.le v.i, 1
@@ -120,7 +153,7 @@ proc rawVal(v: Value, t: SqlType): string =
   of tTime: result = timeB(v.i mod TicksDay, t.scale)
   of tDateTime2: result = timeB(v.i mod TicksDay, t.scale); result.le v.i div TicksDay, 3
   of tDTO: result = timeB(v.i mod TicksDay, t.scale); result.le v.i div TicksDay, 3; result.le v.aux, 2
-  of tVarchar, tChar, tText: result = toCp(if v.kind == vStr: v.s[] else: toStr(v, t))
+  of tVarchar, tChar, tText: result = toCp((if v.kind == vStr: v.s[] else: toStr(v, t)), c.pageReseau(t))
   of tNVarchar, tNChar, tNText, tXml: result = u16(if v.kind == vStr: v.s[] else: toStr(v, t))
   else: result = (if v.kind in {vBin, vStr}: v.s[] else: toStr(v, t))
 proc plp(o: var string, b: string) =
@@ -150,7 +183,7 @@ proc putVal(c: Conn, o: var string, v: Value, t0: SqlType) =
     if v.isNull:
       if mx: o.add "\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF" else: o.add "\xFF\xFF"
     else:
-      let b = rawVal(v, t)
+      let b = c.rawVal(v, t)
       if mx: o.plp b
       else:
         let lim = min(65534, max(1, t.len) * (if t.id in {tNVarchar, tNChar}: 2 else: 1))
@@ -159,20 +192,42 @@ proc putVal(c: Conn, o: var string, v: Value, t0: SqlType) =
   of tVariant:
     if v.isNull: o.le 0, 4; return
     var (bt, props, b) = (0, "", "")
-    case v.kind
-    of vInt: (if v.aux == 1: (bt = 0x32; b = rawVal(v, ty(tBit))) elif v.i in -2147483648 .. 2147483647: (bt = 0x38; b = rawVal(v, ty(tInt))) else: (bt = 0x7F; b = rawVal(v, ty(tBig))))
-    of vFloat: bt = 0x3E; b = rawVal(v, ty(tFloat))
-    of vDec: bt = 0x6A; props = chr(38) & chr(v.d.scale); b = rawVal(v, ty(tDec, 0, 38, v.d.scale))
-    of vDT: bt = 0x3D; b = rawVal(v, ty(tDateTime))
-    of vBin: bt = 0xA5; props = "\x40\x1F"; b = v.s[]
-    else: bt = 0xE7; props = Colla & "\x40\x1F"; b = u16(toStr(v, ty(tNVarchar)))
+    let t = v.typeVariant
+    var w = v
+    if v.kind == vStr: w.aux = 0
+    case t.id
+    of tBit, tTiny, tSmall, tInt, tBig, tReal, tFloat, tMoney, tSmallMoney, tDateTime, tSmallDT: bt = t.fixe.ord
+    of tDec: bt = (if t.len == 1: 0x6C else: 0x6A); props = chr(t.prec) & chr(t.scale)
+    of tGuid: bt = 0x24
+    of tDate: bt = 0x28
+    of tTime: bt = 0x29; props = $chr(t.scale)
+    of tDateTime2: bt = 0x2A; props = $chr(t.scale)
+    of tDTO: bt = 0x2B; props = $chr(t.scale)
+    of tVarchar, tChar: bt = (if t.id == tChar: 0xAF else: 0xA7); props = c.colla(t) & "\x40\x1F"
+    of tNVarchar, tNChar: bt = (if t.id == tNChar: 0xEF else: 0xE7); props = c.colla(t) & "\x40\x1F"
+    of tBinary: bt = 0xAD; props = "\x40\x1F"
+    else: bt = 0xA5; props = "\x40\x1F"
+    b = c.rawVal(w, (if t.id == tDec: ty(tDec, 0, 38, t.scale) else: t))        # un nombre décimal y occupe toujours 17 octets
     o.le b.len + 2 + props.len, 4; o.add chr(bt); o.add chr(props.len); o.add props; o.add b
   else:
     if v.isNull: o.add '\0'
-    else: (let b = rawVal(v, t); o.add chr(b.len); o.add b)
+    else: (let b = c.rawVal(v, t); o.add chr(b.len); o.add b)
 
 # ---- résultats ----
+proc attention(c: Conn): bool
+proc annoncer(k: TdsSink) =
+  ## transactions ouvertes, validées, annulées : annoncées là où elles ont lieu, avant ce qui suit
+  let ev = k.c.s.evts
+  k.c.s.evts = ""
+  let id = "\x01\x00\x00\x00" & chr(k.c.s.id and 255) & "\x00\x00\x00"
+  for e in ev:
+    let o = chr(case e
+      of 'B': 8
+      of 'C': 9
+      else: 10) & (if e == 'B': "\x08" & id & "\0" else: "\0\x08" & id)
+    k.c.outb.add '\xE3'; k.c.outb.le o.len, 2; k.c.outb.add o
 proc flushDone(k: TdsSink, more: bool) =
+  defer: (if more and k.c.s != nil and k.c.s.evts != "": k.annoncer)
   if k.pend == "": return
   var d = k.pend
   let st = k.pendSt or (if more: 1 else: 0)
@@ -191,18 +246,28 @@ method meta*(k: TdsSink, cols: seq[RCol]) =
   k.flushDone(true)
   k.cols = cols
   let c = k.c
-  if k.sansMeta: (c.outb.add "\x81\xFF\xFF"; return)
+  k.fixes.setLen 0
+  let deduites = c.s.origines and k.tablesDe.len == 0
+  if deduites:
+    for x in cols: (if x.tbl != nil and x.ob > 0 and not k.tablesDe.anyIt(it.t == x.tbl): k.tablesDe.add (x.tbl, (if x.tbl.isTemp or x.tbl.schema == "": "" else: "[" & x.tbl.schema.replace("]", "]]") & "].") & "[" & x.tbl.name.replace("]", "]]") & "]"))
+  defer: (if deduites: k.tablesDe = @[])
+  if k.sansMeta:
+    for x in cols: k.fixes.add (not x.nullable and x.typ.fixe != '\0')
+    c.outb.add "\x81\xFF\xFF"
+    return
   c.outb.add '\x81'; c.outb.le cols.len, 2
   for x in cols:
     c.outb.le 0, (if c.ver >= 0x72000000'u32: 4 else: 2)
-    c.outb.le (if x.nullable: 1 else: 0) or (if k.tablesDe.len > 0 and (x.tbl == nil or x.ob == 0): 0 elif k.tablesDe.len > 0: 4 else: 8) or (if x.ident: 0x10 else: 0), 2
-    c.outb.add c.tinfo(x.typ)
+    c.outb.le (if x.nullable: 1 else: 0) or (if deduites: 8 elif k.tablesDe.len > 0 and (x.tbl == nil or x.ob == 0): 0 elif k.tablesDe.len > 0: 4 else: 8) or (if x.ident: 0x10 else: 0) or (if x.tbl != nil and x.ob in 1 .. x.tbl.cols.len and x.tbl.cols[x.ob - 1].jeu: 0x400 else: 0), 2
+    let f = (if x.nullable: '\0' else: x.typ.fixe)
+    k.fixes.add f != '\0'
+    if f != '\0': c.outb.add f else: c.outb.add c.tinfo(x.typ)
     c.outb.bvar x.name
   if k.tablesDe.len > 0:
     # curseur de l'API : TABNAME et COLINFO disent au pilote quelle colonne de quelle table il peut modifier
     var o = ""
     for t in k.tablesDe:
-      let p = (var q = initParser(t.nom); q.qname)
+      let p = nomDe(t.nom)
       o.add chr(p.len); (for x in p: o.usvar x)
     c.outb.add '\xA4'; c.outb.le o.len, 2; c.outb.add o
     o = ""
@@ -219,17 +284,33 @@ method meta*(k: TdsSink, cols: seq[RCol]) =
       if autre: o.bvar base.name
     c.outb.add '\xA5'; c.outb.le o.len, 2; c.outb.add o
 method row*(k: TdsSink, r: Row) =
+  let n = k.c.outb.len
   k.c.outb.add '\xD1'
-  for i in 0 ..< k.cols.len: k.c.putVal(k.c.outb, r[i], k.cols[i].typ)
-  if k.c.outb.len > 64_000_000:
+  for i in 0 ..< k.cols.len:
+    if not k.fixes[i]: k.c.putVal(k.c.outb, r[i], k.cols[i].typ)
+    elif not r[i].isNull: k.c.outb.add k.c.rawVal(r[i], k.cols[i].typ)
+    else:
+      # annoncée jamais nulle : le protocole ne sait plus le dire
+      when defined(verif):
+        stderr.writeLine("NULL IMPREVU ", k.cols[i].name, " ", k.cols[i].typ.id)
+        quit 9
+      k.c.outb.setLen n
+      raise err(50000, "Valeur NULL inattendue dans la colonne " & k.cols[i].name & ", annoncée non nulle.")
+  if k.c.outb.len > 4_000_000:
     horsMonde: k.c.send(false)
+    if k.c.attention: (k.c.s.cancel = true; raise err(0, "Annulé par le client", 11))
 method done*(k: TdsSink, count: int, cmd: int) =
-  if count == -1: return
   let tok = if k.rpc or k.c.s.nest > 0: 0xFF else: 0xFD
-  if count == -2: k.doneTok(tok, 2, 0, 0) else: k.doneTok(tok, 0x10, cmd, count)
+  if count == -1:
+    if tok == 0xFD and cmd != 0: k.doneTok(tok, 0, cmd, 0)        # NOCOUNT : fin d'instruction sans nombre, au niveau du lot seulement
+    return
+  if count == -2: k.doneTok(tok, 2, 0, 0)
+  elif count == -3: k.doneTok(tok, 0, cmd, 0)          # définition : une fin d'instruction, sans nombre de lignes
+  else: k.doneTok(tok, 0x10, cmd, count)
 method info*(k: TdsSink, num, state, sev: int, msg: string, line: int, prc: string) =
   if num == -1: return
   k.flushDone(true)
+  let sev = (if sev == 10: 0 else: sev)          # comme SQL Server : la gravité 10 est annoncée 0
   var b = ""
   b.le num, 4; b.add chr(max(0, state) and 255); b.add chr(sev)
   b.usvar msg; b.bvar srv.cfg.serverName; b.bvar prc
@@ -242,17 +323,28 @@ proc envTok(c: Conn, what: int, a, b: string, raw = false) =
   if raw: o.add chr(a.len); o.add a; o.add chr(b.len); o.add b
   else: o.bvar a; o.bvar b
   c.outb.add '\xE3'; c.outb.le o.len, 2; c.outb.add o
-method flushOut*(k: TdsSink) =
-  ## pause du débogueur : le client doit déjà voir les résultats et messages produits
-  k.flushDone(true)
-  k.c.send(false)                      # paquets pleins, puis le reste dans un paquet court non final
-  if k.c.outb.len > 0:
+method direct*(k: TdsSink): bool = true
+method enAttente*(k: TdsSink): int = k.c.outb.len
+method pousser*(k: TdsSink, tout: bool) =
+  ## les paquets pleins ; avec tout, le reste aussi, dans un paquet court non final : le client voit alors ce qui précède une attente
+  horsMonde: k.c.send(false)
+  if tout and k.c.outb.len > 0:
     let o = k.c.outb
     k.c.outb = ""
     inc k.c.seqn
-    try: k.c.net.envoyer(chr(k.c.ptype) & "\0" & chr((o.len + 8) shr 8) & chr((o.len + 8) and 255) & chr((k.c.s.id shr 8) and 255) & chr(k.c.s.id and 255) & chr(k.c.seqn and 255) & "\0" & o)
+    k.c.reste = 0
+    try:
+      horsMonde: k.c.net.envoyer(chr(k.c.ptype) & "\0" & chr((o.len + 8) shr 8) & chr((o.len + 8) and 255) & chr((k.c.s.id shr 8) and 255) & chr(k.c.s.id and 255) & chr(k.c.seqn and 255) & "\0" & o)
     except OSError, TlsErr: k.c.dead = true
-method env*(k: TdsSink, what: int, a, b: string) = k.c.envTok(what, a, b)
+method flushOut*(k: TdsSink) =
+  ## pause du débogueur : le client doit déjà voir les résultats et messages produits
+  k.flushDone(true)
+  k.pousser(true)
+method env*(k: TdsSink, what: int, a, b: string) =
+  k.c.envTok(what, a, b)
+  if what == 1:                    # la base change : la collation annoncée aussi
+    pageBase = decrireColl(k.c.s.db.collation).page
+    k.c.envTok(7, k.c.colla(ty(tVarchar, 1)), "", true)
 
 proc readMsg(c: Conn): tuple[t, st: int, b: string] =
   while true:
@@ -270,29 +362,69 @@ proc attention(c: Conn): bool =
   if b == -2: c.dead = true; return true
   b == 0x06
 proc tranEnv(c: Conn, was: int) =
-  if was == 0 and c.s.tran > 0: c.envTok(8, "\x01\x00\x00\x00" & chr(c.s.id and 255) & "\x00\x00\x00", "", true)
-  elif was > 0 and c.s.tran == 0: c.envTok(9, "", "\x01\x00\x00\x00" & chr(c.s.id and 255) & "\x00\x00\x00", true)
-proc finish(c: Conn, ok: bool, rpc = false, ret = 0, outs: seq[tuple[n: string, v: Value, t: SqlType]] = @[]) =
+  ## annonce au pilote les transactions ouvertes, validées et annulées qui ne l'ont pas encore été
+  if c.s.evts != "": c.sink.flushDone(true)
+proc direEtat(c: Conn) =
+  ## annonce au pilote ce qui a changé dans la session, pour qu'il la retrouve après une coupure ({MS-TDS} SESSIONSTATE).
+  ## État 0 : les réglages ; état 1 : la session peut-elle être reprise ?
+  if not c.reprise: return
+  proc jeton(c: Conn, id: int, v: string, repris: bool) =
+    inc c.seqEtat
+    c.outb.add '\xE4'; c.outb.le 4 + 1 + 1 + (if v.len < 255: 1 else: 5) + v.len, 4
+    c.outb.le c.seqEtat, 4; c.outb.add (if repris: '\1' else: '\0'); c.outb.add chr(id)
+    if v.len < 255: c.outb.add chr(v.len) else: (c.outb.add '\xFF'; c.outb.le v.len, 4)
+    c.outb.add v
+  let (e, r) = (c.s.etatSession, c.s.reprenable)
+  if e == c.etatDit and r == c.reprenableDit: return
+  c.sink.flushDone(true)
+  if e != c.etatDit: c.jeton(0, e, true)
+  if r != c.reprenableDit: c.jeton(1, (if r: "\1" else: "\0"), r)
+  c.etatDit = e; c.reprenableDit = r
+proc etatsDe(b: string, i0: int): tuple[base, langue: string, etats: Table[int, string]] =
+  ## moitié d'une demande de reprise : base, collation, langue, puis les états ; i0 : après sa longueur
+  var i = i0
+  proc court(k: int): string = (let n = b[i].ord * k; result = b[i + 1 .. i + n]; i += 1 + n)
+  if i < b.len: result.base = from16(court(2))
+  if i < b.len: discard court(1)
+  if i < b.len: result.langue = from16(court(2))
+  while i + 1 < b.len:
+    let id = b[i].ord
+    var n = b[i + 1].ord
+    i += 2
+    if n == 255: (n = b[i].ord or (b[i + 1].ord shl 8); i += (if i + 4 + n <= b.len and b[i + 2] == '\0' and b[i + 3] == '\0': 4 else: 2))
+    result.etats[id] = b[i ..< i + n]
+    i += n
+proc finish(c: Conn, ok: bool, rpc = false, ret = 0, outs: seq[tuple[rang: int, n: string, v: Value, t: SqlType]] = @[]) =
   let k = c.sink
   if c.s.cancel:
-    # vide la demande d'annulation puis accuse réception
+    # comme SQL Server : la réponse interrompue se termine par une erreur, puis un second message accuse réception de la demande d'annulation
     if not c.dead:
-      let m = c.readMsg
-      discard m
-    k.pend = ""; c.outb = ""
+      horsMonde: discard c.readMsg
+    k.pend = ""; c.outb.setLen min(c.reste, c.outb.len)
+    k.doneTok(0xFD, 2, 0, 0); k.flushDone(false)
+    horsMonde: c.send(true)
+    c.seqn = 0
     k.doneTok(0xFD, 0x20, 0, 0); k.flushDone(false)
   elif rpc:
+    if not ok and k.pend == "" and c.s.lastErr notin [201, 586, 2812, 8144, 8145, 8178, 8179]: k.doneTok(0xFF, 2, 0, 0)          # l'instruction en erreur se termine ; l'appel, lui, rend encore son code et ses paramètres
     k.flushDone(true)
-    if ok:
-      c.outb.add '\x79'; c.outb.le ret, 4
-      for i, x in outs:
-        c.outb.add '\xAC'; c.outb.le i, 2; c.outb.bvar x.n; c.outb.add '\1'
+    c.direEtat
+    if ok or outs.len > 0:
+      c.outb.add '\x79'; c.outb.le (if ok: ret else: -6), 4
+      for x in outs:
+        c.outb.add '\xAC'; c.outb.le max(x.rang, 0), 2; c.outb.bvar x.n; c.outb.add (if x.rang < 0: '\2' else: '\1')
         c.outb.le 0, (if c.ver >= 0x72000000'u32: 4 else: 2); c.outb.le 0, 2
         c.outb.add c.tinfo(x.t); c.putVal(c.outb, x.v, x.t)
     k.doneTok(0xFE, (if ok: 0 else: 2), 0xE0, 0); k.flushDone(false)
   else:
     if not ok: k.doneTok(0xFD, 2, 0, 0)
     elif k.pend == "": k.doneTok(0xFD, 0, 0, 0)
+    if c.reprise and c.s.tran == 0 or c.reprenableDit:
+      # avant la fin du lot : elle reste la dernière
+      let (p, st) = (k.pend, k.pendSt)
+      k.pend = ""
+      c.direEtat
+      k.pend = p; k.pendSt = st
     k.flushDone(false)
 
 proc headers(c: Conn, r: Rdr) =
@@ -326,7 +458,7 @@ proc doRpc(c: Conn, r: Rdr) =
     c.sink.sansMeta = (r.n(2) and 2) != 0 and nm == "sp_cursorfetch"        # le client connaît déjà les colonnes et n'en veut pas de nouvelles
     var args: seq[Arg]
     var boxes: seq[VarBox]
-    while r.i < r.b.len and r.b[r.i] notin {'\xFF', '\x80'}:
+    proc argument() =
       let pn = r.bv8.toLowerAscii
       let st = r.n(1)
       let k0 = r.b[r.i].ord
@@ -353,48 +485,46 @@ proc doRpc(c: Conn, r: Rdr) =
           if tk in [0x10, 0x11]: (let m = r.n(2); discard r.nb(m * (if tk == 0x10: 3 else: 2)))
         while r.n(1) == 1:
           var row: Row
-          for q in 0 ..< ct.len: row.add convertTo(r.rdVal(ct[q], cf[q]), ct[q], x.cols[q].typ)
+          for q in 0 ..< ct.len: row.add x.coerce(q, r.rdVal(ct[q], cf[q]), ct[q].sansPage)
           discard x.rawAdd(row)
         b.tbl = x
       else: b.v = r.rdVal(t, fixed)
+      b.t = b.t.sansPage
+      if b.v.kind == vFloat and b.v.f.classify in {fcNan, fcInf, fcNegInf}: raise err(8023, "The incoming tabular data stream (TDS) remote procedure call (RPC) protocol stream is incorrect. Parameter " & $(args.len + 1) & " (\"" & pn & "\"): The supplied value is not a valid instance of data type " & t.baseName & ". Check the source data for invalid values. An example of an invalid value is data of numeric type with scale greater than precision.")
       boxes.add b
       args.add (pn, b.v, (if (st and 2) != 0: ty(tTable) else: b.t), (if (st and 1) != 0 or b.tbl != nil: b else: nil))
+    # valeur ou type que le serveur ne peut pas lire : une erreur, et la connexion reste utilisable
+    var illisible: SqlErr
+    while illisible == nil and r.i < r.b.len and r.b[r.i] notin {'\xFF', '\x80'}:
+      try: argument()
+      except SqlErr as e: illisible = e
+      except IndexDefect, RangeDefect, CatchableError: illisible = err(8023, "The incoming tabular data stream (TDS) remote procedure call (RPC) protocol stream is incorrect. Parameter " & $(args.len + 1) & " (\"\"): The supplied value is not a valid instance of data type.")
+    if illisible != nil: r.i = r.b.len
     if r.i < r.b.len: inc r.i
     c.sink.rpc = true
     var ret = 0
     let was = s.tran
-    proc outsOf(): seq[tuple[n: string, v: Value, t: SqlType]] =
-      for i, a in args: (if a.box != nil and a.box.tbl == nil: result.add (a.name, a.box.v, a.box.t))
+    proc outsOf(): seq[tuple[rang: int, n: string, v: Value, t: SqlType]] =
+      for i, a in args: (if a.box != nil and a.box.tbl == nil: result.add (i, a.name, a.box.v, a.box.t))
     s.lastSql = nm
     s.frame.vars = initTable[string, VarBox]()
     let t0 = getMonoTime()
     var ok = s.guarded(proc() =
+      if illisible != nil: raise illisible
       case nm.toLowerAscii.split('.')[^1]
-      of "sp_prepare", "sp_prepexec":
-        inc s.nextPrep
-        s.prepared[s.nextPrep] = ((if args[1].v.isNull: "" else: toStr(args[1].v, args[1].t)), toStr(args[2].v, args[2].t))
-        args[0].box.v = iv(s.nextPrep); args[0].box.t = ty(tInt)
-        if nm.toLowerAscii.endsWith("sp_prepexec"):
-          var a2 = @[args[2], ("", sv(s.prepared[s.nextPrep].params), ty(tNVarchar, -1), VarBox(nil))]
-          for x in args[3 .. ^1]: a2.add x
-          a2[0].name = ""; ret = s.callProc(@["sp_executesql"], a2)
-      of "sp_execute":
-        let h = args[0].v.i.int
-        if h notin s.prepared: raise err(8179, "Could not find prepared statement with handle " & $h & ".")
-        var a2: seq[Arg] = @[("", sv(s.prepared[h].sql), ty(tNVarchar, -1), VarBox(nil)), ("", sv(s.prepared[h].params), ty(tNVarchar, -1), VarBox(nil))]
-        for x in args[1 .. ^1]: a2.add x
-        ret = s.callProc(@["sp_executesql"], a2)
-      of "sp_unprepare": s.prepared.del args[0].v.i.int
       of "sp_executesql":
         s.lastSql = toStr(args[0].v, args[0].t)
         for x in args.mitems: (if x.name in ["@stmt", "@statement", "@params", "@parameters"]: x.name = "")
         ret = s.callProc(@["sp_executesql"], args)
       else:
-        var p = initParser(nm)
-        ret = s.callProc(p.qname, args))
+        ret = s.callProc(nomDe(nm), args))
     if auditActif(): ok = s.auditerFin("RCM", (if ciEq(nm, "sp_executesql"): s.lastSql else: nm), ok, (getMonoTime() - t0).inMicroseconds)
     c.tranEnv(was)
-    c.finish(ok, true, ret, outsOf())
+    var outs = (if illisible == nil: outsOf() else: @[])
+    if ok and s.rendu.t.id != tNull: outs.insert (-1, "", s.rendu.v, s.rendu.t), 0
+    s.rendu = (Null, ty(tNull))
+    c.finish(ok, true, ret, outs)
+    if not ok: r.i = r.b.len           # une erreur qui arrête le lot arrête aussi les appels qui le suivent dans le même message
     c.sink.rpc = false; c.sink.sansMeta = false
     if r.i < r.b.len and c.outb.len > 0:
       # d'autres RPC suivent : le dernier DONEPROC doit annoncer une suite
@@ -422,6 +552,7 @@ proc doBulk(c: Conn, r: Rdr) =
       let i = t.colIdx(cn)
       if i < 0: raise err(207, "Invalid column name '" & cn & "'.")
       cols.add i
+      if c.bulk.longs.getOrDefault(lc(cn)) > 0 and ct[^1].len > 0 and ct[^1].id in Strs + Bins: ct[^1].len = c.bulk.longs[lc(cn)]          # la longueur annoncée par INSERT BULK l'emporte
     var rows: seq[Row]
     while r.i < r.b.len:
       let tk = r.n(1)
@@ -435,11 +566,14 @@ proc doBulk(c: Conn, r: Rdr) =
         for q in 0 ..< nc: x.add (if (bm[q div 8].ord shr (q mod 8) and 1) == 1: Null else: r.rdVal(ct[q], cf[q], true))
         rows.add x
       else: break
-    s.bulkInsert(t, cols, ct, rows)
+    for x in rows:
+      for q, v in x:
+        if v.kind == vStr and ct[q].len > 0 and charLen(v.s[]) > ct[q].len or v.kind == vBin and ct[q].len > 0 and ct[q].id in Bins and v.s[].len > ct[q].len: raise err(4815, "Received an invalid column length from the bcp client for colid " & $(q + 1) & ".")
+    s.bulkInsert(t, cols, ct.mapIt(it.sansPage), rows, "FIRE_TRIGGERS" in c.bulk.options, "KEEP_NULLS" in c.bulk.options)
     n = rows.len)
   if ok: c.sink.doneTok(0xFD, 0x10, 0xF0, n); c.sink.flushDone(false)
   else: c.finish(false)
-  c.bulk = (nil, @[])
+  c.bulk = (nil, initTable[string, int](), initHashSet[string]())
 
 proc login(c: Conn, b: string): bool =
   proc fld(at: int): string =
@@ -451,12 +585,15 @@ proc login(c: Conn, b: string): bool =
   if ps in 512..32767: c.pkt = ps
   # extensions demandées : types json (0x0D) et vector (0x0E)
   var ext = ""
+  var rendu = ""                # état d'une session coupée, que le pilote rapporte
   if (b[27].ord and 0x10) != 0 and b.len > 60:
     proc n32(i: int): int = (if i + 4 <= b.len: b[i].ord or (b[i + 1].ord shl 8) or (b[i + 2].ord shl 16) or (b[i + 3].ord shl 24) else: 0)
     var i = n32(b[56].ord or (b[57].ord shl 8))
     while i > 0 and i + 5 < b.len and b[i] != '\xFF':
       let (id, n) = (b[i].ord, n32(i + 1))
-      if id == 0x0D and n >= 1 and b[i + 5].ord >= 1: (c.json = true; ext.add "\x0D\x01\0\0\0\x01")
+      if id == 0x01: (c.reprise = true; (if n > 8 and i + 5 + n <= b.len: rendu = b[i + 5 ..< i + 5 + n]))
+      elif id == 0x0A: (c.utf8 = true; ext.add "\x0A\x01\0\0\0\x01")
+      elif id == 0x0D and n >= 1 and b[i + 5].ord >= 1: (c.json = true; ext.add "\x0D\x01\0\0\0\x01")
       elif id == 0x0E and n >= 1 and b[i + 5].ord >= 1: (c.vect = min(2, b[i + 5].ord); ext.add "\x0E\x01\0\0\0" & chr(c.vect))
       i += 5 + max(0, n)
   let s = c.s
@@ -464,7 +601,15 @@ proc login(c: Conn, b: string): bool =
   var pw = fld(44)
   for ch in pw.mitems: (let x = ch.ord xor 0xA5; ch = chr(((x and 15) shl 4) or (x shr 4)))
   let lang = from16(fld(64))
-  let dbn = from16(fld(68))
+  var dbn = from16(fld(68))
+  var repris: array[2, tuple[base, langue: string, etats: Table[int, string]]]
+  if rendu != "":
+    proc n32(i: int): int = rendu[i].ord or (rendu[i + 1].ord shl 8) or (rendu[i + 2].ord shl 16) or (rendu[i + 3].ord shl 24)
+    let n0 = n32(0)
+    if n0 >= 3 and 8 + n0 <= rendu.len:
+      repris[0] = etatsDe(rendu[4 ..< 4 + n0], 0)
+      repris[1] = etatsDe(rendu[8 + n0 .. ^1], 0)
+      if repris[1].base != "": dbn = repris[1].base elif repris[0].base != "": dbn = repris[0].base
   let cfg = srv.cfg
   let essai = s.connexion(from16(pw))
   if not essai.ok:
@@ -475,10 +620,10 @@ proc login(c: Conn, b: string): bool =
     return false
   if dbn == "" and not s.estSysadmin:            # base par défaut du compte ; à défaut, master
     let d = findDb(baseDefaut(s.user))
-    if d != nil and s.accede(d): s.db = d
+    if d != nil and d.restaure == "" and s.accede(d): s.db = d
   if dbn != "":
     let d = findDb(dbn)
-    if d == nil or not s.accede(d):
+    if d == nil or d.restaure != "" or not s.accede(d):
       s.auditerConnexion(false, "base inaccessible : " & dbn)
       c.sink.info(4060, 1, 11, "Cannot open database \"" & dbn & "\" requested by the login. The login failed.", 1, "")
       c.sink.info(18456, 1, 14, "Login failed for user '" & s.user & "'.", 1, "")
@@ -493,9 +638,20 @@ proc login(c: Conn, b: string): bool =
     return false
   s.auditerConnexion(true, "")
   if lang != "": s.lang = lang; (if lang.toLowerAscii.startsWith("fr"): (s.datefirst = 1; jourDabord = true))
+  s.langue0 = s.lang
+  let initial = s.etatSession
+  if rendu != "":
+    let e = repris[1].etats.getOrDefault(0, repris[0].etats.getOrDefault(0))
+    if e != "": s.rendreEtat(e)
+    let l = (if repris[1].langue != "": repris[1].langue else: repris[0].langue)
+    if l != "": s.lang = l
+  if c.reprise:
+    let i0 = repris[0].etats.getOrDefault(0, initial)
+    ext.add "\x01"; ext.le 2 + i0.len, 4; ext.add "\0" & chr(i0.len) & i0
+    c.etatDit = (if rendu != "": s.etatSession else: initial); c.reprenableDit = true
   c.envTok(1, s.db.name, "master")
   c.sink.info(5701, 2, 0, "Changed database context to '" & s.db.name & "'.", 1, "")
-  c.envTok(7, Colla, "", true)
+  c.envTok(7, c.colla(ty(tVarchar, 1)), "", true)
   c.envTok(2, s.lang, "")
   c.sink.info(5703, 1, 0, "Changed language setting to " & s.lang & ".", 1, "")
   c.envTok(4, $c.pkt, "4096")
@@ -603,6 +759,9 @@ proc serve*(sock: Socket) =
         if not logged: break
         continue
       if not logged: break
+      if (m.st and 0x02) != 0 and m.t != 0x06:
+        # demande abandonnée par le client en cours d'envoi : rien n'est exécuté
+        k.doneTok(0xFD, 2, 0, 0); k.flushDone(false); c.send(true); continue
       if m.t == 0x06:
         k.doneTok(0xFD, 0x20, 0, 0); k.flushDone(false); c.send(true); continue
       # requêtes et appels commencent avec les lectures des autres sessions ; chaque instruction décide ensuite (run1)
@@ -611,20 +770,23 @@ proc serve*(sock: Socket) =
       besoins = default(Besoins)
       s.prendre(partage, s.passe)
       try:
-        if (m.st and 0x18) != 0: (let d = s.db; s.resetSess; s.db = d)
+        if (m.st and 0x18) != 0: (let d = s.db; s.resetSess; s.db = d; c.etatDit = s.etatSession; c.reprenableDit = true)
         var r = Rdr(b: m.b)
         let was = s.tran
+        s.evts = ""
+        pageBase = pageDe(SqlType(id: tVarchar, collN: collDe(s.db.collation).n))
         case m.t
         of 0x01:
           c.headers(r)
           let sql = from16(r.b[r.i .. ^1])
+          enCours(sql)
           if sql.strip.toUpperAscii.startsWith("INSERT BULK"):
             let ok = s.guarded(proc() =
-              var p = initParser(sql.strip[11 .. ^1])
-              let t = s.findTbl(p.qname)
+              let ib = lireInsertBulk(sql.strip[11 .. ^1])
+              let t = s.findTbl(ib.nom)
               if t == nil: raise err(208, "Invalid object name.")
               s.exigeInsertion(t)
-              c.bulk = (t, @[]))
+              c.bulk = (t, ib.longs, ib.options))
             c.finish(ok)
           else:
             let ok = s.runBatch(sql)
@@ -632,6 +794,7 @@ proc serve*(sock: Socket) =
             c.finish(ok)
         of 0x03:
           c.headers(r)
+          enCours("appel de procédure : " & from16(r.b[r.i ..< r.i + (min(r.b.len - r.i, 4000) and not 1)]))
           c.doRpc(r)
         of 0x07: c.doBulk(r)
         of 0x0E:
@@ -657,21 +820,16 @@ proc serve*(sock: Socket) =
             of 9: s.runStmts(parseBatch("save transaction [" & r.bv8 & "]"))
             of 0: c.envTok(6, "", "")
             else: raise err(50000, "Requête de gestion de transaction non prise en charge."))
-          if q in [5, 7, 8]:
-            let id = "\x01\x00\x00\x00" & chr(s.id and 255) & "\x00\x00\x00"
-            if ok:
-              if q == 5: c.envTok(8, id, "", true)
-              else:
-                c.envTok((if q == 7: 9 else: 10), "", id, true)
-                if s.tran > 0: c.envTok(8, id, "", true)
+          c.tranEnv(was)
           c.finish(ok)
         else: break
       finally: rendreMoteur()
       c.send(true)
   except TlsErr as e: stderr.writeLine "Session ", s.id, " : ", e.msg
   except IOError, OSError, IndexDefect, RangeDefect:
-    when defined(tracer): (if getCurrentException() of Defect: stderr.writeLine getCurrentException().msg & "\n" & getCurrentException().getStackTrace)
+    when defined(tracer): (if true: stderr.writeLine getCurrentException().msg & "\n" & getCurrentException().getStackTrace)
   except CatchableError as e: stderr.writeLine "Session ", s.id, " : ", e.msg
+  except Defect as e: noterFaute("session " & $s.id & ", " & $e.name & ", " & e.msg)      # cette session se ferme, les autres continuent
   besoins = default(Besoins)
   s.prendre(true, true)
   if logged: s.auditerDepart

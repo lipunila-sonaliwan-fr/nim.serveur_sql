@@ -27,7 +27,7 @@ proc garderRestes() =
   for r in restes: (b.wS r.gt; b.add r.etat; b.wI r.qui.len; (for q in r.qui: (b.wS q.nom; b.wS q.compte)))
   let h = open(f & ".neuf", fmWrite)
   try: (h.write b; sync(h, srv.cfg.fsync)) finally: h.close
-  moveFile(f & ".neuf", f)
+  remplacer(f & ".neuf", f)
 proc noterReste(gt: string, etat: char, qui: seq[tuple[nom, compte: string]] = @[]) =
   withLock vRestes:
     var k = -1
@@ -149,14 +149,16 @@ proc tablesDuJournal(b: string): seq[int] =
   while r.i < b.len:
     let k = b[r.i]
     inc r.i
-    if k == 'G': (discard r.rS; continue)
+    if k in {'G', 'M'}: (discard r.rS; continue)
+    if k == 'H': (discard r.rI; continue)
     let id = r.rI.int
     if id notin result: result.add id
     case k
     of 'I':
       discard r.rI
       for d in srv.dbs.values: (for o in d.objs.values: (if o.tbl != nil and o.tbl.id == id: (for _ in o.tbl.cols: discard r.rV)))
-    of 'X', 'Z': (if k == 'X': discard r.rI)
+    of 'J': (discard r.rI; (for _ in 1 .. r.rI: discard r.rV))
+    of 'X', 'Z', 'Y': (if k == 'X': discard r.rI)
     of 'U': (discard r.rI; (for _ in 1 .. r.rI: (discard r.rI; discard r.rV)))
     of 'N': discard r.rI
     else: raise newException(ValueError, "enregistrement inattendu")

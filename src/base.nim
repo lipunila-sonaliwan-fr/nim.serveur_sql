@@ -11,7 +11,7 @@ type
   ColInfo* = ref object
     name*: string
     typ*: SqlType
-    nullable*, identity*, computed*, persisted*, rowGuid*: bool
+    nullable*, identity*, computed*, persisted*, rowGuid*, sparse*, jeu*: bool
     seed*, incr*: int64
     def*: Expr
     defName*, gen*: string
@@ -102,6 +102,7 @@ type
     db*: Db
     maker*: int                 ## session créatrice d'une ##table
     acc: Acces                  ## qui la lit, qui la modifie en ce moment
+    ordrePhys*: tuple[ver, ix: int, ok: bool]          ## les lignes se suivent-elles dans l'ordre de cet index ? vrai pour cette version
     suiveurs*: int              ## sessions qui ont repéré des lignes sans tenir la table
     journal*: seq[int32]        ## tant qu'il y en a : les lignes modifiées depuis
     perdu*: bool                ## il y en avait trop
@@ -110,7 +111,7 @@ type
     ndv*: Table[string, tuple[live: int, n: float]]     ## valeurs distinctes estimées, par colonnes
     bytes*: int64
     gen*: int                   ## change quand les lignes sont renumérotées
-  ObjK* = enum oTable, oView, oProc, oFunc, oTrig, oSeq, oPF, oPS, oType, oSyn, oLie, oAud, oXsd, oLuc
+  ObjK* = enum oTable, oView, oProc, oFunc, oTrig, oSeq, oPF, oPS, oType, oSyn, oLie, oAud, oXsd, oLuc, oMsg
   Obj* = ref object
     chemin*: seq[string]        ## synonyme : nom de l'objet visé, découpé ; pf en garde le texte
     id*: int
@@ -160,6 +161,13 @@ type
     collPropre*: string           ## vide : celle du serveur
     secu*: Secu
     rcsi*, snap*: bool            ## READ_COMMITTED_SNAPSHOT, ALLOW_SNAPSHOT_ISOLATION
+    modele*: int                  ## récupération : 0 simple, 1 complète, 2 journalisée en bloc
+    chaine*: string               ## suite de sauvegardes du journal en cours : identifiant ; vide tant qu'il n'y a pas de sauvegarde complète
+    lsnLog*: int64                ## le journal est à garder à partir d'ici
+    lsnBase*: int64               ## dernière sauvegarde complète, point de départ des différentielles
+    guidBase*: string
+    restaure*: string             ## base en cours de restauration, fermée aux sessions : où elle en est
+    enSauve*: bool                ## une sauvegarde du journal est en train de se faire
   UndoK* = enum uIns, uDel, uUpd, uProc
   Undo* = object
     k*: UndoK
@@ -169,6 +177,7 @@ type
     cols*: seq[int]
     p*: proc() {.closure.}
   Config* = ref object
+    memPhys*: int64           ## mémoire vive de la machine, en octets
     dir*, host*, user*, password*, version*, texteVersion*, collation*, serverName*: string
     port*: int
     memOltpMb*, bufferMb*, maxRowsMemo*, checkpointMb*: int   ## bufferMb : 0 = sans limite
@@ -211,6 +220,7 @@ type
     verTbls*: seq[Tbl]
     nVers*, nextPurge*, lockWaits*, deadlocks*, escalades*: int
     clock*: int64
+    garde*: bool                ## au moins une base garde son journal : les transactions y sont datées
     decisions*: HashSet[string]            ## transactions réparties dont la validation a été relue dans le journal
     suspens*: Table[string, tuple[compte, data: string]]      ## ... promises avant l'arrêt, sans décision connue
 
@@ -444,10 +454,12 @@ proc rSecu(r: var Rd): Secu =
   for _ in 1 .. r.rI: result.perms.add Permis(who: r.rI.int, by: r.rI.int, maj: r.rI.int, cls: r.c, st: r.c, col: r.rS, perm: r.rS)
 proc wFlags*(s: var string, d: Db) =
   let comptes = lc(d.name) == "master" and not srv.secu.neuf       # les comptes du serveur voyagent avec master
-  s.add chr(ord(d.rcsi) + 2 * ord(d.snap) + (if d.collPropre != "": 4 else: 0) + (if d.secu.neuf: 0 else: 8) + (if comptes: 16 else: 0))
+  let suite = d.modele != 0 or d.chaine != "" or d.guidBase != "" or d.restaure != ""
+  s.add chr(ord(d.rcsi) + 2 * ord(d.snap) + (if d.collPropre != "": 4 else: 0) + (if d.secu.neuf: 0 else: 8) + (if comptes: 16 else: 0) + (if suite: 32 else: 0))
   if d.collPropre != "": s.wS d.collPropre
   if not d.secu.neuf: s.wSecu d.secu
   if comptes: s.wSecu srv.secu
+  if suite: (s.wI d.modele; s.wS d.chaine; s.wI d.lsnLog; s.wI d.lsnBase; s.wS d.guidBase; s.wS d.restaure)
 proc rFlags*(r: var Rd, d: Db) =
   let b = r.s[r.i].ord; inc r.i
   d.rcsi = (b and 1) != 0; d.snap = (b and 2) != 0
@@ -456,6 +468,7 @@ proc rFlags*(r: var Rd, d: Db) =
   if (b and 16) != 0:
     let x = r.rSecu
     if lc(d.name) == "master": (srv.secu = x; atomicInc srv.verSecu)
+  if (b and 32) != 0: (d.modele = r.rI.int; d.chaine = r.rS; d.lsnLog = r.rI; d.lsnBase = r.rI; d.guidBase = r.rS; d.restaure = r.rS)
   if (b and 3) != 0: srv.versions = true
 proc wT(s: var string, t: SqlType) =
   # collation : drapeau 64 sur le type, puis son nom ; un fichier d'avant la version 1.6 n'en a pas
@@ -476,7 +489,7 @@ proc wTbl(s: var string, t: Tbl) =
   s.wI t.cols.len
   for c in t.cols:
     s.wS c.name; s.wT c.typ; s.wB c.nullable; s.wB c.identity; s.wB c.computed; s.wB c.persisted; s.wB c.rowGuid
-    s.wI c.seed; s.wI c.incr; s.wE c.def; s.wS c.defName; s.wS c.gen; s.wS (if c.masque == "": c.udt else: c.udt & "\1" & c.masque)
+    s.wI c.seed; s.wI c.incr; s.wE c.def; s.wS c.defName; s.wS c.gen; s.wS (if c.masque == "": c.udt else: c.udt & "\1" & c.masque) & (if c.sparse: "\2" elif c.jeu: "\3" else: "")
   s.wI t.ixs.len
   for x in t.ixs:
     s.wS x.name; s.wI x.id
@@ -496,6 +509,8 @@ proc rTbl(r: var Rd): Tbl =
     let c = ColInfo()
     c.name = r.rS; c.typ = r.rT; c.nullable = r.rB; c.identity = r.rB; c.computed = r.rB; c.persisted = r.rB; c.rowGuid = r.rB
     c.seed = r.rI; c.incr = r.rI; c.def = r.rE; c.defName = r.rS; c.gen = r.rS; c.udt = r.rS
+    if c.udt.endsWith("\2"): (c.sparse = true; c.udt.setLen c.udt.len - 1)
+    elif c.udt.endsWith("\3"): (c.jeu = true; c.udt.setLen c.udt.len - 1)
     let z = c.udt.find('\1')
     if z >= 0: (c.masque = c.udt[z + 1 .. ^1]; c.udt.setLen z)
     t.cols.add c
@@ -528,6 +543,7 @@ proc voiler*(x: string, id: int): string =
   for i in 0 ..< x.len:
     if i mod 64 == 0: bloc = sha512("serveur-sql-nim/" & $id & "/" & $(i div 64))
     result[i] = chr(x[i].ord xor bloc[i mod 64].ord)
+const TexteGuillemets* = 34       ## Obj.inc d'un module créé sous SET QUOTED_IDENTIFIER OFF
 proc wObj*(s: var string, db: Db, o: Obj) =
   s.add 'O'; s.wS db.name; s.wI o.id; s.wI ord(o.k); s.wS o.schema; s.wS o.name; s.wS (if o.chiffre: Voile & voiler(o.text, o.id) else: o.text); s.wS o.parent; s.wB o.disabled
   s.wI o.created; s.wI o.modified; s.wI o.cur; s.wI o.inc; s.wI o.mn; s.wI o.mx; s.wI o.start; s.wB o.cycle; s.wB o.used; s.wT o.typ
@@ -548,7 +564,9 @@ proc rObj*(r: var Rd): tuple[db: string, o: Obj] =
     avecSyn = true
   if r.rB: (o.tbl = r.rTbl; o.tbl.isView = o.k != oTable)
   if o.text != "" and o.k in {oView, oProc, oFunc, oTrig}:
-    let st = parseBatch(o.text)
+    let g = guillemetsTexte
+    guillemetsTexte = o.inc == TexteGuillemets          # réglage en vigueur à la création de l'objet
+    let st = (try: parseBatch(o.text) finally: guillemetsTexte = g)
     o.st = st[0]
   result.o = o
 
@@ -649,9 +667,9 @@ proc frame(b: string): string =
   h.wI hash(b).int64 and 0xffffffff
   h & b
 const
-  WalMagic = "SQLNIM02"         ## version du format du journal
+  WalMagic* = "SQLNIM02"         ## version du format du journal
   DbMagic = "SQLNIMDB"
-  DbVersion* = 3                ## 2 : index inversés ; 3 : index de vecteurs, de formes, de JSON. Un fichier qui n'en a pas garde sa version
+  DbVersion* = 4                ## 2 : index inversés ; 3 : index de vecteurs, de formes, de JSON ; 4 : suites de sauvegardes. Un fichier qui n'en a pas garde sa version
 type VueLuc* = ref object          ## contenu d'une vue, tel qu'il a été indexé par Lucene
   t*: Tbl
   etat*, sig*: string
@@ -831,11 +849,13 @@ proc loadTbl(r: var Rd, t: Tbl) =
           n.setLoc l; pool.main.markLoc l
           x.tree.nodes.add n
       x.built = true
+var avecSuite: bool
 var avecInv, avecSpe: bool    ## le catalogue cite des index inversés : version 2 du fichier ; des index de vecteurs, de formes ou de JSON : version 3
 proc catalog(): string =
-  avecInv = false; avecSpe = false
+  avecInv = false; avecSpe = false; avecSuite = false
   for d in srv.dbs.values:
     if d.name == "tempdb": continue
+    if d.modele != 0 or d.chaine != "" or d.guidBase != "" or d.restaure != "": avecSuite = true
     var s = "B"
     s.wS d.name; s.wI d.id; s.wI d.created; s.wI d.compat; s.wL d.schemas; s.wFlags d
     result.wS s
@@ -861,21 +881,47 @@ proc catalog(): string =
 proc eachTbl*(f: proc(t: Tbl)) =
   for d in srv.dbs.values:
     if d.name != "tempdb": (for o in d.objs.values: (if o.k == oTable and not o.tbl.schemaOnly: f(o.tbl)))
+proc patient[T](f: proc(): T): T =
+  ## sous Windows, un antivirus ou l'indexeur garde parfois un fichier un instant : on réessaie avant d'échouer
+  when defined(windows):
+    for i in 1 .. 40:
+      try: return f()
+      except IOError, OSError: sleep(25)
+  f()
+proc ouvrirPatient(p: string, m: FileMode): File = patient(proc(): File = open(p, m))
+proc remplacer*(de, vers: string) = discard patient(proc(): bool = (moveFile(de, vers); true))
 proc newWal(gen: int64) =
-  let f = open(walPath(gen), fmWrite)
+  let f = ouvrirPatient(walPath(gen), fmWrite)
   f.write WalMagic
   sync(f, srv.cfg.fsync); f.close
 proc header(seqNo: int64, cat: Loc, gen: int64): string =
   var h = DbMagic
-  h.wI (if avecSpe: 3 elif avecInv: 2 else: 1); h.wI PageSize; h.wI seqNo; h.wI cat.off; h.wI cat.len; h.wI gen
+  h.wI (if avecSuite: 4 elif avecSpe: 3 elif avecInv: 2 else: 1); h.wI PageSize; h.wI seqNo; h.wI cat.off; h.wI cat.len; h.wI gen
   result.wS h; result.wI hash(h).int64 and 0xffffffff
   result.setLen PageSize
+proc lsn*(gen, pos: int64): int64 = gen shl 36 or pos        ## place dans la suite des journaux
+proc genDe*(l: int64): int64 = l shr 36
+proc majGarde*() =
+  srv.garde = false
+  for d in srv.dbs.values: (if d.chaine != "": srv.garde = true)
+proc purgerJournaux*() =
+  ## efface les journaux dont plus aucune base n'attend la sauvegarde
+  if srv.cfg.dir == "": return
+  majGarde()
+  var de = srv.walGen
+  for d in srv.dbs.values: (if d.chaine != "": de = min(de, d.lsnLog.genDe))
+  for f in walkFiles(srv.cfg.dir / "journal-*.wal"):
+    try: (if parseBiggestInt(f.extractFilename[8 .. ^5]) < de: removeFile f)
+    except ValueError, OSError: discard
+proc writeWal*(b: string, sur = true): int64 {.discardable.}
 proc checkpoint*() =
   ## écrit les seules pages modifiées, puis publie le nouveau catalogue
   if srv.activeTx > 0 or srv.cfg.dir == "": return
   let pf = pool.main
   eachTbl(proc(t: Tbl) =
-    if t.alive.len - t.live > max(SegRows, t.live div 2) and srv.suspens.len == 0 and not (tableTenue != nil and tableTenue(t)): t.vacuum)
+    if t.alive.len - t.live > max(SegRows, t.live div 2) and srv.suspens.len == 0 and not (tableTenue != nil and tableTenue(t)) and (t.db == nil or t.db.restaure == ""):
+      if srv.garde and srv.wal != nil: (var b = "Y"; b.wI t.id; writeWal(b, sur = false))         # la suite du journal compte les lignes autrement
+      t.vacuum)
   trierInv()
   var ps: seq[string]
   var qs: seq[Paged]
@@ -920,14 +966,15 @@ proc checkpoint*() =
     newWal(gen)
     pf.writeAt((gen and 1) * PageSize, header(gen, cat, gen))
     sync(pf.f, srv.cfg.fsync)
-  except IOError, SqlErr:
-    removeFile walPath(gen)              # le point de contrôle précédent et son journal restent en service
-    raise err(1105, "Checkpoint failed: " & getCurrentExceptionMsg(), 17)
+  except IOError, OSError, SqlErr:
+    let m = getCurrentExceptionMsg()
+    try: removeFile walPath(gen) except OSError: discard              # le point de contrôle précédent et son journal restent en service
+    raise err(1105, "Checkpoint failed: " & m, 17)
   if srv.wal != nil: srv.wal.close
-  srv.wal = open(walPath(gen), fmAppend)
+  srv.wal = ouvrirPatient(walPath(gen), fmAppend)
   srv.walSize = WalMagic.len; srv.ckptDes = 0; walSur = 0
-  removeFile walPath(gen - 1)
   srv.walGen = gen; inc srv.ckpts
+  purgerJournaux()
   # pages encore référencées ; toutes les autres redeviennent libres
   for x in pf.used.mitems: x = 0
   pf.mark(0, 2); pf.markLoc cat
@@ -955,9 +1002,11 @@ proc recompacter*(entre: proc()): Bilan =
   var bilan = addr result
   eachTbl(proc(t: Tbl) =
     var refaire: seq[Index]
-    if t.live < t.alive.len:
+    if t.db != nil and t.db.restaure != "": discard
+    elif t.live < t.alive.len:
       for x in t.ixs: (if x.built and x.tree != nil: refaire.add x)
       bilan.mortes += t.alive.len - t.live
+      if srv.garde and srv.wal != nil: (var b = "Y"; b.wI t.id; writeWal(b, sur = false))
       t.vacuum
     else:
       for x in t.ixs: (if x.built and x.tree != nil and x.tree.nodes.len > 8 and x.tree.remplissage < 0.7: (refaire.add x; x.dropIx))
@@ -1026,7 +1075,7 @@ proc walSync*(pos: int64) =
     stderr.writeLine "Le journal n'a pas pu être écrit sur le disque : arrêt. ", getCurrentExceptionMsg()
     quit 5
   walSur = n
-proc writeWal*(b: string, sur = true): int64 {.discardable.} =
+proc writeWal*(b: string, sur = true): int64 =
   ## ajoute un enregistrement au journal ; sur : attend qu'il soit sur le disque. Rend sa fin, à donner à walSync
   if b.len == 0 or srv.wal == nil: return
   let q = frame(b)
@@ -1084,7 +1133,7 @@ proc loadCatalog(): bool =
       let (dn, o) = q.rObj
       srv.nextId = max(srv.nextId, o.id)
       if o.k == oXsd: poserCollection(o.id, o.pf)
-      if o.tbl != nil: o.tbl.initData
+      if o.tbl != nil: (o.tbl.initData; o.tbl.db = findDb(dn))
       findDb(dn).objs[okey(o.schema, o.name)] = o
       last = o
     of 'X': q.loadSpe(last.tbl)
@@ -1094,25 +1143,52 @@ proc loadCatalog(): bool =
     else: q.loadTbl(last.tbl)
   true
 
-proc rejoue(r: var Rd, fin: int, byId: var Table[int, Tbl]) =
+type Cible* = ref object
+  ## une restauration rejoue le journal d'une base dans une autre, dont les objets ont d'autres numéros
+  d*: Db
+  ids*: Table[int, int]           ## numéro d'origine -> numéro ici ; ceux des tables sont négatifs, car un objet et sa table peuvent porter le même
+  perms*: proc(d: Db)             ## les droits viennent d'être relus : les convertir
+proc numero*(c: Cible, i: int): int =
+  if i notin c.ids: c.ids[i] = newId()
+  c.ids[i]
+proc adopter*(c: Cible, o: Obj) =
+  ## l'objet relu prend ses numéros d'ici, et désigne les autres par les leurs
+  o.id = c.numero(o.id)
+  if o.tbl != nil:
+    o.tbl.id = c.numero(-o.tbl.id); o.tbl.db = c.d
+    for x in o.tbl.cols: (if x.typ.id == tXml and x.typ.scale > 0: x.typ.scale = c.numero(x.typ.scale))
+  if o.k == oLuc: (let i = o.pf.find('\1'); o.pf = $c.numero(parseInt(o.pf[0 ..< i])) & o.pf[i .. ^1])
+proc rejoue*(r: var Rd, fin: int, byId: var Table[int, Tbl], cible: Cible = nil) =
   ## applique les opérations r.i ..< fin
   while r.i < fin:
     let k = r.s[r.i]; inc r.i
     case k
     of 'B':
       let d = Db(name: r.rS, id: r.rI.int, created: r.rI, compat: r.rI.int, schemas: r.rL)
+      if cible != nil:
+        let c = cible.d
+        let q = Db()
+        q.name = d.name
+        r.rFlags q
+        c.compat = d.compat; c.schemas = d.schemas; c.collPropre = q.collPropre; c.secu = q.secu; c.rcsi = q.rcsi; c.snap = q.snap; c.modele = q.modele
+        cible.perms(c)
+        continue
       r.rFlags d
       let old = findDb(d.name)
-      if old != nil: d.objs = old.objs
+      if old != nil:
+        d.objs = old.objs
+        for o in d.objs.values: (if o.tbl != nil: o.tbl.db = d)     # sinon ses tables garderaient les anciens réglages
       srv.dbs[lc(d.name)] = d; srv.nextId = max(srv.nextId, d.id)
     of 'b': srv.dbs.del lc(r.rS)
     of 'G': srv.decisions.incl r.rS
     of 'O':
       let (dn, o) = r.rObj
-      let d = findDb(dn)
+      let d = (if cible != nil: cible.d else: findDb(dn))
+      let tid = (if o.tbl != nil: o.tbl.id else: 0)
+      if cible != nil: cible.adopter(o)
       srv.nextId = max(srv.nextId, o.id)
       if o.k == oXsd: poserCollection(o.id, o.pf)
-      let prev = if o.k == oTable: byId.getOrDefault(o.tbl.id) else: nil
+      let prev = if o.k == oTable: byId.getOrDefault(tid) else: nil
       if o.tbl != nil: o.tbl.initData
       if prev != nil:
         if prev.cols.len == o.tbl.cols.len:
@@ -1122,13 +1198,18 @@ proc rejoue(r: var Rd, fin: int, byId: var Table[int, Tbl]) =
           if pareil: o.tbl.inv = prev.inv
           for x in o.tbl.ixs:         # les B+tree inchangés sont conservés
             for y in prev.ixs: (if y.id == x.id and y.keys == x.keys and y.built and not x.disabled: (x.built = true; x.tree = y.tree))
-      if o.k == oTable: byId[o.tbl.id] = o.tbl
+      if o.k == oTable: byId[tid] = o.tbl
       for kk, vv in d.objs: (if vv.id == o.id: (d.objs.del kk; break))
       d.objs[okey(o.schema, o.name)] = o
-    of 'o': (let dn = r.rS; let kk = r.rS; findDb(dn).objs.del kk)
-    of 'I':
+    of 'q': (let dn = r.rS; let kk = r.rS; discard r.rI; (if cible != nil: cible.d else: findDb(dn)).objs.del kk)
+    of 'o': (let dn = r.rS; let kk = r.rS; (if cible != nil: cible.d else: findDb(dn)).objs.del kk)
+    of 'H': discard r.rI
+    of 'M': discard r.rS
+    of 'Y': (let i = r.rI.int; (if i in byId: byId[i].vacuum))
+    of 'I', 'J':
       let t = byId[r.rI.int]
       let row = r.rI.int
+      if k == 'J' and r.rI != t.cols.len: raise newException(ValueError, "nombre de colonnes inattendu")
       var v = newSeq[Value](t.cols.len)
       for x in v.mitems: x = r.rV
       t.rawAddAt(row, v)
@@ -1156,6 +1237,7 @@ proc appliquer*(b: string) =
   eachTbl(proc(t: Tbl) = byId[t.id] = t)
   var r = Rd(s: b)
   r.rejoue(b.len, byId)
+var finLue: int64              ## fin du dernier enregistrement entier du journal relu
 proc replay(path: string): bool =
   ## relit le journal enregistrement par enregistrement ; vrai s'il n'était pas vide.
   ## Une grosse transaction y est en morceaux (P), éventuellement raccourcie par une annulation partielle (T) ;
@@ -1228,6 +1310,7 @@ proc replay(path: string): bool =
       at = d + n
       ok = at
   except IndexDefect, RangeDefect, KeyError, ValueError: bad(getCurrentExceptionMsg())
+  finLue = ok
   for x, p in promises:                        # à l'abri avant que ce journal ne disparaisse
     var b = "suspens1"
     var data = ""
@@ -1249,7 +1332,7 @@ proc startStorage*(cfg: Config) =
   fixerLimite(cfg.bufferMb * 1048576)
   espace = nil
   pool.shared = newSpace(0)
-  utf8Defaut = cfg.collation.toUpperAscii.endsWith("_UTF8")
+  pageServeur = decrireColl(cfg.collation).page
   srv = Server(cfg: cfg, started: nowTicks(), nextId: 1000, nextSess: 50, cts: 1, collServeur: collDe(cfg.collation).c.deCol, secu: newSecu(true), verSecu: 1)
   if cfg.dir != "":
     createDir(cfg.dir)
@@ -1272,10 +1355,15 @@ proc startStorage*(cfg: Config) =
   for i, n in ["master", "tempdb", "model", "msdb"]: srv.dbs[n].id = i + 1
   var k = 5
   for d in srv.dbs.values: (if lc(d.name) notin ["master", "tempdb", "model", "msdb"]: (d.id = k; inc k))
+  majGarde()
   if cfg.dir != "":
     for f in walkFiles(cfg.dir / "suspens-*.tx"):
       try: (var r = Rd(s: readFile(f), i: 8); let gt = r.rS; srv.suspens[gt] = (r.rS, r.rS))
       except IndexDefect, RangeDefect: stderr.writeLine f, " est incomplet : ignoré."
+    if fresh and srv.garde and finLue > 0 and fileExists(walPath(srv.walGen)):
+      # ce point de contrôle peut ranger des lignes : BACKUP LOG doit le lire à la suite du journal, sans sa fin tronquée
+      if getFileSize(walPath(srv.walGen)) > finLue: coupeFichier(walPath(srv.walGen), finLue)
+      srv.wal = open(walPath(srv.walGen), fmAppend); srv.walSize = finLue
     if fresh or srv.walGen == 0: checkpoint()
     else: (srv.wal = open(walPath(srv.walGen), fmAppend); srv.walSize = getFileSize(srv.wal))
     if old: moveFile(oldWal(), oldWal() & ".importe")

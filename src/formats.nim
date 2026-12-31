@@ -237,7 +237,7 @@ proc tronque(l: LecteurFmt, k: int) = raise err(4832, "Bulk load: An unexpected 
 proc decoder(l: LecteurFmt, c: ChampFmt, k: int, b: string, r: var Champ) =
   ## octets d'un champ -> valeur native ou texte
   case c.genre
-  of 'c': r.s = (if c.code == 1252 or c.code in [0, 65001] and validateUtf8(b) >= 0: de1252(b) else: b)
+  of 'c': r.s = (if connue(c.code): deCp(b, c.code) elif c.code in [0, 65001] and validateUtf8(b) >= 0: de1252(b) else: b)
   of 'w':
     if b.len mod 2 != 0: raise err(4864, "impair")
     r.s = from16(b)

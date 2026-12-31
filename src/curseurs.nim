@@ -40,7 +40,11 @@ proc cadreParams(s: Sess, defs: string, vals: seq[Arg]): Frame =
     let t = (if p.typName.len > 0: s.userType(p.typName) else: p.typ)
     if k < 0 and p.def == nil: raise err(8178, "The parameterized query expects the parameter '" & p.name & "', which was not supplied.")
     result.vars[p.name] = VarBox(t: t, v: (if k >= 0: convertTo(vals[k].v, vals[k].t, t) else: s.evalK(p.def)))
-proc avecStat(cols: seq[RCol]): seq[RCol] = cols & @[RCol(name: "ROWSTAT", typ: ty(tInt), hidden: true)]
+proc avecStat(cols: seq[RCol]): seq[RCol] =
+  ## une ligne supprimée revient avec des NULL partout : aucune colonne n'est annoncée non nulle
+  result = cols
+  for x in result.mitems: x.nullable = true
+  result = result & @[RCol(name: "ROWSTAT", typ: ty(tInt), hidden: true)]
 proc nomTable(s: Sess, t: Tbl): string =
   (if t.isTemp: "" else: "[" & s.baseDe(t).name.replace("]", "]]") & "].[" & t.schema.replace("]", "]]") & "].") & "[" & t.name.replace("]", "]]") & "]"
 proc ligneApi(s: Sess, a: ApiCur, i: int): Row =

@@ -124,7 +124,7 @@ manche('versions de lignes', RC); manche('verrous', NON); manche('versions, cach
 for i in range(2): manche(f'arrêt brutal {i + 1}', RC if i % 2 else NON, ('--memoire_max_mo=8',), True)
 # ---- qui attend qui ?
 brutal_ici = False; w.terminate(); w.wait(); lance('--memoire_max_mo=300'); c = cx()
-q(c, 'create table Loin(id int primary key, g int, v varchar(20)); insert Loin select value, value % 5000, value from generate_series(1, 200000); create table Cible(id int identity primary key, a int); checkpoint')
+q(c, 'create table Loin(id int primary key, g int, v varchar(20)); insert Loin select value, value % 1000, value from generate_series(1, 200000); create table Cible(id int identity primary key, a int); checkpoint')
 LENT = "Loin a join Loin b on a.g = b.g where cast(a.v as int) + cast(b.v as int) < {} option (maxdop 1)"
 def pendant(long, court, n=15):
     k = cx(); r = []; f = threading.Thread(target=lambda: r.append(q(k, long))); t0 = time.time(); f.start(); time.sleep(.25); m = 0; c = cx()

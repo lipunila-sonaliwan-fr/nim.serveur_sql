@@ -2,10 +2,10 @@
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 ## Moteur d'exécution T-SQL : sessions, expressions, requêtes, instructions.
 import licence, sources
-import std/[cpuinfo, sequtils, tables, sets, strutils, math, hashes, algorithm, unicode, random, sysrand, json, monotimes, times, os, locks, base64]
+import std/[bitops, cpuinfo, sequtils, tables, sets, strutils, math, hashes, algorithm, unicode, random, sysrand, json, monotimes, times, os, locks, base64]
 from std/bitops import countSetBits
 from std/math import nextPowerOfTwo
-import fils, valeurs, fonctions, analyse, base, hachage, chiffre, xquery, schemas, textes, geo, inverse, lignes, parquet, clienttds, tls, tdstypes
+import arret, fuseaux, fils, valeurs, fonctions, analyse, base, hachage, chiffre, xquery, schemas, textes, geo, inverse, lignes, parquet, clienttds, tls, tdstypes, bak, binxml
 from std/net import getFd
 export lignes
 
@@ -68,8 +68,10 @@ type
     cols*: seq[RCol]
     parent*: Scope
     level*: int
+    sures*: HashSet[string]       ## parmi les suivantes, celles qui ne sont jamais nulles
     slots*: Table[string, tuple[i: int, t: SqlType]]   ## expressions déjà calculées (agrégats, fenêtres, clés)
     grouped*: bool
+    partiel*: bool                ## GROUPING SETS, ROLLUP, CUBE : une clé manque à certains groupes, elle peut donc être nulle
     base*: Scope
     ctes*: Table[string, CteDef]
     ups*: Scope               ## portée de résolution des CTE
@@ -162,6 +164,8 @@ type
     unTemps*: bool              ## option 'one phase commit'
     metas*: Table[string, tuple[quand: MonoTime, cols: seq[RCol]]]
   Sess* = ref object
+    muet*: bool                    ## session interne d'une restauration : rien dans le journal
+    marque*: string                ## BEGIN TRANSACTION … WITH MARK : son nom, gardé dans le journal
     liens*: Table[string, Lien]
     lusLies*: Table[string, Rel]   ## résultats d'OPENQUERY pendant l'instruction
     id*: int
@@ -180,6 +184,11 @@ type
     basId*, verDroits*, tacite*: int
     ctxs*: Table[int, tuple[ok: bool, uid: int, roles: HashSet[int]]]
     attenteUs*: int64           ## temps passé à attendre des verrous depuis l'ouverture
+    evts*: string                         ## transactions ouvertes (B), validées (C), annulées (R) depuis la dernière réponse : le pilote doit l'apprendre
+    guillemets*: bool                     ## SET QUOTED_IDENTIFIER OFF
+    langue0*: string                      ## langue demandée à la connexion
+    origines*: bool                       ## SET NO_BROWSETABLE ON : dire au client de quelle table vient chaque colonne (SqlDataAdapter)
+    graine*: tuple[a, b: int64]           ## état de RAND pour la session
     ctxSess*: Table[string, tuple[v: Value, fige: bool]]      ## sp_set_session_context
     masques*: bool              ## la session a déjà rencontré une colonne masquée
     toutPuissant*: bool         ## sysadmin
@@ -198,6 +207,7 @@ type
     enModule*, toutX*: bool     ## suit le corps d'un déclencheur ; toute lecture demande la table pour soi
     seqs*: seq[tuple[d: Db, o: Obj]]      ## séquences avancées, à écrire avec la validation
     suites*: seq[tuple[t: Tbl, ev: string, ins, del: Rows, cols: seq[string]]]      ## lignes touchées par cascade : leurs déclencheurs partiront à la fin
+    sonde*: bool                                   ## statsOn ne sert qu'à l'historique des plans : l'arbre peut compter plusieurs passages
     tranche*: tuple[a, b: int, vue: bool]           ## le prochain parcours complet se limite à ces lignes ; vue : il en a tenu compte
     reperes*: tuple[t: Tbl, p: int]       ## lignes repérées d'avance : celles que d'autres ont changées depuis sont dans t.journal, à partir de p
     apiEnCours*: bool           ## appel d'une procédure de curseur : ce qu'elle lit n'est pas connu d'avance
@@ -237,11 +247,14 @@ type
     lang*: string
     derniereId*: Value          ## @@IDENTITY : dernière identité de la session, toutes portées confondues
     idInsert*: Tbl
+    optVue*: tuple[t: Tbl, al: string, e: Expr]      ## vue WITH CHECK OPTION à travers laquelle on écrit : sa table, son alias, sa condition
     ioLog*: OrderedTable[string, tuple[scans, reads, phys: int]]
     login*: int64
     lastSql*: string
     status*: string
     reset*: bool
+    rendu*: tuple[v: Value, t: SqlType]    ## valeur rendue par EXEC fonction
+    devine: TableRef[string, SqlType]       ## types déduits des paramètres non déclarés (sp_describe_undeclared_parameters)
     prepared*: Table[int, tuple[params, sql: string]]
     nextPrep*, nextApi*: int
     apis*: Table[int, ApiCur]
@@ -294,6 +307,9 @@ method row*(k: Sink, r: Row) {.base.} = discard
 method done*(k: Sink, count: int, cmd: int) {.base.} = discard
 method info*(k: Sink, num, state, sev: int, msg: string, line: int, prc: string) {.base.} = discard
 method flushOut*(k: Sink) {.base.} = discard
+method direct*(k: Sink): bool {.base.} = false          ## ce puits envoie-t-il les lignes au client à mesure ?
+method enAttente*(k: Sink): int {.base.} = 0            ## octets prêts et pas encore envoyés
+method pousser*(k: Sink, tout: bool) {.base.} = discard             ## les envoie ; ne demande pas à tenir le moteur
 method env*(k: Sink, what: int, a, b: string) {.base.} = discard
 
 proc execSelect*(s: Sess, q: Select, parent: Scope, c: Ctx, top = false, enCols = false): Rel
@@ -332,6 +348,8 @@ proc dbgTrace(s: Sess, st: Stmt, depth: int, read0: int, t0: MonoTime, w0: int64
 proc debugProc(s: Sess, nm: string, a: proc(i: int, n: string): string): int
 proc sysProc(s: Sess, nm: string, args: seq[tuple[name: string, v: Value, t: SqlType, box: VarBox]]): int
 proc describe(s: Sess, q: Select, sc: Scope): seq[RCol]
+proc deviner(s: Sess, e: Expr, sc: Scope)
+proc decrire(s: Sess, tsql, declares: string, fonction: bool): Rel
 proc userType(s: Sess, p: seq[string]): SqlType
 proc partNo*(o: Obj, v: Value): int
 proc sysTypeId*(t: Tid): int
@@ -420,6 +438,9 @@ iterator tempsOf*(s: Sess): Tbl =
     for t in f.temps.values: yield t
     f = f.parent
 proc estDistant(nm: seq[string]): bool = nm.len == 4 and nm[0] != "" and not ciEq(nm[0], srv.cfg.serverName)
+proc exigeOuverte*(d: Db) =
+  ## une base en cours de restauration n'est ouverte à personne
+  if d.restaure != "": raise err(927, "Database '" & d.name & "' cannot be opened. It is " & (if d.restaure == "!": "marked SUSPECT by an interrupted restore." else: "in the middle of a restore."), 14, 2)
 proc resolveBrut*(s: Sess, nm: seq[string]): tuple[db: Db, schema, name: string] =
   if nm.estDistant:
     if okey("$srv", nm[0]) notin srv.dbs["master"].objs: raise err(7202, "Could not find server '" & nm[0] & "' in sys.servers. Verify that the correct server name was specified. If necessary, execute the stored procedure sp_addlinkedserver to add the server to sys.servers.")
@@ -431,6 +452,7 @@ proc resolveBrut*(s: Sess, nm: seq[string]): tuple[db: Db, schema, name: string]
   if nm.len >= 3 and nm[^3] != "":
     result.db = findDb(nm[^3])
     if result.db == nil: raise err(911, "Database '" & nm[^3] & "' does not exist. Make sure that the name is entered correctly.")
+    result.db.exigeOuverte
 proc chercher(s: Sess, r: tuple[db: Db, schema, name: string]): Obj =
   if r.schema != "": return r.db.objs.getOrDefault(okey(r.schema, r.name))
   if s.frame != nil and s.frame.obj != nil:
@@ -441,6 +463,7 @@ proc chercher(s: Sess, r: tuple[db: Db, schema, name: string]): Obj =
     let o = r.db.objs.getOrDefault(okey(sd, r.name))
     if o != nil: return o
   r.db.objs.getOrDefault(okey("dbo", r.name))
+proc nomTemp*(s: Sess, nm: string): string = (if nm.startsWith("##"): nm else: nm & "___" & toHex(s.id, 8))      ## procédure #temporaire : un nom par session
 proc findObjBrut*(s: Sess, nm: seq[string]): Obj = (if nm.estDistant: nil else: s.chercher(s.resolveBrut(nm)))     ## le synonyme lui-même, non ce qu'il désigne
 proc resolve*(s: Sess, nm: seq[string]): tuple[db: Db, schema, name: string] =
   ## base, schéma et nom ; un synonyme est remplacé par l'objet qu'il désigne
@@ -455,6 +478,7 @@ proc resolve*(s: Sess, nm: seq[string]): tuple[db: Db, schema, name: string] =
   if c.len >= 3 and c[^3] != "":
     result.db = findDb(c[^3])
     if result.db == nil: raise err(5313, "Synonym '" & o.schema & "." & o.name & "' refers to an invalid object.")
+    result.db.exigeOuverte
   if lc(result.schema) in ["sys", "information_schema"]: return
   let v = s.chercher(result)
   if v == nil: raise err(5313, "Synonym '" & o.schema & "." & o.name & "' refers to an invalid object.")
@@ -515,6 +539,9 @@ proc montrerPlan(s: Sess, l: seq[Stmt])
 include instructions
 include plans
 include agent
+include importbak
+include catalogue
 include systeme
+include pilotes
 include conseils
 include debogueur

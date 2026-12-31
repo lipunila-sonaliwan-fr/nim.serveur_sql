@@ -60,6 +60,7 @@ proc sendMsg(c: Client, typ: int, b: string) =
   c.r.more = proc(): bool = cc.packet
 proc sendAttention*(net: Canal) =
   ## annulation ; peut être appelée d'un autre fil d'exécution
+  net.annulation = true
   try: net.envoyer("\x06\x01\x00\x08\x00\x00\x01\x00") except CatchableError: discard
 
 proc numeric(t: SqlType): bool = t.id in Nums and t.id != tBit
@@ -98,7 +99,7 @@ proc readTokens(c: Client) =
           let nul = (r.n(2) and 1) != 0
           let q = typeAt()
           cols.add q
-          bs.add (r.bv8, q.t, nul)
+          (var tq = q.t; (if tq.id in Strs: tq.prec = 0); bs.add (r.bv8, tq, nul))
           ks.add Kol(name: bs[^1].nom, typ: q.t.typeName, num: q.t.numeric)
         if c.brut != nil: c.brut(bs, @[]) else: c.sink(Ev(k: evMeta, cols: ks))
     of 0xD1:
@@ -129,7 +130,9 @@ proc readTokens(c: Client) =
       for j in countdown(7, 0): x = (x shl 8) or n[j].ord
       if (st and 0x20) != 0: att = true
       if (st and 0x10) != 0: c.sink(Ev(k: evDone, n: x))
-      if (st and 1) == 0 and t == 0xFD and c.last and r.i >= r.b.len: break
+      if (st and 1) == 0 and t == 0xFD and c.last and r.i >= r.b.len:
+        # annulation demandée : la réponse interrompue est finie, l'accusé de réception vient dans un second message
+        if c.net.annulation and not att: c.last = false else: break
     of 0xAA, 0xAB:
       flush()
       let l = r.n(2)
@@ -163,6 +166,7 @@ proc readTokens(c: Client) =
       discard r.rdVal(q.t, q.fixed)
     else: raise newException(IOError, "élément TDS inconnu 0x" & toHex(t, 2))
   flush()
+  if att: c.net.annulation = false
   if att: c.sink(Ev(k: evInfo, num: -2, msg: "Requête annulée."))
 proc exec*(c: Client, sql: string, cb: proc(e: sink Ev) {.closure.}) =
   c.sink = cb

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 ## Analyse lexicale et syntaxique du T-SQL.
-import std/[sequtils, strutils, sets]
+import std/[tables, sequtils, strutils, sets]
 import valeurs
 
 type
@@ -90,7 +90,7 @@ type
     name*: string
     typ*: SqlType
     typName*: seq[string]
-    nullable*, nullSet*, identity*, computed*, persisted*, rowGuid*: bool
+    nullable*, nullSet*, identity*, computed*, persisted*, rowGuid*, sparse*, jeu*: bool
     seed*, incr*: int64
     def*: Expr
     defName*: string
@@ -172,6 +172,7 @@ type
     t*: seq[Tok]
     i*: int
     src*: ref string
+    zone: bool               ## on lit la zone d'un « at time zone »
     xns*: seq[string]        ## WITH XMLNAMESPACES en vigueur : préfixe, espace, préfixe, espace…
 
 const Reserved = toHashSet(["REVERT", "USING", "BACKUP", "RESTORE", "ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "BEGIN", "BETWEEN", "BREAK", "BY", "CASE", "CHECK", "CLOSE",
@@ -184,7 +185,9 @@ const StmtStart = toHashSet(["REVERT", "SELECT", "INSERT", "UPDATE", "DELETE", "
   "BEGIN", "END", "THROW", "RAISERROR", "PRINT", "EXEC", "EXECUTE", "COMMIT", "ROLLBACK", "SAVE", "WAITFOR", "USE", "CREATE", "ALTER", "DROP", "OPEN",
   "FETCH", "CLOSE", "DEALLOCATE", "GRANT", "DENY", "REVOKE", "ELSE", "GOTO", "BACKUP", "RESTORE"])
 
+var guillemetsTexte* {.threadvar.}: bool          ## SET QUOTED_IDENTIFIER OFF : "abc" est un texte, pas un nom
 proc tokenize*(src: string): seq[Tok] =
+  var textuels = guillemetsTexte
   var i = 0
   var line = 1
   let n = src.len
@@ -222,7 +225,7 @@ proc tokenize*(src: string): seq[Tok] =
     if c == '\'': t.k = tkStr; quoted('\'')
     elif c in {'N', 'n'} and at(i+1) == '\'': inc i; t.k = tkStr; t.n = true; quoted('\'')
     elif c == '[': t.k = tkQid; quoted(']')
-    elif c == '"': t.k = tkQid; quoted('"')
+    elif c == '"': t.k = (if textuels: tkStr else: tkQid); quoted('"')
     elif c == '0' and at(i+1) in {'x', 'X'}:
       i += 2
       while at(i) in HexDigits: inc i
@@ -246,12 +249,14 @@ proc tokenize*(src: string): seq[Tok] =
       t.s = src[st ..< i]
       t.k = if c == '@' : tkVar else: tkId
       t.u = t.s.toUpperAscii
+      # l'option change la lecture de ce qui la suit dans le même lot
+      if t.u in ["ON", "OFF"] and result.len >= 2 and result[^1].u == "QUOTED_IDENTIFIER" and result[^2].u in ["SET", ","]: textuels = t.u == "OFF"
     else:
       var l = 1
       for o in ["<>", "!=", "<=", ">=", "!<", "!>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "::"]:
         if src.continuesWith(o, i): l = 2
       for o in ["<<", ">>", "||"]: (if src.continuesWith(o, i): l = (if at(i + 2) == '=': 3 else: 2))
-      if c notin {'(', ')', ',', ';', '.', '+', '-', '*', '/', '%', '=', '<', '>', '!', '&', '|', '^', '~', ':'}:
+      if c notin {'{', '}', '(', ')', ',', ';', '.', '+', '-', '*', '/', '%', '=', '<', '>', '!', '&', '|', '^', '~', ':'}:
         raise err(102, "Incorrect syntax near '" & $c & "'.", 15)
       i += l
       t.k = tkOp; t.s = src[st ..< i]; t.u = t.s
@@ -289,6 +294,31 @@ proc qname*(p: var Parser): seq[string] =
   while p.isK("."):
     inc p.i
     result.add (if p.isK("."): "" else: p.anyIdent)
+proc nomDe*(x: string): seq[string] =
+  ## nom donné dans une chaîne (OBJECT_ID, sp_rename…) : seuls le point, les crochets et les guillemets comptent, une apostrophe est une lettre
+  var i = 0
+  let x = x.strip
+  while true:
+    var m = ""
+    while i < x.len and x[i] == ' ': inc i
+    if i < x.len and x[i] in {'[', '"'}:
+      let q = (if x[i] == '[': ']' else: '"')
+      inc i
+      while true:
+        if i >= x.len: raise err(105, "Unclosed quotation mark after the character string '" & m & "'.", 15)
+        if x[i] == q:
+          if i + 1 < x.len and x[i + 1] == q: (m.add q; i += 2; continue)
+          inc i; break
+        m.add x[i]; inc i
+      while i < x.len and x[i] == ' ': inc i
+      if i < x.len and x[i] != '.': raise err(102, "Incorrect syntax near '" & x[i .. ^1] & "'.", 15)
+    else:
+      while i < x.len and x[i] != '.': (m.add x[i]; inc i)
+      m = m.strip(leading = false)
+    result.add m
+    if i >= x.len: break
+    inc i
+  if result[^1] == "": raise err(102, "Incorrect syntax near '" & x & "'.", 15)
 proc isAliasTok(p: Parser): bool =
   let t = p.tk
   t.k == tkQid or (t.k == tkId and t.u notin Reserved and not p.isK(":", 1))           # « nom : » est une étiquette de GOTO
@@ -302,8 +332,8 @@ proc intTok(p: var Parser): int =
   let neg = p.acc("-")
   if not neg: discard p.acc("+")
   if p.tk.k != tkNum: p.fail
-  result = parseInt(p.tk.s.split('.')[0])
-  if neg: result = -result
+  let t = (if neg: "-" else: "") & p.tk.s.split('.')[0]
+  try: result = parseInt(t) except ValueError: raise err(1007, "The number '" & t & "' is out of the range for numeric representation (maximum precision 38).", 15)
   inc p.i
 
 proc typeOf*(p: var Parser, tn: var seq[string], dl = 1): SqlType =
@@ -354,7 +384,7 @@ proc typeOf*(p: var Parser, tn: var seq[string], dl = 1): SqlType =
   of "bigint": ty(tBig)
   of "real": ty(tReal)
   of "float": (if a.len > 0 and a[0] <= 24: ty(tReal) else: ty(tFloat))
-  of "decimal", "numeric", "dec": ty(tDec, 0, l(18), (if a.len > 1: a[1] else: 0))
+  of "decimal", "numeric", "dec": ty(tDec, ord(b == "numeric"), l(18), (if a.len > 1: a[1] else: 0))
   of "money": ty(tMoney)
   of "smallmoney": ty(tSmallMoney)
   of "char": ty(tChar, l(dl))
@@ -396,9 +426,9 @@ proc numLit(s: string): tuple[v: Value, t: SqlType] =
       let x = parseBiggestInt(s)
       if x <= 2147483647: return (iv(x), ty(tInt))
     let d = parseDec(s)
-    return (dv(d), ty(tDec, 0, max(1, d.digits.len), 0))
+    return (dv(d), ty(tDec, 1, max(1, d.digits.len), 0))
   let d = parseDec(s)
-  (dv(d), ty(tDec, 0, max(1, decPrec(d)), d.scale))
+  (dv(d), ty(tDec, 1, max(1, decPrec(d)), d.scale))
 
 proc overClause(p: var Parser): Over =
   p.need("(")
@@ -428,7 +458,7 @@ proc funcCall(p: var Parser, st: int, nm: seq[string]): Expr =
   result.s = nm[^1].toUpperAscii
   p.need("(")
   if nm.len == 1 and result.s in ["CAST", "TRY_CAST"]:
-    result.k = ekCast; result.op = result.s
+    result.k = ekCast; result.op = result.s; result.parts = @[]
     result.a.add p.expr
     p.need("AS"); result.typ = p.typeOf(result.parts, 30)
     p.need(")"); return p.done(result)
@@ -476,7 +506,7 @@ proc funcCall(p: var Parser, st: int, nm: seq[string]): Expr =
     p.need(","); result.a.add p.expr
     if p.acc(","): result.a.add p.expr
     p.need(")"); return p.done(result)
-  if p.acc("DISTINCT"): result.dist = true
+  if p.acc("DISTINCT") or nm.len == 1 and result.s == "APPROX_COUNT_DISTINCT": result.dist = true
   else: discard p.acc("ALL")
   if nm.len == 1 and result.s in DateParts:
     result.op = p.anyIdent.toLowerAscii
@@ -547,6 +577,93 @@ proc finMethode(p: Parser, m: Expr) =
     if f < 0: break
     m.a.add Expr(k: ekCol, parts: t[d + 1 ..< f].multiReplace(("[", ""), ("]", "")).split('.'), pos: m.pos, src: p.src)
     i = f
+proc primary(p: var Parser): Expr
+proc odbc(p: var Parser, st: int): Expr =
+  ## échappements ODBC, que SQL Server comprend lui-même : {d '…'} {t '…'} {ts '…'} {guid '…'} {fn …}
+  p.need("{")
+  let q = p.tk.u
+  if q in ["D", "T", "TS", "GUID"] and p.t[p.i + 1].k == tkStr:
+    inc p.i
+    let v = p.primary
+    if q == "GUID": result = Expr(k: ekCast, op: "CAST", a: @[v], typ: ty(tGuid), pos: v.pos, src: p.src)
+    else:
+      if q == "T": v.val = sv(dtStyle(nowTicks(), tDate, 0, 23, 0) & " " & v.val.s[])
+      result = Expr(k: ekCast, op: "CAST", a: @[v], typ: ty(tDateTime), pos: v.pos, src: p.src)
+    p.need("}")
+    return p.done(result)
+  p.need("FN")
+  let nm = p.anyIdent
+  let u = nm.toUpperAscii
+  var a: seq[Expr]
+  var mot = ""
+  if p.acc("("):
+    while not p.isK(")"):
+      if u in ["TIMESTAMPADD", "TIMESTAMPDIFF"] and a.len == 0 and mot == "": mot = p.anyIdent.toUpperAscii
+      elif u == "EXTRACT" and mot == "": (mot = p.anyIdent.toUpperAscii; p.need("FROM"); a.add p.expr)
+      elif u == "CONVERT" and a.len == 1: mot = p.anyIdent.toUpperAscii
+      else: a.add p.expr
+      if not p.acc(","): break
+    p.need(")")
+  p.need("}")
+  let sr = p.src
+  proc lit(v: Value, t: SqlType): Expr = Expr(k: ekLit, val: v, typ: t, src: sr)
+  proc f(n: string, l: varargs[Expr]): Expr = Expr(k: ekFunc, s: n, parts: @[n], a: @l, src: sr)
+  proc partie(n: string, e: Expr): Expr = Expr(k: ekFunc, s: "DATEPART", parts: @["DATEPART"], op: n.toLowerAscii, a: @[e], src: sr)
+  result = case u
+    of "UCASE": f("UPPER", a)
+    of "LCASE": f("LOWER", a)
+    of "LENGTH": f("LEN", a)
+    of "OCTET_LENGTH": f("DATALENGTH", a)
+    of "BIT_LENGTH": Expr(k: ekBin, op: "*", a: @[f("DATALENGTH", a), lit(iv(8), ty(tInt))], src: sr)
+    of "CHARACTER_LENGTH", "CHAR_LENGTH": f("LEN", a)
+    of "INSERT": f("STUFF", a)
+    of "REPEAT": f("REPLICATE", a)
+    of "LOCATE": f("CHARINDEX", a)
+    of "POSITION": f("CHARINDEX", a)
+    of "IFNULL": f("ISNULL", a)
+    of "MOD": Expr(k: ekBin, op: "%", a: a, src: sr)
+    of "TRUNCATE": f("ROUND", a & @[lit(iv(1), ty(tInt))])
+    of "ATAN2": f("ATN2", a)
+    of "NOW": f("GETDATE")
+    of "CURRENT_TIMESTAMP": f("GETDATE")
+    of "CURDATE", "CURRENT_DATE": f("CONVERT_ODBC_DATE")
+    of "CURTIME", "CURRENT_TIME": f("CONVERT_ODBC_TIME")
+    of "DATABASE": f("DB_NAME")
+    of "USER": f("USER_NAME")
+    of "DAYOFMONTH": partie("day", a[0])
+    of "DAYOFYEAR": partie("dayofyear", a[0])
+    of "DAYOFWEEK": partie("weekday", a[0])
+    of "WEEK": partie("week", a[0])
+    of "QUARTER": partie("quarter", a[0])
+    of "HOUR": partie("hour", a[0])
+    of "MINUTE": partie("minute", a[0])
+    of "SECOND": partie("second", a[0])
+    of "EXTRACT": partie(mot, a[0])
+    of "DAYNAME": Expr(k: ekFunc, s: "DATENAME", parts: @["DATENAME"], op: "weekday", a: a, src: sr)
+    of "MONTHNAME": Expr(k: ekFunc, s: "DATENAME", parts: @["DATENAME"], op: "month", a: a, src: sr)
+    of "TIMESTAMPADD", "TIMESTAMPDIFF": Expr(k: ekFunc, s: (if u == "TIMESTAMPADD": "DATEADD" else: "DATEDIFF"), parts: @[u], op: mot.replace("SQL_TSI_", "").replace("FRAC_SECOND", "NANOSECOND").toLowerAscii, a: a, src: sr)
+    of "CONVERT": (block:
+      let t = (case mot
+        of "SQL_INTEGER": ty(tInt)
+        of "SQL_BIGINT": ty(tBig)
+        of "SQL_SMALLINT": ty(tSmall)
+        of "SQL_TINYINT": ty(tTiny)
+        of "SQL_BIT": ty(tBit)
+        of "SQL_DOUBLE", "SQL_FLOAT": ty(tFloat)
+        of "SQL_REAL": ty(tReal)
+        of "SQL_DECIMAL", "SQL_NUMERIC": ty(tDec, 0, 18, 0)
+        of "SQL_CHAR", "SQL_VARCHAR": ty(tVarchar, 30)
+        of "SQL_LONGVARCHAR": ty(tVarchar, -1)
+        of "SQL_WCHAR", "SQL_WVARCHAR": ty(tNVarchar, 30)
+        of "SQL_WLONGVARCHAR": ty(tNVarchar, -1)
+        of "SQL_BINARY", "SQL_VARBINARY": ty(tVarbinary, 30)
+        of "SQL_GUID": ty(tGuid)
+        of "SQL_DATE", "SQL_TYPE_DATE", "SQL_TIMESTAMP", "SQL_TYPE_TIMESTAMP", "SQL_TIME", "SQL_TYPE_TIME": ty(tDateTime)
+        else: raise err(102, "Incorrect syntax near '" & mot & "'.", 15))
+      Expr(k: ekCast, op: "CAST", a: a, typ: t, src: sr))
+    else: f(u, a)
+  result.pos = p.t[st].pos; result.src = p.src
+  result = p.done(result)
 proc primary(p: var Parser): Expr =
   gardePile()
   let st = p.i
@@ -580,10 +697,13 @@ proc primary(p: var Parser): Expr =
         # ((select ...) union ...) : non géré dans une expression
       p.need(")")
     of "*": inc p.i; result = p.mkE(ekStar, st)
+    of "{": result = p.odbc(st)
     of "-", "+", "~":
       inc p.i
       let x = p.primary
       if t.s == "+": result = x
+      elif t.s == "-" and x.k == ekLit and x.val.kind == vDec and x.typ.id == tDec and x.typ.scale == 0 and $x.val.d == "2147483648":
+        result = p.mkE(ekLit, st); result.typ = ty(tInt); result.val = iv(-2147483648)          # le plus petit int
       elif t.s == "-" and x.k == ekLit and x.val.kind in {vInt, vFloat, vDec}:
         result = p.mkE(ekLit, st); result.typ = x.typ
         result.val = case x.val.kind
@@ -695,9 +815,13 @@ proc primary(p: var Parser): Expr =
     elif p.isK("COLLATE"):
       inc p.i
       result = Expr(k: ekFunc, s: "COLLATE", parts: @["COLLATE"], a: @[result, Expr(k: ekLit, val: sv(p.anyIdent), typ: ty(tNVarchar, 128), pos: p.tk.pos, src: p.src)], pos: result.pos, src: p.src)
-    elif p.isK("AT") and p.isK("TIME", 1):
+    elif p.isK("AT") and p.isK("TIME", 1) and not p.zone:
+      # x at time zone a at time zone b : de gauche à droite, donc la zone lue ici s'arrête au « at » suivant
       p.i += 3
+      let av = p.zone
+      p.zone = true
       let z = p.primary
+      p.zone = av
       result = Expr(k: ekFunc, s: "AT_TIME_ZONE", parts: @["AT_TIME_ZONE"], a: @[result, z], pos: result.pos, src: p.src)
     else: break
   result = p.done(result)
@@ -773,9 +897,12 @@ proc andE(p: var Parser): Expr =
   var n = 0
   while p.acc("AND"): (inc n; (if n > TermesMax: tropProfond()); let r = p.pred; result = Expr(k: ekAnd, a: @[result, r], pos: result.pos, fin: r.fin, src: p.src))
 proc expr*(p: var Parser): Expr =
+  let zone = p.zone
+  p.zone = false
   result = p.andE
   var n = 0
   while p.acc("OR"): (inc n; (if n > TermesMax: tropProfond()); let r = p.andE; result = Expr(k: ekOr, a: @[result, r], pos: result.pos, fin: r.fin, src: p.src))
+  p.zone = zone
 
 proc orderList(p: var Parser): seq[OrdItem] =
   while true:
@@ -963,6 +1090,11 @@ proc tablePrimary(p: var Parser): Src =
   if result.alias == "": p.aliasOf(result)
   if result.alias == "": result.alias = nm[^1]
 proc source(p: var Parser): Src =
+  if p.isK("{") and p.isK("OJ", 1):          # jointure externe au format ODBC
+    p.i += 2
+    result = p.source
+    p.need("}")
+    return
   result = p.tablePrimary
   while true:
     if p.isK("PIVOT") or p.isK("UNPIVOT"):
@@ -1184,6 +1316,7 @@ proc select*(p: var Parser): Select =
     while p.acc(","):
       let o = p.anyIdent.toUpperAscii
       result.forOpts.incl o
+      if o == "ELEMENTS" and (p.isK("XSINIL") or p.isK("ABSENT")): result.forOpts.incl p.anyIdent.toUpperAscii
       if p.acc("("):
         if p.tk.k == tkStr: (if o == "ROOT": result.forRoot = p.tk.s); inc p.i
         p.need(")")
@@ -1297,7 +1430,13 @@ proc colDef(p: var Parser): ColDef =
       result.collate = p.anyIdent
       if result.typ.id in Strs and result.collate.toUpperAscii notin ["DATABASE_DEFAULT", "CATALOG_DEFAULT"]: result.typ = result.typ.avecColl(result.collate)
     elif p.acc("ROWGUIDCOL"): result.rowGuid = true
-    elif p.acc("SPARSE"): discard
+    elif p.acc("SPARSE"): result.sparse = true
+    elif p.isK("COLUMN_SET"):
+      # vue XML de toutes les colonnes SPARSE de la table : calculée, et pourtant modifiable
+      p.i += 2; p.need("ALL_SPARSE_COLUMNS")
+      if result.typ.id != tXml: raise err(1731, "Cannot create the sparse column '" & result.name & "' : a column set must be of type xml.")
+      result.jeu = true; result.computed = true
+      (var q = initParser("cast(null as xml)"); result.def = q.expr)
     elif p.acc("HIDDEN"): discard
     elif p.isK("GENERATED"):
       p.i += 4   # generated always as row
@@ -1549,7 +1688,7 @@ proc createStmt(p: var Parser, s: Stmt, alter: bool) =
     if p.isK("("): (for c in p.keyCols: s.cols.add c.n)
     s.opts = p.moduleOpts
     p.need("AS"); s.sel = p.select
-    if p.isK("WITH") and p.isK("CHECK", 1): p.i += 3
+    if p.isK("WITH") and p.isK("CHECK", 1): (p.i += 3; s.s2 = "CHECK")
   of "PROC", "PROCEDURE":
     inc p.i; s.k = sCreateProc; s.name = p.qname
     let par = p.acc("(")
@@ -1614,7 +1753,17 @@ proc createStmt(p: var Parser, s: Stmt, alter: bool) =
   of "SCHEMA": inc p.i; s.k = sCreateSchema; s.name = p.qname; (if p.acc("AUTHORIZATION"): s.s2 = p.anyIdent)
   of "DATABASE":
     inc p.i
-    if alter: s.k = sAlterDb; s.name = (if p.acc("CURRENT"): @[""] else: @[p.anyIdent]); s.s = p.skipStmt
+    if alter and p.isK("SCOPED") and p.isK("CONFIGURATION", 1):
+      # ALTER DATABASE SCOPED CONFIGURATION [FOR SECONDARY] SET option = valeur
+      p.i += 2; s.k = sAlterDb; s.name = @[""]; s.s = "SCOPED CONFIGURATION"
+      if p.acc("FOR"): (p.need("SECONDARY"); s.s.add " SECONDARY")
+      if p.acc("CLEAR"): s.s.add " " & p.anyIdent
+      else:
+        p.need("SET"); s.s.add " " & p.anyIdent.toUpperAscii
+        discard p.acc("=")
+        discard p.acc("-")
+        s.s.add " " & p.tk.s; inc p.i
+    elif alter: s.k = sAlterDb; s.name = (if p.acc("CURRENT"): @[""] else: @[p.anyIdent]); s.s = p.skipStmt
     else:
       s.k = sCreateDb; s.name = p.qname
       if p.acc("COLLATE"): s.s2 = p.anyIdent
@@ -1629,7 +1778,7 @@ proc createStmt(p: var Parser, s: Stmt, alter: bool) =
     if p.acc("FROM"):
       var tn: seq[string]
       s.ret = p.typeOf(tn)
-      if p.acc("NOT"): p.need("NULL") else: discard p.acc("NULL")
+      if p.acc("NOT"): (p.need("NULL"); s.flag = true) else: discard p.acc("NULL")
     else: p.need("AS"); p.need("TABLE"); s.retTable = true; p.tableBody(s); (if p.isK("WITH"): (inc p.i; s.opts.add p.withOpts))
   of "SEQUENCE":
     inc p.i; s.k = sCreateSeq; s.name = p.qname; s.ret = ty(tBig)
@@ -1820,6 +1969,18 @@ proc stmt*(p: var Parser): Stmt =
   template fin() = s.fin = p.t[max(st, p.i-1)].fin
   if t.k == tkOp and t.s == "(" :
     s.k = sSelect; s.sel = p.select; fin(); return
+  if p.isK("{"):
+    # {call p(…)} et {? = call p(…)} : appel de procédure au format ODBC
+    inc p.i
+    p.need("CALL")
+    s.k = sExec; s.name = p.qname
+    if p.acc("("):
+      while not p.isK(")"):
+        s.args.add ("", p.expr, false)
+        if p.acc("OUTPUT") or p.acc("OUT"): s.args[^1].output = true
+        if not p.acc(","): break
+      p.need(")")
+    p.need("}"); fin(); return
   if t.k == tkQid or (t.k == tkId and st == 0 and t.u notin StmtStart and t.u notin Reserved and t.u notin ["ENABLE", "DISABLE", "CHECKPOINT", "KILL", "DBCC", "BACKUP", "RESTORE", "RECONFIGURE", "BULK", "SHUTDOWN"] and not p.isK(":", 1)):
     # appel de procédure sans EXEC en tête de lot
     s.k = sExec; s.name = p.qname; p.execArgs(s); fin(); return
@@ -1971,7 +2132,7 @@ proc stmt*(p: var Parser): Stmt =
     if p.isK("TRAN") or p.isK("TRANSACTION"):
       inc p.i; s.k = sBegin
       if p.tk.k == tkVar or p.isAliasTok: s.s = p.anyIdent
-      if p.isK("WITH") and p.isK("MARK", 1): p.i += 2
+      if p.isK("WITH") and p.isK("MARK", 1): (p.i += 2; s.s2 = "MARK"; (if p.tk.k in {tkStr, tkVar}: discard p.primary))
     elif p.acc("TRY"):
       s.k = sTry; s.body = p.stmts(["END"]); p.need("END"); p.need("TRY")
       while p.acc(";"): discard
@@ -2164,3 +2325,17 @@ proc argsIdentite*(texte: string): tuple[nom: seq[string], mode: string, neuf: i
       p.need("RESEED")
       if p.acc(","): result.neuf = p.intTok
   if p.tk.k != tkEof: p.fail
+
+proc lireInsertBulk*(sql: string): tuple[nom: seq[string], longs: Table[string, int], options: HashSet[string]] =
+  ## suite de INSERT BULK, l'annonce d'une copie en masse par un pilote : table (colonne type, …) WITH (options)
+  var p = initParser(sql)
+  result.nom = p.qname
+  if p.acc("("):
+    while true:
+      let nom = p.anyIdent.toLowerAscii
+      var tn: seq[string]
+      result.longs[nom] = p.typeOf(tn).len
+      while p.tk.k != tkEof and not p.isK(",") and not p.isK(")"): inc p.i          # COLLATE, NULL…
+      if not p.acc(","): break
+    discard p.acc(")")
+  if p.acc("WITH"): (while p.tk.k != tkEof: (result.options.incl p.tk.u; inc p.i))

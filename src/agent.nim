@@ -753,5 +753,6 @@ proc boucleAgent*() =
           discard s.interroger("update msdb.dbo.sysjobschedules set next_run_date = " & $dd & ", next_run_time = " & $hh & " where job_id = " & lit(y.job) & " and schedule_id = " & $y.p.id & "; if @@rowcount > 0 update msdb.dbo.sysjobactivity set next_scheduled_run_date = msdb.dbo.agent_datetime(" & $dd & ", " & $hh & ") where session_id = " & $agentSession & " and job_id = " & lit(y.job))
           liens = table("sysjobschedules").ver
     except SqlErr as e: stderr.writeLine e.msg
+    except Exception as e: noterFaute("SQL Agent, " & $e.name & ", " & e.msg)
     finally: rendreMoteur()
     attendreSeconde()

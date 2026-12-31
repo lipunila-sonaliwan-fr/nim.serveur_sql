@@ -1,3 +1,5 @@
 .DS_Store
 /bin
 /donnees
+/tests/comparaison
+tests/comparer.py

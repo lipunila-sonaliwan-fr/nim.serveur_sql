@@ -47,7 +47,12 @@ class Relais:
             x.close()
     def bloque(s, mot): s.avis.clear(); s.mot = mot
     def libre(s): s.mot = None
-    def coupe(s): [x.close() for x in s.c]; s.c = []
+    def coupe(s):
+        for x in s.c:
+            try: x.shutdown(2)          # close seul n'avertit pas l'autre bout tant qu'un fil lit encore
+            except OSError: pass
+            x.close()
+        s.c = []
 for p in (A, B, C): lance(p)
 rb, rc = Relais(RB, B), Relais(RC, C); k, b, c = cx(A), cx(B), cx(C)
 for z in (b, c): q(z, 'create database d'); q(cx(B if z is b else C, 'd'), "create table t(i int primary key, v int); insert t select value,0 from generate_series(1,100); create table j(i int identity, s varchar(20))")

@@ -2,7 +2,7 @@
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 ## Point d'entrée : configuration, écoute TCP, mode script.
 import licence, std/[os, net, strutils, parsecfg, locks, terminal, random]
-import sources, fils, valeurs, analyse, base, moteur, tds, tls
+import arret, sources, fils, valeurs, analyse, base, moteur, tds, tls
 when defined(posix): import std/posix except Socket
 
 type ConSink = ref object of Sink
@@ -92,7 +92,7 @@ proc sauverIndex() =
   if not indexASauver or srv.cfg.dir == "" or srv.activeTx > 0: return
   prendreMoteur()
   try: checkpoint()
-  except SqlErr as e: (indexASauver = false; stderr.writeLine "Index inversés non écrits : ", e.msg)
+  except SqlErr, IOError, OSError: (indexASauver = false; stderr.writeLine "Index inversés non écrits : ", getCurrentExceptionMsg())
   finally: rendreMoteur()
 proc main() =
   randomize()
@@ -132,7 +132,7 @@ proc main() =
     result = d.getSectionValue("serveur", k)
     if result == "": result = def
     for (a, b) in ov: (if a == k: result = b)
-  let cfg = base.Config(dir: g("dossier", "donnees"), host: g("adresse", "127.0.0.1"), user: g("utilisateur", "sa"), password: g("mot_de_passe", ""),
+  let cfg = base.Config(memPhys: physMb().int64 * 1048576, dir: g("dossier", "donnees"), host: g("adresse", "127.0.0.1"), user: g("utilisateur", "sa"), password: g("mot_de_passe", ""),
     version: g("version", VersionProduit), texteVersion: g("texte_version", "").multiReplace(("\\n", "\n"), ("\\t", "\t")), collation: g("collation", "French_CI_AS"), serverName: g("nom", getEnv("COMPUTERNAME", getEnv("HOSTNAME", "SQLNIM"))),
     port: parseInt(g("port", "1433")), memOltpMb: parseInt(g("memoire_oltp_mo", "0")), bufferMb: memLimit(g("memoire_max_mo", "auto")),
     maxRowsMemo: parseInt(g("memo_sous_requetes", "200000")), checkpointMb: parseInt(g("point_de_controle_mo", "256")), txKb: parseInt(g("memoire_journal_ko", "1024")), escal: parseInt(g("escalade_verrous", "5000")), workKb: parseInt(g("memoire_tri_ko", "0")), tempMb: parseInt(g("temp_session_max_mo", "0")), fsync: g("ecriture_sure", "oui") in ["oui", "1", "true"], repair: g("reparer", "non") in ["oui", "1", "true"])
@@ -161,6 +161,7 @@ proc main() =
   cfg.logon = g("declencheurs_connexion", "oui").strip.toLowerAscii in ["oui", "1", "true"]
   cfg.verrouMin = clamp(parseInt(g("blocage_min", "15")), 1, 5_256_000)
   startStorage(cfg)
+  if cfg.dir != "": surveiller(absolutePath(cfg.dir / "arret.log"), VersionProgramme)
   chargerEssais()
   if not only: reprendreSuspens()
   cfg.tls = g("chiffrement", "possible").strip.toLowerAscii
@@ -192,14 +193,14 @@ proc main() =
     createThread(gardien, proc() {.thread.} =
       while true:
         sleep(60_000)
-        sauverHisto())
+        try: sauverHisto() except Exception as e: noterFaute("historique, " & $e.name & ", " & e.msg))
   var porteur {.global.}: Thread[void]
   createThread(porteur, proc() {.thread.} =
     while true:
       sleep(3_000)
       {.cast(gcsafe).}:
-        reprendreReparties()
-        sauverIndex())
+        try: (reprendreReparties(); sauverIndex())
+        except Exception as e: noterFaute("entretien, " & $e.name & ", " & e.msg))
   if lc(g("agent", "oui")) in ["oui", "1", "true", "on"]:
     var agent {.global.}: Thread[void]
     createThread(agent, proc() {.thread.} = ({.cast(gcsafe).}: boucleAgent()))
@@ -210,6 +211,7 @@ proc main() =
   echo "- répertoire des données : ", (if cfg.dir == "": "aucun, mémoire seule" else: absolutePath(cfg.dir))
   echo "- chiffrement TLS : ", (if tlsServeur == nil: "non" else: cfg.tls & (if tlsServeur.autosigne: ", certificat auto-signé" else: ", certificat " & g("certificat", "")) &
     ", OpenSSL " & (if origineSsl == "": "du système" else: "de " & absolutePath(origineSsl)))
+  if cfg.dir != "" and fileExists(cfg.dir / "arret.log"): echo "- arrêts brutaux passés : voir ", absolutePath(cfg.dir / "arret.log")
   if cfg.host notin ["127.0.0.1", "localhost", "::1"]:
     if tlsServeur == nil: echo "ATTENTION : écoute réseau sans chiffrement TLS ; mots de passe et données circulent en clair."
     elif cfg.tls == "possible": echo "ATTENTION : un client peut encore choisir de ne pas chiffrer ; chiffrement = \"obligatoire\" l'interdit."

@@ -324,6 +324,9 @@ Différences avec SQL Server :
 - Elle se fait serveur en marche et ne contient que des données validées, du même instant. Les écritures dans la base attendent, pas les lectures.
 - `restore` vérifie toutes les sommes de contrôle, puis publie la base d'un coup. `with replace` remplace une base que personne n'utilise ; `with no_checksum` accepte des fichiers modifiés par un autre outil.
 - `restore headeronly` et `restore filelistonly` décrivent une sauvegarde.
+- **Différentielle** : `backup database … with differential`. **Journal** : `alter database … set recovery full`, une complète, puis `backup log …`. Retour à un instant : `restore database … with norecovery`, puis `restore log … with stopat = '…'`, `stopatmark` ou `stopbeforemark`. En modèle `full`, le journal gardé grossit tant que `backup log` ne passe pas.
+- **Arrêt brutal** : le serveur note la cause, la requête en cours et la suite des appels dans `arret.log`, dans le dossier de données. C'est le fichier à joindre à un signalement.
+- **`.bak` de SQL Server** : `restore database Ventes from disk = 'C:\transferts\Ventes.bak'`. Les messages énumèrent ce qui n'a pas pu être repris.
 - **Recompactage** de `donnees.sdb` : `bin/serveur --compacter` (serveur arrêté), `exec sp_atlas_compacter` ou `dbcc shrinkdatabase(Base)` (en marche). Sans risque en cas de coupure.
 
 ## Très grosses transactions
@@ -346,6 +349,8 @@ Un `UPDATE` ou un `DELETE` peut dépasser de loin la mémoire vive. Rien de ce q
 Mesure avec 64 Mo de cache, 4 millions de lignes modifiées, dont une colonne indexée : pic de 190 Mo, contre 2 254 Mo dans la version précédente. L'instruction prend 39 s au lieu de 21 s, car elle respecte désormais le cache. ROLLBACK : 18 s.
 
 ## Compiler (Nim 2.2 ou plus récent)
+
+Essayé avec Nim 2.2.8 et 2.4.2. Nim 2.4.2 a un défaut : `for (a, b) in CONSTANTE: for r in runes(b)` écrit dans une constante et arrête le programme (« bus error » sous macOS). Depuis la version 1.20.0, les sources évitent cette écriture.
 
     nimble build -d:release
 
@@ -449,7 +454,7 @@ Conseils produits : index manquant (avec le script), filtre non indexable, conve
 | Collations | règles de casse, d'accents et binaires réelles ; un seul ordre alphabétique pour toutes, celui du français. `_KS`, `_WS`, `_VSS` sont ignorés. Deux collations de mêmes règles se comparent sans erreur 468 |
 | Synonymes | réels, y compris vers une autre base ; GRANT sur un synonyme porte sur l'objet désigné |
 | WITH ENCRYPTION | texte masqué partout et brouillé sur disque, comme dans SQL Server : un voile, pas un chiffrement |
-| Statistiques, événements étendus, modèle de récupération | acceptés avec le message « sans effet » ; réglage `sans_effet` |
+| Statistiques, événements étendus | acceptés avec le message « sans effet » ; réglage `sans_effet` |
 | Tables externes, files, services, assemblages | **refusés** (erreur 40517) : la suite du script les chercherait en vain |
 | Politiques de sécurité, certificats, clés, `SET ENCRYPTION ON` | **refusés** (erreur 40517), pour ne pas faire croire à une protection |
 
@@ -459,9 +464,9 @@ Conseils produits : index manquant (avec le script), filtre non indexable, conve
 - **Authentification Windows ou externe** : comptes à mot de passe seulement, sans date d'expiration. Pas de sécurité au niveau des lignes.
 - **Fichiers importés** : ni Parquet en Brotli ou à colonnes imbriquées, ni adresses `https:`.
 - **Types** : pas de `hierarchyid`, ni d'arcs de cercle dans `geometry` et `geography`. Pas de tables de graphe, d'OPENXML, d'instantanés de base ni de registres (`LEDGER`).
-- **`sql_variant`** : la valeur est gardée, son type d'origine non ; pas de `SQL_VARIANT_PROPERTY`.
-- **Écritures simultanées** : dans des tables différentes, ensemble, déclencheurs et cascades compris ; dans la même table, la recherche des lignes se fait ensemble, l'écriture elle-même une instruction à la fois, et une longue lecture retient les écritures. Seuls les changements de structure, les écritures à travers une vue et les déclencheurs qui exécutent un texte SQL prennent encore tout le serveur.
-- **Sauvegardes** : toujours la base entière ; ni différentielle, ni journal, ni lecture des `.bak` de SQL Server.
+- **Pilotes** : pas d'événements étendus. Un SELECT d'une seule table envoie ses lignes à mesure ; jointures, regroupements et tris sont calculés en entier avant la première ligne.
+- **Écritures simultanées** : dans des tables différentes, ensemble, déclencheurs et cascades compris ; dans la même table, la recherche des lignes se fait ensemble, l'écriture elle-même une instruction à la fois, et une longue jointure ou un long regroupement retient les écritures. Seuls les changements de structure, les écritures à travers une vue et les déclencheurs qui exécutent un texte SQL prennent encore tout le serveur.
+- **Sauvegardes de SQL Server** : seuls les `.bak` complets se lisent (2008 à 2022 ; essayé sur 2016, 2017 et 2022), sans rejouer le journal joint ; ni tables compressées par ligne ou par page, ni columnstore, ni TDE. Aucun `.bak` n'est écrit.
 - **Taille d'une table** : 2,1 milliards de lignes au plus.
 - Canaux nommés, mémoire partagée, SQL Browser (nom `serveur\instance`) : utilisez l'adresse et le port.
 - Réplication, CLR, MS DTC, clés et certificats.
@@ -480,6 +485,8 @@ Conseils produits : index manquant (avec le script), filtre non indexable, conve
     python3 tests/console.py                 parcours de la console dans un terminal émulé
     python3 tests/verrous.py                 niveaux d'isolation, verrous, versions, virements simultanés
     python3 tests/sauvegarde.py              BACKUP, RESTORE, fichiers abîmés, arrêts brutaux, recompactage (DuckDB conseillé)
+    python3 tests/journaux.py                différentielles, journal, retour à un instant, arrêts brutaux
+    python3 tests/bak.py bin/serveur 1 X.bak lecture des .bak de SQL Server, copies abîmées (fichiers à fournir)
     python3 tests/multicoeur.py              1 et 4 fils comparés, lectures et écritures simultanées, KILL
     python3 tests/temporaires.py             tables temporaires par session
     python3 tests/sessions.py                débordements sur disque dans six sessions
@@ -503,6 +510,11 @@ Conseils produits : index manquant (avec le script), filtre non indexable, conve
     python3 tests/jointures.py               jointures au hasard, comparées à DuckDB
     python3 tests/lots.py                    calcul par lots contre calcul ligne par ligne ; à refaire avec --memoire_tri_ko=64
     python3 tests/objets.py                  json, vector, geometry, geography
+    python3 tests/pilotes.py                 ce que JDBC, SqlClient, ODBC et SMO attendent ; valeurs publiées de SQL Server
+    python3 tests/flot.py                    lignes envoyées à mesure : verrous, erreurs, écritures pendant la lecture
+    python3 tests/coupures.py                clients qui coupent en pleine réponse ou cessent de lire
+    python3 tests/fuseaux.py                 AT TIME ZONE comparé à Python ; réponses relevées sur SQL Server 2025
+    python3 tests/vues.py                    modifier par une vue ou une CTE, comparé à la table
     python3 tests/index_speciaux.py          index vectoriels, spatiaux et JSON, avec et sans
     python3 tests/speciaux_disque.py         ces index sur disque : arrêts brutaux, cache étroit, compactage
     python3 tests/ecritures_simultanees.py   sessions qui écrivent ensemble : rien de perdu, qui attend qui

@@ -39,7 +39,7 @@ for t in ('été', '€uro œuvre Ž', 'abc', '', 'ÿ£¿ñ'):
     egal(k, f"select cast({T(t)} as varbinary(50)), cast(cast({T(t)} as varbinary(50)) as varchar(50)), datalength(cast({T(t)} as varchar(50)))", [(b, t, len(b))])
     egal(k, f"select hashbytes('SHA2_256',{T(t)}), hashbytes('MD5',N{T(t)})", [(hashlib.sha256(b).digest(), hashlib.md5(t.encode('utf-16-le')).digest())])
     bien('compress ' + t, gzip.decompress(q(k, f'select compress({T(t)})')[0][0]) == b)
-egal(k, "select cast('a😃' as varbinary(9)), datalength(N'😃'), cast(0x80 as varchar(3)), cast(N'€' as varbinary(4))", [(b'a?', 4, '€', b'\xac\x20')])
+egal(k, "select cast('a😃' as varbinary(9)), datalength(N'😃'), cast(0x80 as varchar(3)), cast(N'€' as varbinary(4))", [(b'a??', 4, '€', b'\xac\x20')])
 q(k, "create table u8(a varchar(20) collate Latin1_General_100_CI_AS_SC_UTF8, b varchar(20)); insert u8 values('é€','é€')")
 egal(k, 'select cast(a as varbinary(20)), cast(b as varbinary(20)), datalength(a), datalength(b) from u8', [('é€'.encode(), b'\xe9\x80', 5, 2)])
 

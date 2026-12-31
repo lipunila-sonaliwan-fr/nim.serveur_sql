@@ -21,7 +21,7 @@ proc tdsDe(t: SqlType, nul: bool): tuple[id, lg: int] =
   of tDateTime2: (42, t.maxLen)
   of tDTO: (43, t.maxLen)
   of tGuid: (36, 16)
-  of tDec: (108, 17)
+  of tDec: ((if t.len == 1: 108 else: 106), 17)
   of tVarchar: (167, (if t.len < 0: 65535 else: t.len))
   of tChar: (175, t.len)
   of tNVarchar: (231, (if t.len < 0: 65535 else: 2 * t.len))
@@ -74,6 +74,8 @@ proc sysTypeId*(t: Tid): int =
   of tDTO: 43
   of tTable: 243
   of tCursor: 0
+proc sysTypeId*(t: SqlType): int = (if t.id == tDec and t.len == 1: 108 else: sysTypeId(t.id))
+proc sysTypeSys(t: SqlType): int = (if t.id in Geos: 240 else: sysTypeId(t))
 proc sysTypeSys(t: Tid): int = (if t in Geos: 240 else: sysTypeId(t))        ## types CLR : un même type système
 proc tempKb(): int = (for x in sessions: (if x.space != nil and x.space.pf != nil: result += x.space.pf.n * 8))
 proc mkRel(spec: string): Rel =
@@ -93,7 +95,121 @@ proc mkRel(spec: string): Rel =
       of "c": ty(tChar, 2)
       of "x": ty(tNVarchar, -1)
       of "v": ty(tVarbinary, 85)
+      of "D": ty(tDateTime2, 0, 0, 7)
+      of "O": ty(tDTO, 0, 0, 7)
+      of "g": ty(tGuid)
+      of "f": ty(tFloat)
+      of "w": ty(tVariant)
+      of "X": ty(tXml)
+      elif tn[0] == 'a': ty(tVarchar, parseInt(tn[1 .. ^1]))
+      elif tn.len > 1: ty(tNVarchar, parseInt(tn[1 .. ^1]))
       else: ty(tNVarchar, 128)))
+var vuesSys: Table[string, string]
+for l in VuesSys.splitLines: (let k = l.find(' '); if k > 0: vuesSys[l[0 ..< k]] = l[k + 1 .. ^1])
+const Infos = """
+info.columns TABLE_CATALOG;TABLE_SCHEMA;TABLE_NAME;COLUMN_NAME;ORDINAL_POSITION i;COLUMN_DEFAULT n4000?;IS_NULLABLE a3;DATA_TYPE;CHARACTER_MAXIMUM_LENGTH i?;CHARACTER_OCTET_LENGTH i?;NUMERIC_PRECISION t?;NUMERIC_PRECISION_RADIX s?;NUMERIC_SCALE i?;DATETIME_PRECISION s?;CHARACTER_SET_CATALOG n?;CHARACTER_SET_SCHEMA n?;CHARACTER_SET_NAME n?;COLLATION_CATALOG n?;COLLATION_SCHEMA n?;COLLATION_NAME n?;DOMAIN_CATALOG n?;DOMAIN_SCHEMA n?;DOMAIN_NAME n?
+info.parameters SPECIFIC_CATALOG;SPECIFIC_SCHEMA;SPECIFIC_NAME;ORDINAL_POSITION i;PARAMETER_MODE n10;IS_RESULT n10;AS_LOCATOR n10;PARAMETER_NAME;DATA_TYPE;CHARACTER_MAXIMUM_LENGTH i?;CHARACTER_OCTET_LENGTH i?;COLLATION_CATALOG n?;COLLATION_SCHEMA n?;COLLATION_NAME n?;CHARACTER_SET_CATALOG n?;CHARACTER_SET_SCHEMA n?;CHARACTER_SET_NAME n?;NUMERIC_PRECISION t?;NUMERIC_PRECISION_RADIX s?;NUMERIC_SCALE i?;DATETIME_PRECISION s?;INTERVAL_TYPE n30?;INTERVAL_PRECISION s?;USER_DEFINED_TYPE_CATALOG n?;USER_DEFINED_TYPE_SCHEMA n?;USER_DEFINED_TYPE_NAME n?;SCOPE_CATALOG n?;SCOPE_SCHEMA n?;SCOPE_NAME n?
+info.routines SPECIFIC_CATALOG;SPECIFIC_SCHEMA;SPECIFIC_NAME;ROUTINE_CATALOG;ROUTINE_SCHEMA;ROUTINE_NAME;ROUTINE_TYPE n20;MODULE_CATALOG n?;MODULE_SCHEMA n?;MODULE_NAME n?;UDT_CATALOG n?;UDT_SCHEMA n?;UDT_NAME n?;DATA_TYPE n?;CHARACTER_MAXIMUM_LENGTH i?;CHARACTER_OCTET_LENGTH i?;COLLATION_CATALOG n?;COLLATION_SCHEMA n?;COLLATION_NAME n?;CHARACTER_SET_CATALOG n?;CHARACTER_SET_SCHEMA n?;CHARACTER_SET_NAME n?;NUMERIC_PRECISION t?;NUMERIC_PRECISION_RADIX s?;NUMERIC_SCALE i?;DATETIME_PRECISION s?;INTERVAL_TYPE n30?;INTERVAL_PRECISION s?;TYPE_UDT_CATALOG n?;TYPE_UDT_SCHEMA n?;TYPE_UDT_NAME n?;SCOPE_CATALOG n?;SCOPE_SCHEMA n?;SCOPE_NAME n?;MAXIMUM_CARDINALITY B?;DTD_IDENTIFIER n?;ROUTINE_BODY n30;ROUTINE_DEFINITION x?;EXTERNAL_NAME n?;EXTERNAL_LANGUAGE n30?;PARAMETER_STYLE n30?;IS_DETERMINISTIC n10;SQL_DATA_ACCESS n30;IS_NULL_CALL n10?;SQL_PATH n?;SCHEMA_LEVEL_ROUTINE n10;MAX_DYNAMIC_RESULT_SETS s?;IS_USER_DEFINED_CAST n10;IS_IMPLICITLY_INVOCABLE n10;CREATED d;LAST_ALTERED d
+info.domains DOMAIN_CATALOG;DOMAIN_SCHEMA;DOMAIN_NAME;DATA_TYPE;CHARACTER_MAXIMUM_LENGTH i?;CHARACTER_OCTET_LENGTH i?;COLLATION_CATALOG n?;COLLATION_SCHEMA n?;COLLATION_NAME n?;CHARACTER_SET_CATALOG n?;CHARACTER_SET_SCHEMA n?;CHARACTER_SET_NAME n?;NUMERIC_PRECISION t?;NUMERIC_PRECISION_RADIX s?;NUMERIC_SCALE i?;DATETIME_PRECISION s?;DOMAIN_DEFAULT n4000?
+info.schemata CATALOG_NAME;SCHEMA_NAME;SCHEMA_OWNER n?;DEFAULT_CHARACTER_SET_CATALOG n?;DEFAULT_CHARACTER_SET_SCHEMA n?;DEFAULT_CHARACTER_SET_NAME n?"""
+for l in Infos.splitLines: (let k = l.find(' '); if k > 0: vuesSys[l[0 ..< k]] = l[k + 1 .. ^1])
+proc nomsVuesSys(): seq[string] =
+  {.cast(gcsafe).}: (for k in vuesSys.keys: (if '.' notin k: result.add k))
+  result.sort
+proc completer(nm: string, r: Rel): Rel =
+  ## toutes les colonnes documentées, dans leur ordre ; celles que le serveur ne tient pas ont leur valeur ordinaire (0, NULL…)
+  {.cast(gcsafe).}:
+    let d = vuesSys.getOrDefault(nm)
+    if d == "": return r
+    result = mkRel(d)
+  if r == nil: return
+  var de: seq[int]
+  var pris: HashSet[int]
+  for x in result.cols.mitems:
+    var j = -1
+    for i, y in r.cols: (if j < 0 and ciEq(x.name, y.name): j = i)
+    de.add j
+    if j >= 0: (pris.incl j; x.typ = r.cols[j].typ; x.nullable = r.cols[j].nullable)
+    elif x.typ.id in {tDateTime, tDateTime2, tDTO, tGuid, tVarbinary, tXml, tVariant} or x.name.endsWith("_lsn"): x.nullable = true
+  let n = result.cols.len
+  for i, y in r.cols: (if i notin pris: result.cols.add y)
+  var defaut: Row
+  for k in 0 ..< n:
+    let x = result.cols[k]
+    defaut.add (if x.nullable: Null elif x.typ.id == tBit: bv(false) elif x.typ.id in Ints: iv(0) elif x.typ.id == tFloat: fv(0) else: sv(""))
+  for l in r.rows:
+    var q = newSeqOfCap[Value](result.cols.len)
+    for k in 0 ..< n: q.add (if de[k] >= 0: l[de[k]] else: defaut[k])
+    for i in 0 ..< l.len: (if i notin pris: q.add l[i])
+    result.rows.add q
+proc normal(e: Expr, niv = 0): string =
+  ## expression réécrite comme SQL Server la range : noms entre crochets, nombres entre parenthèses, IN et BETWEEN développés.
+  ## niv : 0 rien autour, 1 OU, 2 ET, 3 NON, 4 comparaison, 5 addition, 6 multiplication, 7 signe
+  proc par(n: int, t: string): string = (if niv > n: "(" & t & ")" else: t)
+  proc typ(t: SqlType, parts: seq[string]): string =
+    if parts.len > 0: return parts.mapIt("[" & it & "]").join(".")
+    let n = t.typeName
+    let k = n.find('(')
+    if k < 0: "[" & n & "]" else: "[" & n[0 ..< k] & "]" & n[k .. ^1]
+  if e == nil: raise newException(ValueError, "")
+  case e.k
+  of ekLit:
+    case e.val.kind
+    of vNull: "NULL"
+    of vInt, vDec: "(" & toStr(e.val, e.typ, 2) & ")"
+    of vFloat: "(" & e.text.strip & ")"
+    of vStr: (if e.typ.id in NStrs: "N'" else: "'") & e.val.s[].replace("'", "''") & "'"
+    of vBin: "0x" & toHex(e.val.s[])
+    else: raise newException(ValueError, "")
+  of ekCol: e.parts.mapIt("[" & it.replace("]", "]]") & "]").join(".")
+  of ekUn: (if e.a[0].k == ekLit and e.op == "-" and e.a[0].val.kind in {vInt, vDec}: "(-" & toStr(e.a[0].val, e.a[0].typ, 2) & ")" else: par(7, e.op & normal(e.a[0], 7)))
+  of ekBin:
+    case e.op
+    of "+", "-", "&", "|", "^": par(5, normal(e.a[0], 5) & e.op & normal(e.a[1], 6))
+    of "*", "/", "%": par(6, normal(e.a[0], 6) & e.op & normal(e.a[1], 7))
+    of "=", "<>", "<", ">", "<=", ">=": par(4, normal(e.a[0], 5) & e.op & normal(e.a[1], 5))
+    of "!=": par(4, normal(e.a[0], 5) & "<>" & normal(e.a[1], 5))
+    else: raise newException(ValueError, "")
+  of ekAnd: par(2, e.a.mapIt(normal(it, 2)).join(" AND "))
+  of ekOr: par(1, e.a.mapIt(normal(it, 1)).join(" OR "))
+  of ekNot: par(3, "NOT " & normal(e.a[0], 3))
+  of ekIsNull: par(4, normal(e.a[0], 5) & (if e.neg: " IS NOT NULL" else: " IS NULL"))
+  of ekBetween:
+    let x = normal(e.a[0], 5)
+    if e.neg: par(1, x & "<" & normal(e.a[1], 5) & " OR " & x & ">" & normal(e.a[2], 5))
+    else: par(2, x & ">=" & normal(e.a[1], 5) & " AND " & x & "<=" & normal(e.a[2], 5))
+  of ekInList:
+    let x = normal(e.a[0], 5)
+    var l: seq[string]
+    for i in countdown(e.a.high, 1): l.add x & (if e.neg: "<>" else: "=") & normal(e.a[i], 5)
+    par((if e.neg: 2 else: 1), l.join(if e.neg: " AND " else: " OR "))
+  of ekLike: par((if e.neg: 3 else: 4), (if e.neg: "NOT " else: "") & normal(e.a[0], 5) & " like " & normal(e.a[1], 5) & (if e.a.len > 2: " escape " & normal(e.a[2], 5) else: ""))
+  of ekCast:
+    let c = e.op.startsWith("TRY")
+    (if c: "TRY_CAST(" & normal(e.a[0]) & " AS " & typ(e.typ, e.parts) & ")" else: "CONVERT(" & typ(e.typ, e.parts) & "," & normal(e.a[0]) & (if e.a.len > 1: "," & normal(e.a[1]) else: "") & ")")
+  of ekCase:
+    var r = "case"
+    var i = 0
+    while i + 1 < e.a.len: (r.add " when " & normal(e.a[i]) & " then " & normal(e.a[i + 1]); i += 2)
+    if i < e.a.len: r.add " else " & normal(e.a[i])
+    r & " end"
+  of ekFunc:
+    if e.over != nil or e.sel != nil or e.ord.len > 0 or e.dist or e.s.startsWith("$") or "::" in e.s: raise newException(ValueError, "")
+    if e.parts.len == 1 and e.s notin ["DATEADD", "DATEDIFF", "DATEDIFF_BIG", "DATEPART", "DATENAME", "DATETRUNC"] and e.op != "": raise newException(ValueError, "")
+    if e.parts.len == 1 and not e.text.contains('('): return lc(e.parts[0]) & (if e.s == "CURRENT_TIMESTAMP": "" else: "()")
+    (if e.parts.len > 1: e.parts.mapIt("[" & it & "]").join(".") else: lc(e.parts[0])) & "(" & (if e.op != "" and e.parts.len == 1: e.op & (if e.a.len > 0: "," else: "") else: "") & e.a.mapIt(normal(it)).join(",") & ")"
+  else: raise newException(ValueError, "")
+proc texteEntre(e: Expr): string =
+  ## texte d'une expression, entre parenthèses, tel que le catalogue de SQL Server le montre
+  try:
+    let r = normal(e)
+    return (if r.startsWith("(") and e.k in {ekLit, ekUn} or not r.startsWith("("): "(" & r & ")" else: r)
+  except ValueError: discard          # forme que normal ne sait pas écrire : le texte d'origine
+  var t = e.text.strip
+  var (n, q) = (0, false)
+  for c in t: (if c == '\'': q = not q elif not q: (if c == '(': inc n elif c == ')': dec n))
+  while n < 0 and t.endsWith(")"): (t.setLen t.len - 1; t = t.strip; inc n)       # la parenthèse fermante du texte d'origine, sans son ouvrante
+  if e.k == ekLit and e.val.kind in {vInt, vDec, vFloat}: "((" & t & "))" else: "(" & t & ")"
 proc sN(x: string): Value = (if x == "": Null else: sv(x))
 proc objType(o: Obj): (string, string) =
   case o.k
@@ -147,7 +263,7 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
       result = mkRel("TABLE_CATALOG;TABLE_SCHEMA;TABLE_NAME;TABLE_TYPE")
       for o in objs: (if o.k in {oTable, oView}: result.rows.add @[sv(db.name), sv(o.schema), sv(o.name), sv(if o.k == oTable: "BASE TABLE" else: "VIEW")])
     of "columns":
-      result = mkRel("TABLE_CATALOG;TABLE_SCHEMA;TABLE_NAME;COLUMN_NAME;ORDINAL_POSITION i;COLUMN_DEFAULT n?;IS_NULLABLE;DATA_TYPE;CHARACTER_MAXIMUM_LENGTH i?;CHARACTER_OCTET_LENGTH i?;NUMERIC_PRECISION t?;NUMERIC_PRECISION_RADIX s?;NUMERIC_SCALE i?;DATETIME_PRECISION s?;CHARACTER_SET_NAME n?;COLLATION_NAME n?")
+      result = mkRel("TABLE_CATALOG;TABLE_SCHEMA;TABLE_NAME;COLUMN_NAME n?;ORDINAL_POSITION i;COLUMN_DEFAULT n4000?;IS_NULLABLE a3?;DATA_TYPE n?;CHARACTER_MAXIMUM_LENGTH i?;CHARACTER_OCTET_LENGTH i?;NUMERIC_PRECISION t?;NUMERIC_PRECISION_RADIX s?;NUMERIC_SCALE i?;DATETIME_PRECISION s?;CHARACTER_SET_NAME n?;COLLATION_NAME n?")
       for o in objs:
         for i, c in colsOf(o):
           let t = c.typ
@@ -161,7 +277,7 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
             of tReal: 24
             of tDec, tMoney, tSmallMoney: t.prec
             else: 0
-          result.rows.add @[sv(db.name), sv(o.schema), sv(o.name), sv(c.name), iv(i + 1), (if c.def == nil or c.computed: Null else: sv("(" & c.def.text & ")")), sv(if c.nullable: "YES" else: "NO"), sv(t.baseName),
+          result.rows.add @[sv(db.name), sv(o.schema), sv(o.name), sv(c.name), iv(i + 1), (if c.def == nil or c.computed: Null else: sv(c.def.texteEntre)), sv(if c.nullable: "YES" else: "NO"), sv(t.baseName),
             (if ch: iv(t.len) else: Null), (if ch: iv(t.maxLen) else: Null), (if p > 0: iv(p) else: Null), (if p > 0: iv(if t.id in {tFloat, tReal}: 2 else: 10) else: Null), (if p > 0 and t.id notin {tFloat, tReal}: iv(t.scale) else: Null),
             (if t.id in Dates: iv(if t.id == tDateTime: 3 else: t.scale) else: Null), (if t.id in Strs: sv(if t.id in NStrs: "UNICODE" else: "iso_1") else: Null), (if t.id in Strs: sv(t.collation(db)) else: Null)]
     of "views":
@@ -187,26 +303,88 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
         if nm[0] == 't': (for c in o.tbl.checks: result.add(c.name, "CHECK", @[]))
     of "parameters":
       result = mkRel("SPECIFIC_CATALOG;SPECIFIC_SCHEMA;SPECIFIC_NAME;ORDINAL_POSITION i;PARAMETER_MODE;PARAMETER_NAME;DATA_TYPE;CHARACTER_MAXIMUM_LENGTH i?")
-      for o in objs: (if o.k in {oProc, oFunc}: (for i, p in o.st.params: result.rows.add @[sv(db.name), sv(o.schema), sv(o.name), iv(i + 1), sv(if p.output: "INOUT" else: "IN"), sv(p.name), sv(p.typ.baseName), (if p.typ.id in Strs: iv(p.typ.len) else: Null)]))
+      result.cols.add mkRel("IS_RESULT n10;AS_LOCATOR n10;CHARACTER_OCTET_LENGTH i?;NUMERIC_PRECISION t?;NUMERIC_PRECISION_RADIX s?;NUMERIC_SCALE i?;USER_DEFINED_TYPE_CATALOG n?;USER_DEFINED_TYPE_SCHEMA n?;USER_DEFINED_TYPE_NAME n?;COLLATION_NAME n?;CHARACTER_SET_NAME n?;DATETIME_PRECISION s?").cols
+      for o in objs:
+        if o.k notin {oProc, oFunc}: continue
+        proc ligne(o: Obj, rang: int, mode, nom: string, t: SqlType, tn: seq[string], ret: bool): Row =
+          let table = tn.len > 0 and (let y = db.objs.getOrDefault("$type." & lc(tn[^1])); y != nil and y.tbl != nil)
+          let num = not table and t.id in Nums - {tBit}
+          @[sv(db.name), sv(o.schema), sv(o.name), iv(rang), sv(mode), sv(nom), sv(if table: "table type" else: t.baseName), (if t.id in Strs + Bins: iv(t.len) else: Null),
+            sv(if ret: "YES" else: "NO"), sv("NO"), (if t.id in Strs + Bins: iv(t.maxLen) else: Null), (if num: iv(precSys(t)) else: Null), (if num: iv(if t.id in {tFloat, tReal}: 2 else: 10) else: Null), (if num and t.id notin {tFloat, tReal}: iv(echSys(t)) else: Null),
+            (if tn.len > 0: sv(db.name) else: Null), (if tn.len > 0: sv(if tn.len > 1: tn[^2] else: "dbo") else: Null), (if tn.len > 0: sv(tn[^1]) else: Null),
+            (if t.id in Strs and not table: sv(t.collation(db)) else: Null), (if t.id in Strs and not table: sv(if t.id in NStrs: "UNICODE" else: "iso_1") else: Null), (if t.id in Dates: iv(if t.id == tDateTime: 3 else: t.scale) else: Null)]
+        if o.k == oFunc and o.st.s == "FN": result.rows.add ligne(o, 0, "OUT", "", o.st.ret, @[], true)
+        for i, p in o.st.params: result.rows.add ligne(o, i + 1, (if p.output: "INOUT" else: "IN"), p.name, p.typ, p.typName, false)
+    of "referential_constraints":
+      result = mkRel("CONSTRAINT_CATALOG;CONSTRAINT_SCHEMA;CONSTRAINT_NAME;UNIQUE_CONSTRAINT_CATALOG n?;UNIQUE_CONSTRAINT_SCHEMA n?;UNIQUE_CONSTRAINT_NAME n?;MATCH_OPTION n7;UPDATE_RULE n11;DELETE_RULE n11")
+      for o in objs:
+        if o.k != oTable: continue
+        for f in o.tbl.fks:
+          let po = db.objs.getOrDefault(okey(f.refT[0], f.refT[^1]))
+          var (cle, tri) = ("", newSeq[int]())
+          if po != nil and po.tbl != nil:
+            for n in f.refCols: tri.add po.tbl.colIdx(n)
+            for x in po.tbl.ixs: (if (x.pk or x.uq) and (tri.len == 0 and x.pk or x.keys.mapIt(it.c).sorted == tri.sorted) and (cle == "" or x.pk): cle = x.name)
+          proc regle(x: string): Value = sv(if x == "": "NO ACTION" else: x.toUpperAscii)
+          result.rows.add @[sv(db.name), sv(o.schema), sv(f.name), sv(db.name), sv(f.refT[0]), sN(cle), sv("SIMPLE"), regle(f.onUpd), regle(f.onDel)]
+    of "check_constraints":
+      result = mkRel("CONSTRAINT_CATALOG;CONSTRAINT_SCHEMA;CONSTRAINT_NAME;CHECK_CLAUSE n4000?")
+      for o in objs: (if o.k == oTable: (for c in o.tbl.checks: result.rows.add @[sv(db.name), sv(o.schema), sv(c.name), sv(c.e.texteEntre)]))
+    of "constraint_column_usage", "constraint_table_usage":
+      let col = nm == "constraint_column_usage"
+      result = mkRel("TABLE_CATALOG;TABLE_SCHEMA;TABLE_NAME;" & (if col: "COLUMN_NAME n?;" else: "") & "CONSTRAINT_CATALOG;CONSTRAINT_SCHEMA;CONSTRAINT_NAME")
+      for o0 in objs:
+        let o = o0
+        if o.k != oTable: continue
+        proc add(res: Rel, cn: string, cs: seq[int]) =
+          for c in (if col: cs else: @[0]): res.rows.add @[sv(db.name), sv(o.schema), sv(o.name)] & (if col: @[sv(o.tbl.cols[c].name)] else: @[]) & @[sv(db.name), sv(o.schema), sv(cn)]
+        for x in o.tbl.ixs: (if x.pk or x.uq: result.add(x.name, x.keys.mapIt(it.c)))
+        for f in o.tbl.fks: result.add(f.name, f.cols)
+        for c in o.tbl.checks:
+          var cs: seq[int]
+          let t = o.tbl
+          walk(c.e, proc(e: Expr): bool = (if e.k == ekCol: (let i = t.colIdx(e.parts[^1]); if i >= 0 and i notin cs: cs.add i)); true)
+          result.add(c.name, cs)
+    of "sequences":
+      result = mkRel("SEQUENCE_CATALOG;SEQUENCE_SCHEMA;SEQUENCE_NAME;DATA_TYPE;NUMERIC_PRECISION t?;NUMERIC_PRECISION_RADIX s?;NUMERIC_SCALE i?;START_VALUE w?;MINIMUM_VALUE w?;MAXIMUM_VALUE w?;INCREMENT w?;CYCLE_OPTION i?;DECLARED_DATA_TYPE i?;DECLARED_NUMERIC_PRECISION i?;DECLARED_NUMERIC_SCALE i?")
+      for o in objs: (if o.k == oSeq: result.rows.add @[sv(db.name), sv(o.schema), sv(o.name), sv(o.typ.baseName), iv(precSys(o.typ)), iv(10), iv(echSys(o.typ)), iv(o.start), Null, Null, iv(o.inc), iv(ord(o.cycle)), Null, Null, Null])
+    of "domains":
+      result = mkRel("DOMAIN_CATALOG;DOMAIN_SCHEMA;DOMAIN_NAME;DATA_TYPE;CHARACTER_MAXIMUM_LENGTH i?")
+      for o in db.objs.values: (if o.k == oType and o.tbl == nil: result.rows.add @[sv(db.name), sv(if o.schema.startsWith("$"): "dbo" else: o.schema), sv(o.name), sv(o.typ.baseName), (if o.typ.id in Strs + Bins: iv(o.typ.len) else: Null)])
     else: return nil
+    result = completer("info." & nm, result)
     return
-  if schema notin ["sys", "dbo"]: return nil
+  if schema notin ["sys", "dbo"] or schema == "dbo" and not nm.startsWith("sys") and nm != "spt_values": return nil
   case nm
   of "spt_values":
     result = mkRel("name n?;number i;type c;low i?;high i?;status i?")
     for i in 0 .. 2047: result.rows.add @[Null, iv(i), sv("P  "), iv(i div 8 + 1), iv(1 shl (i mod 8)), iv(0)]
+    result.rows.add @[sv("WINDOWS/NT"), iv(1), sv("E  "), iv(8192), Null, iv(0)]
   of "databases", "sysdatabases":
-    result = mkRel("name;database_id i;source_database_id i?;owner_sid v?;create_date d;compatibility_level t;collation_name n?;user_access t;user_access_desc;is_read_only b;is_auto_close_on b;is_auto_shrink_on b;state t;state_desc;is_in_standby b;snapshot_isolation_state t;snapshot_isolation_state_desc;is_read_committed_snapshot_on b;recovery_model t;recovery_model_desc;page_verify_option t;is_fulltext_enabled b;is_trustworthy_on b;is_encrypted b;is_query_store_on b;containment t;dbid i")
-    for d in srv.dbs.values: result.rows.add @[sv(d.name), iv(d.id), Null, binv("\x01"), dtv(d.created), iv(d.compat), sv(d.collation), iv(0), sv("MULTI_USER"), bv(false), bv(false), bv(false), iv(0), sv("ONLINE"), bv(false), iv(ord(d.snap)), sv(if d.snap: "ON" else: "OFF"), bv(d.rcsi), iv(3), sv("SIMPLE"), iv(2), bv(true), bv(false), bv(false), bv(false), iv(0), iv(d.id)]
+    result = mkRel("name;database_id i;source_database_id i?;owner_sid v?;create_date d;compatibility_level t;collation_name n?;user_access t;user_access_desc;is_read_only b;is_auto_close_on b;is_auto_shrink_on b;state t;state_desc;is_in_standby b;snapshot_isolation_state t;snapshot_isolation_state_desc;is_read_committed_snapshot_on b;recovery_model t;recovery_model_desc;page_verify_option t;is_fulltext_enabled b;is_trustworthy_on b;is_encrypted b;is_query_store_on b;containment t;dbid i;is_ansi_null_default_on b;is_ansi_nulls_on b;is_concat_null_yields_null_on b;is_auto_create_stats_on b;is_auto_update_stats_on b;page_verify_option_desc;service_broker_guid g;log_reuse_wait t;log_reuse_wait_desc")
+    for d in srv.dbs.values: result.rows.add @[sv(d.name), iv(d.id), Null, binv("\x01"), dtv(d.created), iv(d.compat), sv(d.collation), iv(0), sv("MULTI_USER"), bv(false), bv(false), bv(false), iv(d.etatBase.k), sv(d.etatBase.t), bv(false), iv(ord(d.snap)), sv(if d.snap: "ON" else: "OFF"), bv(d.rcsi), iv([3, 1, 2][d.modele]), sv(["SIMPLE", "FULL", "BULK_LOGGED"][d.modele]), iv(2), bv(true), bv(false), bv(false), bv(false), iv(0), iv(d.id),
+      bv(false), bv(false), bv(false), bv(true), bv(true), sv("CHECKSUM"), binv(md5(d.name & $d.id)[0 .. 15]), iv(d.attenteJournal.k), sv(d.attenteJournal.t)]
+  of "database_recovery_status":
+    result = mkRel("database_id i;database_guid g?;family_guid g?;last_log_backup_lsn f?;recovery_fork_guid g?;first_recovery_fork_guid g?;fork_point_lsn f?")
+    for d in srv.dbs.values:
+      let g = (if d.chaine != "": binv(guidPq(d.chaine)) else: Null)
+      result.rows.add @[iv(d.id), binv(md5(d.name & $d.id)[0 .. 15]), g, (if d.chaine != "": fv(parseFloat(lsnTexte(d.lsnLog))) else: Null), g, Null, Null]
+  of "dm_db_log_space_usage":
+    result = mkRel("database_id s;total_log_size_in_bytes B;used_log_space_in_bytes B;used_log_space_in_percent f;log_space_in_bytes_since_last_backup B")
+    let n = octetsJournal()
+    result.rows.add @[iv(db.id), iv(n), iv(n), fv(if n > 0: 100.0 else: 0.0), iv(if db.chaine != "": n else: 0)]
+  of "dm_db_log_stats":
+    result = mkRel("database_id i;recovery_model n60;total_log_size_mb f;active_log_size_mb f;log_truncation_holdup_reason n60;log_backup_lsn n24?")
+    for d in srv.dbs.values: result.rows.add @[iv(d.id), sv(["SIMPLE", "FULL", "BULK_LOGGED"][d.modele]), fv(octetsJournal().float / 1048576), fv(octetsJournal().float / 1048576), sv(d.attenteJournal.t), (if d.chaine != "": sv(lsnTexte(d.lsnLog)) else: Null)]
   of "schemas":
     result = mkRel("name;schema_id i;principal_id i")
     for i, x in db.schemas: result.rows.add @[sv(x), iv(i + 1), iv(if i > 0 and i < 4: i + 1 else: db.proprioSchema(x))]
-  of "objects", "all_objects", "sysobjects", "tables", "views", "procedures", "all_views", "triggers", "sequences":
+  of "objects", "all_objects", "sysobjects", "tables", "views", "procedures", "all_views", "triggers", "system_objects", "system_views":
     result = mkRel("name;object_id i;principal_id i?;schema_id i;parent_object_id i;type c;type_desc;create_date d;modify_date d;is_ms_shipped b;is_published b;is_schema_published b;id i;xtype c;is_disabled b;temporal_type t;temporal_type_desc;is_memory_optimized b;durability_desc;parent_id i;is_instead_of_trigger b;history_table_id i?;uid i;lob_data_space_id i;is_replicated b;is_filetable b;is_external b;is_node b;is_edge b;ledger_type t;current_value B?;start_value B?;increment B?;parent_class t;parent_class_desc")
     for o in (if nm == "triggers": objs & ddls else: objs):
       let ok = (case nm
         of "tables": o.k == oTable
-        of "views", "all_views": o.k == oView
+        of "views", "all_views", "system_views": o.k == oView
         of "procedures": o.k == oProc
         of "triggers": o.k == oTrig
         of "sequences": o.k == oSeq
@@ -218,18 +396,28 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
         bv(o.k == oTable and o.tbl.memOpt), sv(if o.k == oTable and o.tbl.schemaOnly: "SCHEMA_ONLY" else: "SCHEMA_AND_DATA"), iv(parentId(o)), bv(o.k == oTrig and o.st.s == "INSTEAD"), Null, sid(o.schema), iv(0), bv(false), bv(false), bv(false), bv(false), bv(false), iv(0), (if o.k == oSeq: iv(o.cur) else: Null), (if o.k == oSeq: iv(o.start) else: Null), (if o.k == oSeq: iv(o.inc) else: Null), iv(if o.estDdl: 0 else: 1), sv(if o.estDdl: "DATABASE" else: "OBJECT_OR_COLUMN")]
       if nm in ["objects", "all_objects", "sysobjects"] and o.k == oTable:
         for x in o.tbl.ixs: (if x.pk or x.uq: (var r = result.rows[^1]; r[0] = sv(x.name); r[1] = iv(hid(o.id, x.name)); r[4] = iv(o.id); r[5] = sv(if x.pk: "PK" else: "UQ"); r[6] = sv(if x.pk: "PRIMARY_KEY_CONSTRAINT" else: "UNIQUE_CONSTRAINT"); r[13] = r[5]; result.rows.add r))
-    if nm == "all_objects":   # objets système : beaucoup de scripts s'en servent comme générateur de lignes
-      for i in 1 .. 2200:
+    let noms = (if nm in ["all_objects", "system_objects", "all_views", "system_views"]: nomsVuesSys() else: @[])
+    if nm in ["system_objects", "system_views"]: result.rows = newRows()
+    if noms.len > 0:   # objets système : beaucoup de scripts s'en servent comme générateur de lignes
+      for i in 1 .. (if nm in ["all_views", "system_views"]: noms.len else: 2200):
         var r = newSeq[Value](result.cols.len)
-        r[0] = sv("sys_objet_" & align($i, 4, '0')); r[1] = iv(-i); r[3] = iv(4); r[4] = iv(0); r[5] = sv("V "); r[6] = sv("VIEW")
+        r[0] = sv(if i <= noms.len: noms[i - 1] else: "sys_objet_" & align($i, 4, '0')); r[1] = iv(-i); r[3] = iv(4); r[4] = iv(0); r[5] = sv("V "); r[6] = sv("VIEW")
         r[7] = iv(0); r[8] = iv(0); r[9] = bv(true); r[10] = bv(false); r[11] = bv(false); r[12] = iv(-i); r[13] = sv("V ")
         for k in [7, 8]: r[k] = dtv(srv.dbs["master"].created)
         for k in [14, 15, 17, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29]: r[k] = iv(0)
         result.rows.add r
-  of "columns", "all_columns", "syscolumns", "identity_columns", "computed_columns":
+  of "sequences":
+    result = mkRel("name;object_id i;principal_id i?;schema_id i;parent_object_id i;type c;type_desc;create_date d;modify_date d;is_ms_shipped b;is_published b;is_schema_published b;start_value w?;increment w?;minimum_value w?;maximum_value w?;is_cycling b;is_cached b;cache_size i?;system_type_id t;user_type_id i;precision t;scale t?;current_value w?;is_exhausted b;last_used_value w?")
+    for o in objs:
+      if o.k == oSeq:
+        let ts = o.typ
+        proc v(x: int64): Value = iv(x).marquer(ts)
+        result.rows.add @[sv(o.name), iv(o.id), Null, sid(o.schema), iv(0), sv("SO"), sv("SEQUENCE_OBJECT"), dtv(o.created), dtv(o.modified), bv(false), bv(false), bv(false), v(o.start), v(o.inc), v(o.mn), v(o.mx), bv(o.cycle), bv(true), Null, iv(sysTypeSys(o.typ)), iv(sysTypeId(o.typ)), iv(precSys(o.typ)), iv(echSys(o.typ)), v(o.cur), bv(false), (if o.used: v(o.cur) else: Null)]
+  of "columns", "all_columns", "system_columns", "syscolumns", "identity_columns", "computed_columns":
+    if nm != "syscolumns": (for o in db.objs.values: (if o.k == oType and o.tbl != nil: objs.add o))          # colonnes des types table
     result = mkRel("object_id i;name n?;column_id i;system_type_id t;user_type_id i;max_length s;precision t;scale t;collation_name n?;is_nullable b;is_ansi_padded b;is_rowguidcol b;is_identity b;is_computed b;is_filestream b;is_replicated b;is_xml_document b;default_object_id i;rule_object_id i;is_sparse b;is_column_set b;generated_always_type t;generated_always_type_desc;is_hidden b;is_masked b;definition x?;is_persisted b;seed_value B?;increment_value B?;last_value B?;id i;encryption_type i?;graph_type i?;xml_collection_id i;vector_dimensions i?;vector_base_type t?;vector_base_type_desc n?")
     for o in objs:
-      if o.k notin {oTable, oView}: continue
+      if o.k notin {oTable, oView, oType}: continue
       for i, c in colsOf(o):
         if nm == "identity_columns" and not c.identity or nm == "computed_columns" and not c.computed: continue
         let t = c.typ
@@ -243,18 +431,31 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
           of tReal: 24
           of tDateTime: 23
           of tDate: 10
-          of tDateTime2: 27
-          of tTime: 16
+          of tSmallDT: 16
+          of tDateTime2: 19 + (if t.scale > 0: t.scale + 1 else: 0)
+          of tDTO: 26 + (if t.scale > 0: t.scale + 1 else: 0)
+          of tTime: 8 + (if t.scale > 0: t.scale + 1 else: 0)
           else: t.prec
         let g = if c.gen == "START": 1 elif c.gen == "END": 2 else: 0
-        result.rows.add @[iv(o.id), sN(c.name), iv(i + 1), iv(sysTypeSys(t.id)), iv(sysTypeId(t.id)), iv(t.maxLen), iv(pr), iv(if t.id == tDateTime: 3 elif t.id in {tXml, tVector}: 0 else: t.scale), (if t.id in Strs: sv(t.collation(db)) else: Null), bv(c.nullable), bv(true), bv(c.rowGuid), bv(c.identity), bv(c.computed), bv(false), bv(false), bv(false),
-          iv(if c.def != nil and not c.computed: hid(o.id, c.defName) else: 0), iv(0), bv(false), bv(false), iv(g), sv(case g
+        result.rows.add @[iv(o.id), sN(c.name), iv(i + 1), iv(sysTypeSys(t)), iv(sysTypeId(t)), iv(t.maxLen), iv(pr), iv(if t.id == tDateTime: 3 elif t.id in {tXml, tVector}: 0 else: t.scale), (if t.id in Strs: sv(t.collation(db)) else: Null), bv(c.nullable), bv(true), bv(c.rowGuid), bv(c.identity), bv(c.computed), bv(false), bv(false), bv(false),
+          iv(if c.def != nil and not c.computed: hid(o.id, c.defName) else: 0), iv(0), bv(c.sparse), bv(c.jeu), iv(g), sv(case g
             of 1: "AS_ROW_START"
             of 2: "AS_ROW_END"
-            else: "NOT_APPLICABLE"), bv(false), bv(c.masque != ""), (if c.computed: sv("(" & c.def.text & ")") else: Null), bv(c.persisted), (if c.identity: iv(c.seed) else: Null), (if c.identity: iv(c.incr) else: Null), (if c.identity and o.tbl.idUsed: iv(o.tbl.lastId) else: Null), iv(o.id), Null, Null, iv(if t.id == tXml: t.scale else: 0), (if t.id == tVector: iv(t.len) else: Null), (if t.id == tVector: iv(t.scale) else: Null), (if t.id == tVector: sv(if t.scale == 1: "float16" else: "float32") else: Null)]
+            else: "NOT_APPLICABLE"), bv(false), bv(c.masque != ""), (if c.computed: sv(c.def.texteEntre) else: Null), bv(c.persisted), (if c.identity: iv(c.seed) else: Null), (if c.identity: iv(c.incr) else: Null), (if c.identity and o.tbl.idUsed: iv(o.tbl.lastId) else: Null), iv(o.id), Null, Null, iv(if t.id == tXml: t.scale else: 0), (if t.id == tVector: iv(t.len) else: Null), (if t.id == tVector: iv(t.scale) else: Null), (if t.id == tVector: sv(if t.scale == 1: "float16" else: "float32") else: Null)]
+    if nm == "system_columns": result.rows = newRows()
+    if nm in ["all_columns", "system_columns"]:
+      # colonnes des vues système
+      for k, v in nomsVuesSys():
+        let cs = (block: ({.cast(gcsafe).}: mkRel(vuesSys[v]).cols))
+        for j, c in cs:
+          let t = c.typ
+          var l = newSeqOfCap[Value](result.cols.len)
+          l.add [iv(-(k + 1)), sv(c.name), iv(j + 1), iv(sysTypeSys(t)), iv(sysTypeId(t)), iv(t.maxLen), iv(precSys(t)), iv(echSys(t)), (if t.id in Strs: sv(srv.cfg.collation) else: Null), bv(c.nullable)]
+          for q in l.len ..< result.cols.len: l.add (let y = result.cols[q]; if y.nullable: Null elif y.typ.id == tBit: bv(false) elif y.typ.id in Ints: iv(0) else: sv(""))
+          result.rows.add l
   of "masked_columns":
     result = mkRel("object_id i;name;column_id i;system_type_id t;is_masked b;masking_function")
-    for o in objs: (if o.k == oTable: (for i, c in o.tbl.cols: (if c.masque != "": result.rows.add @[iv(o.id), sv(c.name), iv(i + 1), iv(sysTypeId(c.typ.id)), bv(true), sv(c.masque)])))
+    for o in objs: (if o.k == oTable: (for i, c in o.tbl.cols: (if c.masque != "": result.rows.add @[iv(o.id), sv(c.name), iv(i + 1), iv(sysTypeId(c.typ)), bv(true), sv(c.masque)])))
   of "types", "systypes":
     result = mkRel("name;system_type_id t;user_type_id i;schema_id i;principal_id i?;max_length s;precision t;scale t;collation_name n?;is_nullable b;is_user_defined b;is_assembly_type b;default_object_id i;rule_object_id i;is_table_type b;xtype t;xusertype i")
     for t in Tid:
@@ -263,7 +464,7 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
       result.rows.add @[sv(q.baseName), iv(sysTypeSys(t)), iv(sysTypeId(t)), iv(4), Null, iv(if t in {tChar, tVarchar, tBinary, tVarbinary, tNChar, tNVarchar}: 8000 else: q.maxLen), iv(if t == tDec: 38 else: q.prec), iv(if t == tDec: 38 else: q.scale), (if t in Strs: sv(srv.cfg.collation) else: Null), bv(true), bv(false), bv(t in Geos), iv(0), iv(0), bv(false), iv(sysTypeSys(t)), iv(sysTypeId(t))]
       if t == tNVarchar: (var r = result.rows[^1]; r[0] = sv("sysname"); r[2] = iv(256); r[5] = iv(256); r[9] = bv(false); result.rows.add r)
       if t == tDec: (var r = result.rows[^1]; r[0] = sv("numeric"); r[1] = iv(108); r[2] = iv(108); result.rows.add r)
-    for o in db.objs.values: (if o.k == oType: result.rows.add @[sv(o.name), iv(sysTypeId(if o.tbl != nil: tTable else: o.typ.id)), iv(o.id), iv(1), Null, iv(o.typ.maxLen), iv(o.typ.prec), iv(o.typ.scale), Null, bv(true), bv(true), bv(false), iv(0), iv(0), bv(o.tbl != nil), iv(0), iv(o.id)])
+    for o in db.objs.values: (if o.k == oType: result.rows.add @[sv(o.name), iv(sysTypeId(if o.tbl != nil: tTable else: o.typ.id)), iv(o.id), iv(1), Null, iv(o.typ.maxLen), iv(o.typ.prec), iv(o.typ.scale), (if o.typ.id in Strs: sv(o.typ.collation(db)) else: Null), bv(not o.cycle), bv(true), bv(false), iv(0), iv(0), bv(o.tbl != nil), iv(0), iv(o.id)])
   of "vector_indexes", "spatial_indexes", "json_indexes", "json_index_paths":
     result = mkRel("object_id i;name;index_id i;type t;type_desc;is_unique b;is_disabled b;" & (case nm
       of "vector_indexes": "vector_index_type;distance_metric;build_parameters x?"
@@ -303,6 +504,7 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
       of "dm_db_index_usage_stats": mkRel("database_id i;object_id i;index_id i;user_seeks B;user_scans B;user_lookups B;user_updates B")
       of "key_constraints": mkRel("name;object_id i;principal_id i?;schema_id i;parent_object_id i;type c;type_desc;unique_index_id i;is_system_named b")
       else: mkRel("allocation_unit_id B;type t;type_desc;container_id B;data_space_id i;total_pages B;used_pages B;data_pages B")
+    for o in db.objs.values: (if o.k == oType and o.tbl != nil and nm in ["indexes", "index_columns", "key_constraints"]: objs.add o)
     for o in objs:
       if o.tbl == nil: continue
       let t = o.tbl
@@ -324,7 +526,7 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
       for x in l:
         let td = if x.id == 0: (0, "HEAP") elif x.genre == 'V': (8, "VECTOR") elif x.genre == 'G': (4, "SPATIAL") elif x.genre == 'J': (9, "JSON") elif x.column: (if x.clustered: (5, "CLUSTERED COLUMNSTORE") else: (6, "NONCLUSTERED COLUMNSTORE")) elif x.hashIx: (7, "NONCLUSTERED HASH") elif x.clustered: (1, "CLUSTERED") else: (2, "NONCLUSTERED")
         case nm
-        of "indexes", "sysindexes": result.rows.add @[iv(o.id), sN(x.name), iv(x.id), iv(td[0]), sv(td[1]), bv(x.unique), iv(1), bv(false), bv(x.pk), bv(x.uq), iv(0), bv(false), bv(x.disabled), bv(false), bv(true), bv(true), bv(x.filter != nil), (if x.filter == nil: Null else: sv("(" & x.filter.text & ")")), bv(false)]
+        of "indexes", "sysindexes": result.rows.add @[iv(o.id), sN(x.name), iv(x.id), iv(td[0]), sv(td[1]), bv(x.unique), iv(1), bv(false), bv(x.pk), bv(x.uq), iv(0), bv(false), bv(x.disabled), bv(false), bv(true), bv(true), bv(x.filter != nil), (if x.filter == nil: Null else: sv(x.filter.texteEntre)), bv(false)]
         of "index_columns":
           for i, k in x.keys: result.rows.add @[iv(o.id), iv(x.id), iv(i + 1), iv(k.c + 1), iv(i + 1), iv(0), bv(k.desc), bv(false), iv(0)]
           for i, k in x.incl: result.rows.add @[iv(o.id), iv(x.id), iv(x.keys.len + i + 1), iv(k + 1), iv(0), iv(0), bv(false), bv(true), iv(0)]
@@ -340,6 +542,9 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
         of "dm_db_index_usage_stats": result.rows.add @[iv(db.id), iv(o.id), iv(x.id), iv(x.seeks), iv(x.scans), iv(0), iv(x.updates)]
         of "key_constraints": (if x.pk or x.uq: result.rows.add @[sv(x.name), iv(hid(o.id, x.name)), Null, sid(o.schema), iv(o.id), sv(if x.pk: "PK" else: "UQ"), sv(if x.pk: "PRIMARY_KEY_CONSTRAINT" else: "UNIQUE_CONSTRAINT"), iv(x.id), bv(false)])
         else: (let pg = t.pages(t.live); result.rows.add @[iv(o.id * 1000 + x.id * 100 + 1), iv(1), sv("IN_ROW_DATA"), iv(o.id * 1000 + x.id * 100 + 1), iv(1), iv(pg), iv(pg), iv(pg)])
+    if result.rows.len == 0 and nm in ["partitions", "allocation_units"]:         # base sans table : SQL Server a toujours ses tables système
+      if nm == "partitions": result.rows.add @[iv(196608), iv(3), iv(1), iv(1), iv(196608), iv(0), iv(0), iv(0), sv("NONE")]
+      else: result.rows.add @[iv(196608), iv(1), sv("IN_ROW_DATA"), iv(196608), iv(1), iv(1), iv(1), iv(1)]
   of "foreign_keys", "foreign_key_columns":
     result = if nm == "foreign_keys": mkRel("name;object_id i;principal_id i?;schema_id i;parent_object_id i;type c;type_desc;create_date d;modify_date d;is_ms_shipped b;referenced_object_id i;key_index_id i;is_disabled b;is_not_for_replication b;is_not_trusted b;delete_referential_action t;delete_referential_action_desc;update_referential_action t;update_referential_action_desc;is_system_named b") else: mkRel("constraint_object_id i;constraint_column_id i;parent_object_id i;parent_column_id i;referenced_object_id i;referenced_column_id i")
     for o in objs:
@@ -360,17 +565,17 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
     result = mkRel("name;object_id i;principal_id i?;schema_id i;parent_object_id i;type c;type_desc;create_date d;modify_date d;parent_column_id i;definition x?;is_system_named b;is_disabled b;is_not_trusted b")
     for o in objs:
       if o.k != oTable: continue
-      if nm[0] == 'd': (for i, c in o.tbl.cols: (if c.def != nil and not c.computed: result.rows.add @[sv(c.defName), iv(hid(o.id, c.defName)), Null, sid(o.schema), iv(o.id), sv("D "), sv("DEFAULT_CONSTRAINT"), dtv(o.created), dtv(o.modified), iv(i + 1), sv("(" & c.def.text & ")"), bv(false), bv(false), bv(false)]))
-      else: (for c in o.tbl.checks: result.rows.add @[sv(c.name), iv(hid(o.id, c.name)), Null, sid(o.schema), iv(o.id), sv("C "), sv("CHECK_CONSTRAINT"), dtv(o.created), dtv(o.modified), iv(0), sv("(" & c.e.text & ")"), bv(false), bv(c.disabled), bv(false)])
+      if nm[0] == 'd': (for i, c in o.tbl.cols: (if c.def != nil and not c.computed: result.rows.add @[sv(c.defName), iv(hid(o.id, c.defName)), Null, sid(o.schema), iv(o.id), sv("D "), sv("DEFAULT_CONSTRAINT"), dtv(o.created), dtv(o.modified), iv(i + 1), sv(c.def.texteEntre), bv(false), bv(false), bv(false)]))
+      else: (for c in o.tbl.checks: result.rows.add @[sv(c.name), iv(hid(o.id, c.name)), Null, sid(o.schema), iv(o.id), sv("C "), sv("CHECK_CONSTRAINT"), dtv(o.created), dtv(o.modified), iv(0), sv(c.e.texteEntre), bv(false), bv(c.disabled), bv(false)])
   of "sql_modules", "all_sql_modules", "syscomments":
     result = mkRel("object_id i;definition x?;uses_ansi_nulls b;uses_quoted_identifier b;is_schema_bound b;execute_as_principal_id i?;id i;text x?")
-    for o in objs & ddls: (if o.text != "": (let t = (if s.texteVisible(db, o): sv(o.text) else: Null); result.rows.add @[iv(o.id), t, bv(true), bv(true), bv(false), Null, iv(o.id), t]))
+    for o in objs & ddls: (if o.text != "": (let t = (if s.texteVisible(db, o): sv(o.text) else: Null); result.rows.add @[iv(o.id), t, bv(true), bv(o.inc != TexteGuillemets), bv(false), Null, iv(o.id), t]))
   of "parameters", "all_parameters":
     result = mkRel("object_id i;name;parameter_id i;system_type_id t;user_type_id i;max_length s;precision t;scale t;is_output b;is_cursor_ref b;has_default_value b;is_readonly b;is_nullable b;default_value n?")
     for o in objs:
       if o.k notin {oProc, oFunc}: continue
-      if o.k == oFunc and o.st.s == "FN": (let t = o.st.ret; result.rows.add @[iv(o.id), sv(""), iv(0), iv(sysTypeId(t.id)), iv(sysTypeId(t.id)), iv(t.maxLen), iv(t.prec), iv(t.scale), bv(true), bv(false), bv(false), bv(false), bv(true), Null])
-      for i, p in o.st.params: result.rows.add @[iv(o.id), sv(p.name), iv(i + 1), iv(sysTypeId(p.typ.id)), iv(sysTypeId(p.typ.id)), iv(p.typ.maxLen), iv(p.typ.prec), iv(p.typ.scale), bv(p.output), bv(false), bv(p.def != nil), bv(p.readonly), bv(true), Null]
+      if o.k == oFunc and o.st.s == "FN": (let t = o.st.ret; result.rows.add @[iv(o.id), sv(""), iv(0), iv(sysTypeId(t)), iv(sysTypeId(t)), iv(t.maxLen), iv(t.prec), iv(t.scale), bv(true), bv(false), bv(false), bv(false), bv(true), Null])
+      for i, p in o.st.params: result.rows.add @[iv(o.id), sv(p.name), iv(i + 1), iv(sysTypeId(p.typ)), iv(sysTypeId(p.typ)), iv(p.typ.maxLen), iv(p.typ.prec), iv(p.typ.scale), bv(p.output), bv(false), bv(p.def != nil), bv(p.readonly), bv(true), Null]
   of "partition_functions", "partition_schemes", "partition_range_values":
     result = if nm == "partition_range_values": mkRel("function_id i;boundary_id i;parameter_id i;value n?") else: mkRel("name;function_id i;data_space_id i;type c;type_desc;fanout i;boundary_value_on_right b;create_date d;modify_date d")
     for o in db.objs.values:
@@ -427,9 +632,19 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
     let e = etat()
     for i in 0 ..< coeursMax: result.rows.add @[iv(i), iv(i), sv("VISIBLE ONLINE"), bv(true), iv(if i == 0: sessions.len else: int(i <= e.fils)), iv(int(i < e.actifs)), iv(if i == 0: e.attente else: 0)]
   of "configurations":
-    result = mkRel("configuration_id i;name;value i;minimum i;maximum i;value_in_use i;description;is_dynamic b;is_advanced b")
-    result.rows.add @[iv(1544), sv("max server memory (MB)"), iv(if srv.cfg.bufferMb > 0: srv.cfg.bufferMb else: 2147483647), iv(128), iv(2147483647), iv(if srv.cfg.bufferMb > 0: srv.cfg.bufferMb else: 2147483647), sv("Maximum size of server memory (MB)"), bv(true), bv(true)]
-    result.rows.add @[iv(1539), sv("max degree of parallelism"), iv(coeursMax), iv(0), iv(32767), iv(coeursMax), sv("maximum degree of parallelism"), bv(true), bv(true)]
+    result = mkRel("configuration_id i;name n35;value w?;minimum w?;maximum w?;value_in_use w?;description n255;is_dynamic b;is_advanced b")
+    for l in Reglages.splitLines:
+      let e = l.find(' ')
+      if e < 0: continue
+      let p = l[e + 1 .. ^1].split('|')
+      let v = iv(case p[3]
+        of "@dop": 0
+        of "@mem": (if srv.cfg.bufferMb > 0: srv.cfg.bufferMb else: 2147483647)
+        else: parseInt(p[3]))
+      result.rows.add @[iv(parseInt(l[0 ..< e])), sv(p[0]), v, iv(parseInt(p[1])), iv(parseInt(p[2])), v, sv(p[0]), bv(p[4] == "1"), bv(p[5] == "1")]
+  of "syslanguages":
+    result = mkRel("langid s;dateformat a3;datefirst t;upgrade i;name;alias;months n372;shortmonths n132;days n217;lcid i;msglangid s")
+    for x in Langues: result.rows.add @[iv(x[0]), sv(x[1]), iv(x[2]), iv(0), sv(x[3]), sv(x[4]), sv(x[5]), sv(x[6]), sv(x[7]), iv(x[8]), iv(x[8])]
   of "database_principals", "sysusers":
     result = mkRel("name;principal_id i;type c;type_desc;default_schema_name n?;create_date d;modify_date d;owning_principal_id i?;sid v?;is_fixed_role b;authentication_type i;authentication_type_desc;uid i;islogin b;issqlrole b")
     let moi = s.contexte(db)
@@ -483,9 +698,34 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
       of 'L': ligne(101, "SERVER_PRINCIPAL", p.maj, 0, p.who, p.by, p.perm, p.st)
       of 'S': ligne(100, "SERVER", 0, 0, p.who, p.by, p.perm, p.st)
       else: ligne(0, "DATABASE", 0, 0, p.who, p.by, p.perm, p.st)
-  of "database_files", "master_files", "filegroups", "data_spaces":
-    result = mkRel("database_id i;file_id i;type t;type_desc;name;physical_name;size i;max_size i;growth i;state_desc;data_space_id i;is_default b")
-    result.rows.add @[iv(db.id), iv(1), iv(0), sv("ROWS"), sv(if nm in ["filegroups", "data_spaces"]: "PRIMARY" else: db.name), sv(srv.cfg.dir / "journal.wal"), iv(1024), iv(-1), iv(8192), sv("ONLINE"), iv(1), bv(true)]
+  of "filegroups", "data_spaces":
+    result = mkRel("name;data_space_id i;type c;type_desc;is_default b;is_system b;filegroup_guid g?;log_filegroup_id i?;is_read_only b;is_autogrow_all_files b")
+    result.rows.add @[sv("PRIMARY"), iv(1), sv("FG"), sv("ROWS_FILEGROUP"), bv(true), bv(false), Null, Null, bv(false), bv(false)]
+    if nm == "data_spaces": (for o in db.objs.values: (if o.k == oPS: result.rows.add @[sv(o.name), iv(o.id), sv("PS"), sv("PARTITION_SCHEME"), bv(false), bv(false), Null, Null, bv(false), bv(false)]))
+  of "database_scoped_configurations":
+    result = mkRel("configuration_id i;name n60;value w?;value_for_secondary w?;is_value_default b")
+    for i, x in [("MAXDOP", 0), ("LEGACY_CARDINALITY_ESTIMATION", 0), ("PARAMETER_SNIFFING", 1), ("QUERY_OPTIMIZER_HOTFIXES", 0)]: result.rows.add @[iv(i + 1), sv(x[0]), iv(x[1]), Null, bv(true)]
+  of "dm_io_virtual_file_stats":
+    # le fichier est commun à toutes les bases : les lectures comptées sont celles du fil qui interroge
+    result = mkRel("database_id i;file_id i;sample_ms B;num_of_reads B;num_of_bytes_read B;io_stall_read_ms B;num_of_writes B;num_of_bytes_written B;io_stall_write_ms B;io_stall B;size_on_disk_bytes B;file_handle v?;io_stall_queued_read_ms B;io_stall_queued_write_ms B")
+    proc taille(f: string): Value = iv(try: getFileSize(f) except OSError: 0'i64)
+    for d in srv.dbs.values:
+      for (f, l, p) in [(1, physReads(), srv.cfg.dir / "donnees.sdb"), (2, 0, walPath(srv.walGen))]:
+        result.rows.add @[iv(d.id), iv(f), iv(0), iv(l), iv(l * 8192), iv(0), iv(0), iv(0), iv(0), iv(0), taille(p), Null, iv(0), iv(0)]
+  of "dm_db_file_space_usage":
+    result = mkRel("database_id i;file_id i;filegroup_id i;total_page_count B;allocated_extent_page_count B;unallocated_extent_page_count B;version_store_reserved_page_count B;user_object_reserved_page_count B;internal_object_reserved_page_count B;mixed_extent_page_count B;modified_extent_page_count B;distribution_id i")
+    var n = 0
+    for o in db.objs.values: (if o.k == oTable and o.tbl != nil: n += o.tbl.pages(o.tbl.live))
+    let tot = max(n, (try: getFileSize(srv.cfg.dir / "donnees.sdb").int div 8192 except OSError: 0))
+    result.rows.add @[iv(db.id), iv(1), iv(1), iv(tot), iv(n), iv(tot - n), iv(0), iv(n), iv(0), iv(0), iv(0), iv(0)]
+  of "database_files", "master_files":
+    # toutes les bases partagent le même fichier de données et le même journal
+    result = mkRel("database_id i;file_id i;type t;type_desc;name;physical_name;size i;max_size i;growth i;state_desc;data_space_id i;is_default b;is_percent_growth b;state t")
+    proc pages(f: string): Value = iv(try: max(1024'i64, getFileSize(f) div 8192) except OSError: 1024'i64)
+    let (fd, fj) = (srv.cfg.dir / "donnees.sdb", walPath(srv.walGen))
+    for d in (if nm == "master_files": toSeq(srv.dbs.values) else: @[db]):
+      result.rows.add @[iv(d.id), iv(1), iv(0), sv("ROWS"), sv(d.name), sv(fd), pages(fd), iv(-1), iv(8192), sv("ONLINE"), iv(1), bv(true), bv(false), iv(0)]
+      result.rows.add @[iv(d.id), iv(2), iv(1), sv("LOG"), sv(d.name & "_log"), sv(fj), pages(fj), iv(-1), iv(8192), sv("ONLINE"), iv(0), bv(false), bv(false), iv(0)]
   of "server_audits", "server_file_audits":
     result = mkRel("audit_id i;name;audit_guid;create_date d;modify_date d;principal_id i;type c;type_desc;on_failure t;on_failure_desc;is_state_enabled b;queue_delay i;predicate x?;max_file_size B;max_rollover_files i;max_files i;reserve_disk_space b;log_file_path x;log_file_name x")
     if s.aServeur("ALTER ANY SERVER AUDIT") or s.aServeur("VIEW SERVER STATE"):
@@ -508,7 +748,7 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
         if not det: result.rows.add @[iv(o.id), sv(o.name), dtv(o.created), dtv(o.modified), (if a == nil: Null else: sv(lireAudit(a).guid)), sv(x.audit), bv(x.actif)]
         else:
           for r in x.regles:
-            let c = (if r.cls == "OBJECT": (var p = initParser(r.nom); d.objs.getOrDefault(lc(p.qname.join(".")))) else: nil)
+            let c = (if r.cls == "OBJECT": d.objs.getOrDefault(lc(nomDe(r.nom).join("."))) else: nil)
             result.rows.add @[iv(o.id), sv(r.quoi), (if r.cls == "": sv(if b: "DATABASE" else: "SERVER") else: sv(if r.cls == "OBJECT": "OBJECT_OR_COLUMN" else: r.cls)), iv(if c != nil: c.id elif r.cls == "SCHEMA": d.schemaId(r.nom) else: 0),
               sv("SUCCESS AND FAILURE"), bv(r.cls == ""), sN(r.princ), sN(r.nom)]
   of "dm_audit_actions":
@@ -584,8 +824,50 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
   of "synonyms":
     result = mkRel("name;object_id i;principal_id i?;schema_id i;parent_object_id i;type c;type_desc;create_date d;modify_date d;is_ms_shipped b;is_published b;is_schema_published b;base_object_name")
     for o in objs: (if o.k == oSyn: result.rows.add @[sv(o.name), iv(o.id), Null, sid(o.schema), iv(0), sv("SN"), sv("SYNONYM"), dtv(o.created), dtv(o.modified), bv(false), bv(false), bv(false), sv(o.pf)])
-  of "extended_properties", "assemblies", "sql_expression_dependencies", "stats", "fulltext_indexes", "periods", "credentials", "symmetric_keys", "certificates", "table_types", "messages", "column_master_keys", "external_tables", "external_data_sources", "database_scoped_configurations", "plan_guides", "numbered_procedures":
-    result = mkRel("name;object_id i;schema_id i;type c;type_desc;major_id i;minor_id i;class t;value n?;parent_id i;stats_id i;user_type_id i;type_table_object_id i;base_object_name n?;principal_id i;referenced_id i?;referencing_id i;value_in_use n?;is_enabled b;message_id i;language_id s;text n?")
+  of "fn_helpcollations":
+    result = mkRel("name;description n1000")
+    for l in ["French", "French_100", "Latin1_General", "Latin1_General_100", "Modern_Spanish", "Modern_Spanish_100", "German_PhoneBook", "German_PhoneBook_100", "SQL_Latin1_General_CP1", "Danish_Norwegian", "Finnish_Swedish", "Polish", "Turkish", "Greek", "Cyrillic_General", "Arabic", "Hebrew", "Japanese", "Chinese_PRC", "Korean_Wansung"]:
+      for x in ["_BIN", "_BIN2", "_CI_AI", "_CI_AS", "_CS_AI", "_CS_AS"]:
+        if l.startsWith("SQL_") and x.startsWith("_BIN"): continue
+        result.rows.add @[sv(l & x), sv(l.replace("_", "-") & (if x.startsWith("_BIN"): ", binary sort" else: ", case-" & (if "CS" in x: "sensitive" else: "insensitive") & ", accent-" & (if "AI" in x: "insensitive" else: "sensitive")))]
+  of "time_zone_info":
+    result = mkRel("name;current_utc_offset n12;is_currently_dst b")
+    let u = (nowUtcTicks() - epochTicksP()) div TicksSec
+    for i, z in zones:
+      let d = i.decalage(u)
+      # l'heure d'été : le plus grand des deux décalages de l'année
+      let bas = min(i.decalage(u), min(i.decalage(u + 182 * 86400), i.decalage(u - 182 * 86400)))
+      result.rows.add @[sv(z.nom), sv((if d < 0: "-" else: "+") & align($(abs(d) div 60), 2, '0') & ":" & align($(abs(d) mod 60), 2, '0')), bv(d > bas)]
+  of "dm_os_host_info":
+    result = mkRel("host_platform;host_distribution;host_release;host_service_pack_level;host_sku i?;os_language_version i;host_architecture")
+    result.rows.add @[sv(when defined(windows): "Windows" else: "Linux"), sv(when defined(windows): "Windows" elif defined(macosx): "macOS" else: "Linux"), sv(""), sv(""), Null, iv(0), sv(when defined(arm64): "ARM64" else: "X64")]
+  of "extended_properties":
+    result = mkRel("class t;class_desc;major_id i;minor_id i;name;value w?")
+    for o in db.objs.values:
+      if o.k == oMsg and o.schema == "$prop":
+        result.rows.add @[iv(o.start), sv(case o.start
+          of 0: "DATABASE"
+          of 3: "SCHEMA"
+          of 6: "TYPE"
+          of 7: "INDEX"
+          else: "OBJECT_OR_COLUMN"), iv(o.cur), iv(o.inc), sv(o.pf), sv(o.text)]
+  of "messages":
+    result = mkRel("message_id i;language_id s;severity t;is_event_logged b;text x")
+    for o in srv.dbs["master"].objs.values: (if o.k == oMsg and o.schema == "$msg": result.rows.add @[iv(parseInt(o.name)), iv(1033), iv(o.start), bv(false), sv(o.text)])
+  of "stats", "stats_columns":
+    result = (if nm == "stats": mkRel("object_id i;name;stats_id i;auto_created b;user_created b;no_recompute b;has_filter b;filter_definition x?") else: mkRel("object_id i;stats_id i;stats_column_id i;column_id i"))
+    for o in objs:
+      if o.tbl == nil: continue
+      for x in o.tbl.ixs:
+        if x.genre != '\0' or x.column: continue
+        if nm == "stats": result.rows.add @[iv(o.id), sv(x.name), iv(x.id), bv(false), bv(false), bv(false), bv(x.filter != nil), (if x.filter == nil: Null else: sv(x.filter.texteEntre))]
+        else: (for i, k in x.keys: result.rows.add @[iv(o.id), iv(x.id), iv(i + 1), iv(k.c + 1)])
+  of "table_types":
+    result = mkRel("name;system_type_id t;user_type_id i;schema_id i;max_length s;is_user_defined b;is_table_type b;type_table_object_id i;is_memory_optimized b")
+    for o in db.objs.values: (if o.k == oType and o.tbl != nil: result.rows.add @[sv(o.name), iv(243), iv(o.id), iv(1), iv(-1), bv(true), bv(true), iv(o.id), bv(o.tbl.memOpt)])
+  of "fulltext_indexes":
+    result = mkRel("object_id i;unique_index_id i;fulltext_catalog_id i;is_enabled b;change_tracking_state c;change_tracking_state_desc;stoplist_id i")
+    for o in objs: (if o.tbl != nil and o.tbl.ftCols.len > 0: (var u = 0; (for x in o.tbl.ixs: (if u == 0 and x.unique: u = x.id)); result.rows.add @[iv(o.id), iv(u), iv(1), bv(true), sv("A"), sv("AUTO"), iv(0)]))
   else:
     if nm == "dm_exec_query_stats" or nm.startsWith("query_store_") or nm == "database_query_store_options":
       if nm != "dm_exec_query_stats": s.exigeBase("VIEW DATABASE STATE", db)
@@ -593,9 +875,69 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
     return nil
 
 # ---- procédures système ----
+const Rien0 = -999
+proc decrire(s: Sess, tsql, declares: string, fonction: bool): Rel =
+  ## sp_describe_first_result_set et la vue-fonction du même nom : colonnes du premier résultat d'un lot, sans l'exécuter
+  var trouve = false
+  var cs: seq[RCol]
+  proc premier(l: seq[Stmt], prof: int) =
+    for x in l:
+      if trouve or x == nil: return
+      case x.k
+      of sSelect:
+        if x.sel.into.len == 0 and not (x.sel.items.len > 0 and x.sel.items[0].setVar != ""): (cs = s.describe(x.sel, nil); trouve = true)
+      of sBlock: premier(x.body, prof)
+      of sIf, sTry: (premier(x.body, prof); premier(x.els, prof))
+      of sExec:
+        let o = (if x.name.len > 0: s.findObj(x.name) else: nil)
+        if o != nil and o.k == oProc and o.st != nil and prof < 8:
+          let fr = s.frame
+          s.frame = s.newFrame(o, "", s.frame)
+          for p in o.st.params: s.frame.vars[p.name] = VarBox(t: (if p.typName.len > 0: s.userType(p.typName) else: p.typ), v: Null)
+          try: premier(o.st.body, prof + 1) finally: s.frame = fr
+      else: discard
+  let (anc, fr) = (s.devine, s.frame)
+  var faute: SqlErr
+  s.devine = newTable[string, SqlType]()
+  s.frame = s.newFrame(nil, "", s.frame)
+  inc s.dry
+  try:
+    for p in paramDefs(declares): s.frame.vars[p.name] = VarBox(t: (if p.typName.len > 0: s.userType(p.typName) else: p.typ), v: Null)
+    premier(parseBatch(tsql), 0)
+  except SqlErr as e:
+    if not fonction: raise
+    faute = e
+  finally: (dec s.dry; s.devine = anc; s.frame = fr)
+  let r = mkRel("is_hidden b;column_ordinal i;name n?;is_nullable b;system_type_id i;system_type_name n?;max_length s;precision t;scale t;collation_name n?;user_type_id i?;user_type_database n?;user_type_schema n?;user_type_name n?;assembly_qualified_type_name n?;xml_collection_id i?;xml_collection_database n?;xml_collection_schema n?;xml_collection_name n?;is_xml_document b;is_case_sensitive b;is_fixed_length_clr_type b;source_server n?;source_database n?;source_schema n?;source_table n?;source_column n?;is_identity_column b?;is_part_of_unique_key b?;is_updateable b?;is_computed_column b?;is_sparse_column_set b?;ordinal_in_order_by_list s?;order_by_list_length s?;order_by_is_descending s?;tds_type_id i;tds_length i;tds_collation_id i?;tds_collation_sort_id t?")
+  for i, c in cs:
+    let t = c.typ
+    let tx = t.id in Strs
+    let xmlTexte = t.id == tNVarchar and c.name.startsWith("XML_F52E2B61-")        # FOR XML sans TYPE : SQL Server l'annonce ntext
+    let (ti, tl) = tdsDe(t, c.nullable)
+    var oc = octetsColl(t.collN)
+    if oc == "": oc = octetsColl(collDe(s.db.collation).n)
+    if oc.len < 5: oc = repeat('\0', 5)
+    let bc = (if c.tbl != nil and c.ob > 0 and c.ob <= c.tbl.cols.len: c.tbl.cols[c.ob - 1] else: nil)
+    r.rows.add @[bv(false), iv(i + 1), sN(c.name), bv(c.nullable), iv(if xmlTexte: 99 else: sysTypeId(t)), sv(if xmlTexte: "ntext" else: t.typeName), iv(t.maxLen), iv(precSys(t)), iv(echSys(t)), (if tx: sv(collation(t, s.db)) else: Null),
+      Null, Null, Null, Null, Null, Null, Null, Null, Null, bv(false), bv(tx and (t.coll and CollCS) != 0), bv(false), Null, Null, Null, Null, Null,
+      bv(c.ident), Null, bv(bc != nil and not bc.computed and not c.ident), bv(bc != nil and bc.computed), bv(false), Null, Null, Null, iv(ti), iv(tl), (if tx: iv(oc[0].int or oc[1].int shl 8 or oc[2].int shl 16 or oc[3].int shl 24) else: Null), (if tx: iv(oc[4].int) else: Null)]
+  if not fonction: (let k = r.cols.len - 5; swap(r.cols[k], r.cols[k - 1]))          # la procédure ne range pas ces deux colonnes comme la fonction
+  if fonction:
+    r.cols.add mkRel("error_number i?;error_severity i?;error_state i?;error_message n?;error_type i?;error_type_desc n60?").cols
+    let n = r.cols.len
+    var o = newRows()
+    if faute != nil:
+      var l = newSeq[Value](n)
+      l[0] = bv(false); l[1] = iv(0)
+      l[n - 6] = iv(faute.num); l[n - 5] = iv(faute.sev); l[n - 4] = iv(faute.state); l[n - 3] = sv(faute.msg); l[n - 2] = iv(2); l[n - 1] = sv("SYNTAX")
+      o.add l
+    for k in 0 ..< r.rows.len: (var l = r.rows[k]; (for _ in 1 .. 6: l.add Null); o.add l)
+    r.rows = o
+  r
+proc cataloguePilotes(s: Sess, nm: string, a: proc(i: int, n: string): string, donne: proc(i: int, n: string): bool): int
 proc sysProc(s: Sess, nm: string, args: seq[Arg]): int =
   proc a(i: int, n = ""): string =
-    for x in args: (if x.name == n and n != "": return toStr(x.v, x.t))
+    for x in args: (if n != "" and ciEq(x.name, n): return (if x.v.isNull: "" else: toStr(x.v, x.t)))
     if i < args.len and args[i].name == "": toStr(args[i].v, args[i].t) else: ""
   proc q(sql: string) = s.sendRel(s.execSelect(parseBatch(sql)[0].sel, nil, newCtx(s)))
   proc e(x: string): string = "'" & x.replace("'", "''") & "'"
@@ -604,8 +946,9 @@ proc sysProc(s: Sess, nm: string, args: seq[Arg]): int =
   if not s.estSysadmin:
     if nm.startsWith("sp_debug") or nm in ["sp_atlas_compacter", "sp_configure"]: s.interdit
     if nm in ["sp_atlas_verrous", "sp_atlas_transactions", "sp_atlas_temporaires", "sp_lock"]: s.exigeServeur("VIEW SERVER STATE")
-    if nm == "sp_rename": (let q = (var p = initParser(a(0, "@objname")); p.qname); let t = (if a(2, "@objtype").toUpperAscii in ["COLUMN", "INDEX"]: q[0 ..< ^1] else: q); (if t.len > 0: s.exigeAlter(s.db, s.findObj(t), "")))
+    if nm == "sp_rename": (let q = nomDe(a(0, "@objname")); let t = (if a(2, "@objtype").toUpperAscii in ["COLUMN", "INDEX"]: q[0 ..< ^1] else: q); (if t.len > 0: s.exigeAlter(s.db, s.findObj(t), "")))
   if s.gererLies(nm, proc(i: int, n: string): string = a(i, n), proc(i: int, n: string): bool = (i < args.len and args[i].name == "" and not args[i].v.isNull) or args.anyIt(it.name == n and not it.v.isNull)): return 0
+  if (let r = s.cataloguePilotes(nm, proc(i: int, n: string): string = a(i, n), proc(i: int, n: string): bool = (i < args.len and args[i].name == "" and not args[i].v.isNull) or args.anyIt(ciEq(it.name, n) and not it.v.isNull)); r != low(int)): return r
   case nm
   of "sp_linkedservers": (q("select name as SRV_NAME, provider as SRV_PROVIDERNAME, product as SRV_PRODUCT, data_source as SRV_DATASOURCE, provider_string as SRV_PROVIDERSTRING, location as SRV_LOCATION, catalog as SRV_CAT from sys.servers order by name"); return 0)
   of "sp_helplinkedsrvlogin": (q("select s.name as [Linked Server], p.name as [Local Login], l.uses_self_credential as [Is Self Mapping], l.remote_name as [Remote Login] from sys.linked_logins l join sys.servers s on s.server_id = l.server_id left join sys.server_principals p on p.principal_id = l.local_principal_id" & (if a(0, "@rmtsrvname") == "": "" else: " where s.name = " & e(a(0, "@rmtsrvname")))); return 0)
@@ -646,8 +989,7 @@ proc sysProc(s: Sess, nm: string, args: seq[Arg]): int =
   of "sp_helpsrvrolemember": q("select r.name as ServerRole, u.name as MemberName from sys.server_role_members m join sys.server_principals r on r.principal_id = m.role_principal_id join sys.server_principals u on u.principal_id = m.member_principal_id order by 1, 2"); return 0
   of "sp_helprotect": q("select isnull(schema_name(o.schema_id), '.') as Owner, isnull(o.name, '.') as Object, g.name as Grantee, b.name as Grantor, p.state_desc as ProtectType, p.permission_name as Action, isnull(c.name, '.') as [Column] from sys.database_permissions p join sys.database_principals g on g.principal_id = p.grantee_principal_id join sys.database_principals b on b.principal_id = p.grantor_principal_id left join sys.objects o on p.class = 1 and o.object_id = p.major_id left join sys.columns c on p.class = 1 and p.minor_id > 0 and c.object_id = p.major_id and c.column_id = p.minor_id order by 1, 2, 3"); return 0
   of "sp_rename":
-    var p = initParser(a(0, "@objname"))
-    let o = p.qname
+    let o = nomDe(a(0, "@objname"))
     let nw = a(1, "@newname")
     let ty0 = a(2, "@objtype").toUpperAscii
     let ses = s
@@ -691,8 +1033,7 @@ proc sysProc(s: Sess, nm: string, args: seq[Arg]): int =
     s.sink.info(15477, 1, 0, "Caution: Changing any part of an object name could break scripts and stored procedures.", 1, "sp_rename")
     return 0
   of "sp_helptext":
-    var p = initParser(a(0, "@objname"))
-    let o = s.findObj(p.qname)
+    let o = s.findObj(nomDe(a(0, "@objname")))
     if o != nil and not s.estSysadmin and not s.aObjet("VIEW DEFINITION", s.db, o).ok: raise err(15197, "There is no text for object '" & a(0, "@objname") & "'.")
     if o == nil: raise err(15009, "The object '" & a(0, "@objname") & "' does not exist in database '" & s.db.name & "' or is invalid for this operation.")
     if o.chiffre: raise err(15471, "The text for object '" & a(0, "@objname") & "' is encrypted.")
@@ -706,14 +1047,10 @@ proc sysProc(s: Sess, nm: string, args: seq[Arg]): int =
       q("select c.name as Column_name, t.name as Type, iif(c.is_computed = 1, 'yes', 'no') as Computed, c.max_length as Length, c.precision as Prec, c.scale as Scale, iif(c.is_nullable = 1, 'yes', 'no') as Nullable, c.collation_name as Collation from sys.columns c join sys.types t on t.user_type_id = c.user_type_id where c.object_id = object_id(" & e(a(0, "@objname")) & ") order by c.column_id")
     return 0
   of "sp_databases": q("select name as DATABASE_NAME, 0 as DATABASE_SIZE, cast(null as varchar(254)) as REMARKS from sys.databases"); return 0
-  of "sp_tables", "sp_tables_ex": q("select TABLE_CATALOG as TABLE_QUALIFIER, TABLE_SCHEMA as TABLE_OWNER, TABLE_NAME, iif(TABLE_TYPE = 'VIEW', 'VIEW', 'TABLE') as TABLE_TYPE, cast(null as varchar(254)) as REMARKS from INFORMATION_SCHEMA.TABLES" & (if a(0, "@table_name") != "": " where TABLE_NAME like " & e(a(0, "@table_name")) else: "") & " order by 4, 1, 2, 3"); return 0
-  of "sp_columns", "sp_columns_100": q("select TABLE_CATALOG as TABLE_QUALIFIER, TABLE_SCHEMA as TABLE_OWNER, TABLE_NAME, COLUMN_NAME, cast(0 as smallint) as DATA_TYPE, DATA_TYPE as TYPE_NAME, isnull(CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION) as PRECISION, CHARACTER_OCTET_LENGTH as LENGTH, cast(NUMERIC_SCALE as smallint) as SCALE, cast(10 as smallint) as RADIX, cast(iif(IS_NULLABLE = 'YES', 1, 0) as smallint) as NULLABLE, cast(null as varchar(254)) as REMARKS, COLUMN_DEFAULT as COLUMN_DEF, ORDINAL_POSITION, IS_NULLABLE from INFORMATION_SCHEMA.COLUMNS where TABLE_NAME = " & e(a(0, "@table_name")) & " order by ORDINAL_POSITION"); return 0
-  of "sp_pkeys": q("select TABLE_CATALOG as TABLE_QUALIFIER, TABLE_SCHEMA as TABLE_OWNER, TABLE_NAME, COLUMN_NAME, cast(ORDINAL_POSITION as smallint) as KEY_SEQ, CONSTRAINT_NAME as PK_NAME from INFORMATION_SCHEMA.KEY_COLUMN_USAGE where TABLE_NAME = " & e(a(0, "@table_name"))); return 0
   of "sp_who", "sp_who2": q("select session_id as spid, status, login_name as loginame, host_name as hostname, blocking_session_id as blk, db_name(database_id) as dbname, command as cmd from sys.dm_exec_sessions"); return 0
   of "sp_spaceused":
     if a(0, "@objname") == "": q("select db_name() as database_name, '0 MB' as database_size, '0 MB' as [unallocated space]"); return 0
-    var p = initParser(a(0, "@objname"))
-    let t = s.findTbl(p.qname)
+    let t = s.findTbl(nomDe(a(0, "@objname")))
     if t == nil: raise err(15009, "The object '" & a(0, "@objname") & "' does not exist in database '" & s.db.name & "' or is invalid for this operation.")
     checkpoint()
     var b, x = 0'i64
@@ -763,25 +1100,88 @@ proc sysProc(s: Sess, nm: string, args: seq[Arg]): int =
     for i, x in args: (if x.name == "@value" or x.name == "" and i == 1: v = nu(x.v))
     s.ctxSess[c] = (v, a(2, "@read_only") in ["1", "True", "true"])
     return 0
-  of "sp_configure", "sp_updatestats", "sp_recompile", "sp_dboption", "sp_addextendedproperty", "sp_updateextendedproperty", "sp_dropextendedproperty", "sp_refreshview", "sp_fulltext_database", "sp_reset_connection", "sp_tableoption", "sp_autostats", "sp_estimate_data_compression_savings", "sp_settriggerorder":
+  of "sp_configure", "sp_updatestats", "sp_recompile", "sp_dboption", "sp_refreshview", "sp_fulltext_database", "sp_reset_connection", "sp_tableoption", "sp_autostats", "sp_estimate_data_compression_savings", "sp_settriggerorder":
     if nm notin ["sp_reset_connection"]: s.sink.info(50000, 1, 0, nm & " : acceptée sans effet.", 1, "")
     return 0
+  of "sp_addextendedproperty", "sp_updateextendedproperty", "sp_dropextendedproperty":
+    let nom = a(0, "@name")
+    let dec = (if nm == "sp_dropextendedproperty": 1 else: 2)
+    proc niv(k: int): tuple[t, n: string] = (a(dec + 2 * k, "@level" & $k & "type").toUpperAscii, a(dec + 2 * k + 1, "@level" & $k & "name"))
+    var (cls, maj, mnr) = (0, 0, 0)
+    let (n0, n1, n2) = (niv(0), niv(1), niv(2))
+    proc introuvable() = raise err(15135, "Object is invalid. Extended properties are not permitted on '" & [n0.n, n1.n, n2.n].filterIt(it != "").join(".") & "', or the object does not exist.")
+    if n0.t in ["SCHEMA", "USER"]:
+      let k = s.db.schemas.mapIt(lc(it)).find(lc(n0.n))
+      if k < 0: introuvable()
+      cls = 3; maj = k + 1
+      if n1.t != "":
+        let o = (if n1.t == "TYPE": s.db.objs.getOrDefault("$type." & lc(n1.n)) else: s.db.objs.getOrDefault(okey(n0.n, n1.n)))
+        if o == nil: introuvable()
+        cls = (if n1.t == "TYPE": 6 else: 1); maj = o.id
+        if n2.t == "COLUMN":
+          let k = (if o.tbl != nil: o.tbl.colIdx(n2.n) else: s.viewCols(o).mapIt(lc(it.name)).find(lc(n2.n)))
+          if k < 0: introuvable()
+          mnr = k + 1
+        elif n2.t == "INDEX":
+          if o.tbl != nil: (for x in o.tbl.ixs: (if ciEq(x.name, n2.n): mnr = x.id))
+          if mnr == 0: introuvable()
+          cls = 7
+        elif n2.t == "PARAMETER":
+          for i, p in o.st.params: (if ciEq(p.name, n2.n): mnr = i + 1)
+          if mnr == 0: introuvable()
+          cls = 2
+        elif n2.t in ["CONSTRAINT", "TRIGGER"]:
+          if n2.t == "TRIGGER": (let t = s.db.objs.getOrDefault(okey(n0.n, n2.n)); (if t == nil: introuvable()); maj = t.id)
+          else: maj = hid(o.id, n2.n)
+    elif n0.t != "": introuvable()
+    let cle = $cls & "." & $maj & "." & $mnr & "." & lc(nom)
+    let vieux = s.db.objs.getOrDefault(okey("$prop", cle))
+    if nm == "sp_addextendedproperty" and vieux != nil: raise err(15233, "Property cannot be added. Property '" & nom & "' already exists for '" & [n0.n, n1.n, n2.n].filterIt(it != "").join(".") & "'.")
+    if nm != "sp_addextendedproperty" and vieux == nil: raise err(15217, "Property cannot be updated or deleted. Property '" & nom & "' does not exist for '" & [n0.n, n1.n, n2.n].filterIt(it != "").join(".") & "'.")
+    s.atomic:
+      if nm == "sp_dropextendedproperty": s.delObj(s.db, okey("$prop", cle))
+      else: s.addObj(s.db, Obj(id: (if vieux != nil: vieux.id else: newId()), k: oMsg, schema: "$prop", name: cle, pf: nom, text: a(1, "@value"), start: cls, cur: maj, inc: mnr, created: nowTicks(), modified: nowTicks()))
+    return 0
   of "sp_describe_first_result_set":
-    let cs = (let l = parseBatch(a(0, "@tsql")); var rr: seq[RCol]; (for x in l: (if x.k == sSelect and x.sel.into.len == 0: (rr = s.describe(x.sel, nil); break))); rr)
-    # même jeu de colonnes et même ordre que SQL Server : bcp et les pilotes les lisent par leur rang
-    let r = mkRel("is_hidden b;column_ordinal i;name n?;is_nullable b;system_type_id i;system_type_name n?;max_length s;precision t;scale t;collation_name n?;user_type_id i?;user_type_database n?;user_type_schema n?;user_type_name n?;assembly_qualified_type_name n?;xml_collection_id i?;xml_collection_database n?;xml_collection_schema n?;xml_collection_name n?;is_xml_document b;is_case_sensitive b;is_fixed_length_clr_type b;source_server n?;source_database n?;source_schema n?;source_table n?;source_column n?;is_identity_column b?;is_part_of_unique_key b?;is_updateable b?;is_computed_column b?;is_sparse_column_set b?;ordinal_in_order_by_list s?;order_by_list_length s?;order_by_is_descending s?;tds_type_id i;tds_length i;tds_collation_id i?;tds_collation_sort_id t?")
-    for i, c in cs:
-      let t = c.typ
-      let tx = t.id in Strs
-      let (ti, tl) = tdsDe(t, c.nullable)
-      let bc = (if c.tbl != nil and c.ob > 0 and c.ob <= c.tbl.cols.len: c.tbl.cols[c.ob - 1] else: nil)
-      r.rows.add @[bv(false), iv(i + 1), sN(c.name), bv(c.nullable), iv(sysTypeId(t.id)), sv(t.typeName), iv(t.maxLen), iv(t.prec), iv(t.scale), (if tx: sv(collation(t, s.db)) else: Null),
-        Null, Null, Null, Null, Null, Null, Null, Null, Null, bv(false), bv(tx and (t.coll and CollCS) != 0), bv(false), Null, Null, Null, Null, Null,
-        bv(c.ident), Null, bv(bc != nil and not bc.computed and not c.ident), bv(bc != nil and bc.computed), bv(false), Null, Null, Null, iv(ti), iv(tl), (if tx: iv(0x00D0040C) else: Null), (if tx: iv(0) else: Null)]
+    s.sendRel(s.decrire(a(0, "@tsql"), a(1, "@params"), false)); return 0
+  of "xp_instance_regread", "xp_regread", "xp_instance_regwrite", "xp_regwrite", "xp_instance_regenumvalues":
+    # les outils de SQL Server lisent la configuration dans la base de registre : réponses tirées de celle du serveur
+    if nm.endsWith("write") or nm.endsWith("values"): return 0
+    let v = (case lc(a(2, "@value_name"))
+      of "backupdirectory": sv((if srv.cfg.sauveDir != "": srv.cfg.sauveDir else: srv.cfg.dir))
+      of "defaultdata", "defaultlog", "sqldataroot", "sqlpath": sv(srv.cfg.dir)
+      of "loginmode": iv(2)
+      of "auditlevel": iv(2)
+      of "numerrorlogs": iv(6)
+      of "tcpport": sv($srv.cfg.port)
+      of "objectname": sv("sonaliwan")
+      else: Null)
+    for i, x in args: (if x.box != nil: x.box.v = (if v.isNull: v elif x.box.t.id in Strs + {tVariant}: sv(toStr(v, ty(tNVarchar))) elif v.kind == vInt and x.box.t.id in Ints: v else: Null))
+    if not args.anyIt(it.box != nil) and not v.isNull: (let r = mkRel("Value;Data n?"); r.rows.add @[sv(a(2, "@value_name")), sv(toStr(v, ty(tNVarchar)))]; s.sendRel(r))
+    return 0
+  of "sp_get_sqlagent_properties":
+    let r = mkRel("auto_start i;msx_server_name n?;sqlagent_type i;startup_account n?;sqlserver_restart i;jobhistory_max_rows i;jobhistory_max_rows_per_job i;errorlog_file n255?;errorlogging_level i;errorlog_recipient n30?;monitor_autostart i;local_host_server n?;job_shutdown_timeout i;cmdexec_account v?;regular_connections i;host_login_name n?;host_login_password v?;login_timeout i;idle_cpu_percent i;idle_cpu_duration i;oem_errorlog i;sysadmin_only i?;email_profile n64?;email_save_in_sent_folder i;cpu_poller_enabled i;alert_replace_runtime_tokens i")
+    r.rows.add @[iv(1), Null, iv(1), sv("sonaliwan"), iv(1), iv(1000), iv(100), Null, iv(3), Null, iv(0), Null, iv(15), Null, iv(0), Null, Null, iv(30), iv(10), iv(600), iv(0), Null, Null, iv(0), iv(0), iv(0)]
     s.sendRel(r); return 0
+  of "sp_help_category":
+    let c = (case a(0, "@class").toUpperAscii
+      of "ALERT": 2
+      of "OPERATOR": 3
+      else: 1)
+    q("select category_id, " & (if a(3, "@suffix") == "1": "case category_type when 1 then N'LOCAL' else N'NONE' end" else: "category_type") & " as category_type, name from msdb.dbo.syscategories where category_class = " & $c & " order by category_type, name"); return 0
+  of "sp_help_operator":
+    q("select id, name, enabled, email_address, 0 as last_email_date, 0 as last_email_time, cast(null as nvarchar(100)) as pager_address, 0 as last_pager_date, 0 as last_pager_time, 0 as weekday_pager_start_time, 0 as weekday_pager_end_time, 0 as saturday_pager_start_time, 0 as saturday_pager_end_time, 0 as sunday_pager_start_time, 0 as sunday_pager_end_time, 0 as pager_days, cast(null as nvarchar(100)) as netsend_address, 0 as last_netsend_date, 0 as last_netsend_time, N'[Uncategorized]' as category_name from msdb.dbo.sysoperators order by name"); return 0
+  of "sp_help_alert", "sp_help_proxy", "sp_help_targetserver", "sp_help_targetservergroup", "sp_msx_get_account", "sp_help_notification", "sp_enum_proxy_for_subsystem", "sp_getprocessorusage":
+    return 0
+  of "xp_qv", "xp_fixeddrives", "xp_enumerrorlogs", "sp_enumerrorlogs", "xp_readerrorlog", "sp_readerrorlog", "sp_enum_oledb_providers", "xp_enum_oledb_providers", "sp_helpextendedproc", "xp_logininfo":
+    return 0
   of "xp_msver", "sp_server_info":
     let r = mkRel("Index s;Name;Internal_Value i?;Character_Value n?")
-    r.rows = @[@[iv(1), sv("ProductName"), Null, sv("sonaliwan SQL Server")], @[iv(2), sv("ProductVersion"), iv(983040), sv(srv.cfg.version)]]
+    let mem = srv.cfg.memPhys
+    let l = @[("ProductName", Rien0, "sonaliwan SQL Server"), ("ProductVersion", 983040, srv.cfg.version), ("Language", 1036, "Français (France)"), ("Platform", Rien0, "NT x64"), ("Comments", Rien0, "SQL"), ("CompanyName", Rien0, "sonaliwan.fr"), ("FileDescription", Rien0, "sonaliwan SQL Server"),
+      ("FileVersion", Rien0, srv.cfg.version), ("InternalName", Rien0, "SERVEUR"), ("LegalCopyright", Rien0, "AGPL-3.0-only"), ("LegalTrademarks", Rien0, ""), ("OriginalFilename", Rien0, "serveur"), ("PrivateBuild", Rien0, ""), ("SpecialBuild", 0, ""), ("WindowsVersion", 0, (when defined(windows): "Windows" elif defined(macosx): "macOS" else: "Linux")),
+      ("ProcessorCount", coeursMachine(), $coeursMachine()), ("ProcessorActiveMask", (1 shl min(coeursMachine(), 30)) - 1, ""), ("ProcessorType", 8664, ""), ("PhysicalMemory", int(mem div 1048576), $(mem div 1048576) & " (" & $mem & ")"), ("Product ID", Rien0, "")]
+    for i, x in l: (if a(0, "@optname") == "" or ciEq(a(0, "@optname"), x[0]): r.rows.add @[iv(i + 1), sv(x[0]), (if x[1] == Rien0: Null else: iv(x[1])), sN(x[2])])
     s.sendRel(r); return 0
   of "sp_lock": q("select request_session_id as spid, resource_database_id as dbid, resource_associated_entity_id as ObjId, 0 as IndId, iif(resource_type = 'OBJECT', 'TAB', resource_type) as Type, resource_description as Resource, request_mode as Mode, request_status as Status from sys.dm_tran_locks" & (if a(0, "@spid1") != "": " where request_session_id = " & $parseInt(a(0, "@spid1")) else: "") & " order by 1, 3, 5"); return 0
   # ---- extensions du moteur ----
@@ -936,5 +1336,8 @@ proc sysProc(s: Sess, nm: string, args: seq[Arg]): int =
 proc catalogView*(s: Sess, schema, name: string): Rel =
   ## les vues du catalogue lisent l'état des autres sessions : celles-ci sont arrêtées à un point sûr pendant ce temps
   arreter()
-  try: s.vueCatalogue(schema, name)
+  try:
+    result = s.vueCatalogue(schema, name)
+    if schema == "sys" or result != nil and schema == "dbo" or lc(name).startsWith("sys") and schema == "dbo" and lc(name) in vuesSys: result = completer(lc(name), result)
+    elif schema == "dbo" and s.db.name == "msdb": (if lc(name) in ["backupset", "backupmediafamily", "backupmediaset", "restorehistory"]: result = historiqueSauves(lc(name)); result = completer("msdb." & lc(name), result))
   finally: repartir()

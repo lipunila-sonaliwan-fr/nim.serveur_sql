@@ -191,7 +191,7 @@ template suivre(s: Sess, st: Stmt, body: untyped) =
     let (hr, hp, ha) = (s.nread, physReads(), s.attenteUs)
     let sonde = (if s.aSonder(st): StatNode() else: nil)
     let (on, nd) = (s.statsOn, s.node)
-    if sonde != nil: (s.statsOn = true; s.node = sonde)
+    if sonde != nil: (s.sonde = not on; s.statsOn = true; s.node = sonde)
     let ht = getMonoTime()
     let hc = cpuPris()
     var faute = true
@@ -200,7 +200,7 @@ template suivre(s: Sess, st: Stmt, body: untyped) =
       faute = false
     finally:
       let us = max(0'i64, (getMonoTime() - ht).inMicroseconds)
-      if sonde != nil: (s.statsOn = on; s.node = nd; sonde.ns = us * 1000)
+      if sonde != nil: (s.sonde = false; s.statsOn = on; s.node = nd; sonde.ns = us * 1000)
       try: s.noter(st, us, s.nread - hr, physReads() - hp, s.attenteUs - ha, faute, (if faute: nil else: sonde), (cpuPris() - hc) div 1000)
       except SqlErr: discard
 
@@ -230,7 +230,7 @@ proc sauverHisto*() =
   for k in 0 .. 3: b.add chr(int((c shr (8 * k)) and 255))
   try:
     writeFile(cheminHisto() & ".tmp", b)
-    moveFile(cheminHisto() & ".tmp", cheminHisto())
+    remplacer(cheminHisto() & ".tmp", cheminHisto())
   except IOError, OSError: discard            # disque plein : l'historique attendra
 proc chargerHisto*(): string =
   ## renvoie un avertissement si le fichier est inutilisable
@@ -303,10 +303,10 @@ proc vuesHisto(s: Sess, nm: string): Rel =
     withLock vHisto: (for x in histo.values: (if ciEq(x.base, db.name): (for c in x.ivs: vus.incl c.debut)))
     for d in vus: result.rows.add @[iv(d div Heure), dt(d), dt(d + Heure)]
   of "database_query_store_options":
-    result = mkRel("desired_state s;desired_state_desc;actual_state s;actual_state_desc;readonly_reason i;current_storage_size_mb B;flush_interval_seconds B;interval_length_minutes B;max_storage_size_mb B;stale_query_threshold_days B;query_capture_mode_desc")
+    result = mkRel("desired_state s;desired_state_desc;actual_state s;actual_state_desc;readonly_reason i;current_storage_size_mb B;flush_interval_seconds B;interval_length_minutes B;max_storage_size_mb B;stale_query_threshold_days B;query_capture_mode_desc;query_capture_mode s;size_based_cleanup_mode s;size_based_cleanup_mode_desc;max_plans_per_query B;wait_stats_capture_mode s;wait_stats_capture_mode_desc")
     let on = srv.cfg.histoMax > 0
     let t = (try: getFileSize(cheminHisto()) except OSError, IOError: 0'i64)
-    result.rows.add @[iv(if on: 2 else: 0), sv(if on: "READ_WRITE" else: "OFF"), iv(if on: 2 else: 0), sv(if on: "READ_WRITE" else: "OFF"), iv(0), iv(t div 1048576), iv(60), iv(60), iv(0), iv(srv.cfg.histoJours), sv("ALL")]
+    result.rows.add @[iv(if on: 2 else: 0), sv(if on: "READ_WRITE" else: "OFF"), iv(if on: 2 else: 0), sv(if on: "READ_WRITE" else: "OFF"), iv(0), iv(t div 1048576), iv(60), iv(60), iv(1000), iv(srv.cfg.histoJours), sv("ALL"), iv(1), iv(1), sv("AUTO"), iv(200), iv(0), sv("OFF")]
   else: return nil
 proc texteDe(s: Sess, h: Value): Rel =
   ## sys.dm_exec_sql_text(@handle)

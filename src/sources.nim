@@ -5,10 +5,10 @@
 import std/[os, strutils, algorithm]
 proc lire(racine: string): seq[(string, string)] {.compileTime.} =
   var noms: seq[string]
-  for d in ["src", "tests"]:
+  for d in ["src", "tests", "tests/comparaison"]:
     for k, p in walkDir(racine & "/" & d, relative = true):
       let n = p.replace('\\', '/')
-      if k == pcFile and (n.endsWith(".nim") or d == "src" and n.endsWith(".cfg") or d == "tests" and n.endsWith(".py")): noms.add d & "/" & n
+      if k == pcFile and (n.endsWith(".nim") or d == "src" and n.endsWith(".cfg") or d == "tests" and n.endsWith(".py") or n.endsWith(".sql")): noms.add d & "/" & n
   for n in ["LICENSE.txt", "LICENSE-documentation.txt", "LEGAL.md", "LISEZMOI.md", "nim.cfg", "serveur.ini", "serveur_sql_nim.nimble"]:
     if fileExists(racine & "/" & n): noms.add n
   noms.sort

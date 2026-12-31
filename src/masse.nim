@@ -69,6 +69,7 @@ proc ouvrirTexte(chemin: string, o: OptsMasse): Lecteur =
     of "1200", "WIDECHAR": 1200
     of "1201": 1201
     of "28591": 1252
+    elif o.code.allCharsInSet(Digits) and o.code.len in 3 .. 5 and connue(parseInt(o.code)): parseInt(o.code)
     else: raise err(2775, "The code page " & o.code & " is not supported by the server."))
   var t = newString(3)
   t.setLen result.f.readBuffer(addr t[0], 3)
@@ -81,11 +82,13 @@ proc codePage(o: OptsMasse): int =
   of "ACP", "1252", "28591": 1252
   of "65001", "UTF-8", "UTF8": 65001
   of "", "RAW", "OEM", "WIDECHAR", "1200": 0
+  elif o.code.allCharsInSet(Digits) and o.code.len in 3 .. 5 and connue(parseInt(o.code)): parseInt(o.code)
   else: raise err(2775, "The code page " & o.code & " is not supported by the server.")
 proc fermer(l: Lecteur) = (if l != nil and l.f != nil: (l.f.close; l.f = nil))
 proc texte(l: Lecteur, a, b: int): string =
   result = l.tampon[a ..< b]
-  if l.code == 1252 or l.code in [0, 65001] and validateUtf8(result) >= 0: result = de1252(result)
+  if l.code > 0 and connue(l.code): result = deCp(result, l.code)
+  elif l.code in [0, 65001] and validateUtf8(result) >= 0: result = de1252(result)
 template est(t, m: string, i: int): bool = (i + m.len <= t.len and t[i] == m[0] and (m.len == 1 or t.continuesWith(m, i)))
 proc suivante(l: Lecteur, r: var seq[Champ]): bool =
   ## la ligne suivante, découpée ; faux à la fin

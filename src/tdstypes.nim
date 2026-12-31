@@ -2,9 +2,8 @@
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 ## Éléments du protocole TDS communs au serveur et à la console : textes, lecture des types et des valeurs.
 import std/[strutils, unicode]
-import valeurs
+import valeurs, codepages
 
-proc fromCp*(s: string): string = de1252(s)
 proc u16*(s: string): string =
   result = newStringOfCap(s.len * 2)
   for r in runes(s):
@@ -67,14 +66,14 @@ proc rdType*(r: Rdr, tv: var seq[tuple[n: string, t: SqlType]]): SqlType =
   of 0x6D: (if r.n(1) == 4: ty(tReal) else: ty(tFloat))
   of 0x6E: (if r.n(1) == 4: ty(tSmallMoney) else: ty(tMoney))
   of 0x6F: (if r.n(1) == 4: ty(tSmallDT) else: ty(tDateTime))
-  of 0x6A, 0x6C, 0x37, 0x3F: (discard r.n(1); let p = r.n(1); ty(tDec, 0, p, r.n(1)))
+  of 0x6A, 0x6C, 0x37, 0x3F: (discard r.n(1); let p = r.n(1); ty(tDec, ord(k == 0x6C or k == 0x3F), p, r.n(1)))
   of 0x24: (discard r.n(1); ty(tGuid))
-  of 0xA7, 0xAF: (let n = r.n(2); discard r.nb(5); ty((if k == 0xA7: tVarchar else: tChar), (if n == 65535: -1 else: n)))
+  of 0xA7, 0xAF: (let n = r.n(2); let p = pageTds(r.nb(5)); ty((if k == 0xA7: tVarchar else: tChar), (if n == 65535: -1 else: n), p))
   of 0xE7, 0xEF: (let n = r.n(2); discard r.nb(5); ty((if k == 0xE7: tNVarchar else: tNChar), (if n == 65535: -1 else: n div 2)))
   of 0xA5, 0xAD: (let n = r.n(2); ty((if k == 0xA5: tVarbinary else: tBinary), (if n == 65535: -1 else: n)))
   of 0x27, 0x2F: ty(tVarchar, r.n(1), 1)
   of 0x25, 0x2D: ty(tVarbinary, r.n(1), 1)
-  of 0x23: (discard r.n(4); discard r.nb(5); ty(tText))
+  of 0x23: (discard r.n(4); let p = pageTds(r.nb(5)); ty(tText, 0, p))
   of 0x63: (discard r.n(4); discard r.nb(5); ty(tNText))
   of 0x22: (discard r.n(4); ty(tImage))
   of 0xF1: ((if r.n(1) == 1: (discard r.bv8; discard r.bv8; let l = r.n(2); discard r.nb(l * 2))); ty(tXml))
@@ -129,7 +128,7 @@ proc rdRaw*(b: string, t: SqlType): Value =
     if b.len < 8 or b[0] != '\xA9': raise err(42210, "The vector header is not valid.")
     binv(b[8 .. ^1])
   of tJson: sv(b)
-  of tVarchar, tChar, tText: sv(fromCp(b))
+  of tVarchar, tChar, tText: sv(deCp(b, (if t.prec > 1: t.prec else: 1252)))
   else: sv(from16(b))
 proc rdVal*(r: Rdr, t: SqlType, fixed: bool, inRow = false): Value =
   if fixed:
@@ -184,7 +183,7 @@ proc rdVal*(r: Rdr, t: SqlType, fixed: bool, inRow = false): Value =
       of 0x3E: ty(tFloat)
       of 0x3B: ty(tReal)
       of 0x3D: ty(tDateTime)
-      of 0x6A, 0x6C: ty(tDec, 0, pr[0].ord, pr[1].ord)
+      of 0x6A, 0x6C: ty(tDec, ord(bt == 0x6C), pr[0].ord, pr[1].ord)
       of 0xA7, 0xAF: ty(tVarchar)
       of 0xA5, 0xAD: ty(tVarbinary)
       of 0x24: ty(tGuid)

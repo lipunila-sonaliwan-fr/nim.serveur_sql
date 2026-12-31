@@ -1,6 +1,6 @@
 # Compiler le serveur et la console :  nimble build -d:release
 # Aucune dépendance : seule la bibliothèque standard de Nim est utilisée.
-version       = "1.16.0"
+version       = "1.20.0"
 author        = "Jean-Marc QUERE"
 description   = "Serveur SQL en Nim pur, compatible avec le protocole TDS de SQL Server 2019, et sa console"
 license       = "AGPL-3.0-only"

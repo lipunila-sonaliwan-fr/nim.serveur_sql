@@ -6,12 +6,13 @@ const PrecT = [tGeog, tGeom, tVariant, tXml, tDTO, tDateTime2, tDateTime, tSmall
 proc rk(t: Tid): int = (let i = PrecT.find(t); if i < 0: 99 else: i)
 proc asDec(t: SqlType): SqlType =
   case t.id
-  of tDec, tMoney, tSmallMoney: ty(tDec, 0, t.prec, t.scale)
-  of tBig: ty(tDec, 0, 19, 0)
-  of tInt, tNull: ty(tDec, 0, 10, 0)
-  of tSmall: ty(tDec, 0, 5, 0)
-  of tTiny: ty(tDec, 0, 3, 0)
-  of tBit: ty(tDec, 0, 1, 0)
+  of tDec: ty(tDec, t.len, t.prec, t.scale)
+  of tMoney, tSmallMoney: ty(tDec, 0, t.prec, t.scale)
+  of tBig: ty(tDec, 1, 19, 0)
+  of tInt, tNull: ty(tDec, 1, 10, 0)
+  of tSmall: ty(tDec, 1, 5, 0)
+  of tTiny: ty(tDec, 1, 3, 0)
+  of tBit: ty(tDec, 1, 1, 0)
   else: ty(tDec, 0, 38, 6)
 proc common*(a, b: SqlType): SqlType =
   if a.id == tNull: return b
@@ -25,10 +26,11 @@ proc common*(a, b: SqlType): SqlType =
       result.coll = collChoix(a.coll, b.coll)
       result.collN = (if result.coll == a.coll: a.collN else: b.collN)
     if tXml in {a.id, b.id}: result = ty(tXml)
+  elif w.id == tDec and (a.id in Strs) != (b.id in Strs): result = asDec(w)         # un texte prend la précision du décimal
   elif w.id == tDec:
     let (x, y) = (asDec(a), asDec(b))
     let s = max(x.scale, y.scale)
-    result = ty(tDec, 0, min(38, max(x.prec - x.scale, y.prec - y.scale) + s), s)
+    result = ty(tDec, min(x.len, y.len), min(38, max(x.prec - x.scale, y.prec - y.scale) + s), s)       # numeric seulement si les deux le sont
   elif a.id in Bins and b.id in Bins: result.len = (if a.len < 0 or b.len < 0: -1 else: max(a.len, b.len))
   elif a.id in Dates and b.id in Dates: result.scale = max(a.scale, b.scale)
 proc cls(t: Tid): int =
@@ -94,10 +96,13 @@ proc castCE*(s: Sess, a: CE, t: SqlType, style = 0, tryIt = false): CE =
     result.cn = a.cn
     if a.t.coll != 0: result = result.marquer(a.t.coll); result.t.collN = a.t.collN
 proc castCE0(s: Sess, a: CE, t: SqlType, style = 0, tryIt = false): CE =
-  result = CE(t: t, nullable: a.nullable or tryIt, konst: a.konst)
+  result = CE(t: t, nullable: true, konst: a.konst)          # une conversion est toujours annoncée annulable, comme SQL Server
   let (f, ft, oa) = (a.f, a.t, oper(a))
   if a.konst and not tryIt:
-    try: return konstCE(convertTo(f(nil), ft, t, style), t)
+    try:
+      result = konstCE(convertTo(f(nil), ft, t, style), t)
+      result.nullable = true
+      return
     except SqlErr, NilAccessDefect: discard
   let nd = s.node
   if tryIt:
@@ -108,9 +113,10 @@ proc castCE0(s: Sess, a: CE, t: SqlType, style = 0, tryIt = false): CE =
   elif nd != nil and s.statsOn:
     result.f = proc(c: Ctx): Value = (atomicInc nd.conv; var x: Value; convertTo(oa.lire(c, x)[], ft, t, style))
   else: result.f = proc(c: Ctx): Value = (var x: Value; convertTo(oa.lire(c, x)[], ft, t, style))
-proc same(a, b: SqlType): bool = a.id == b.id and a.len == b.len and a.scale == b.scale and a.prec == b.prec
+proc same(a, b: SqlType): bool = a.id == b.id and (a.len == b.len or a.id == tDec) and a.scale == b.scale and a.prec == b.prec
 proc toT(s: Sess, a: CE, t: SqlType): CE =
-  if a.t.id == tNull or same(a.t, t) or t.id in {tNull, tVariant}: (result = a; result.t = t; (if a.t.id in Strs and t.id in Strs: (result.t.coll = a.t.coll; result.t.collN = a.t.collN))) else: result = s.castCE(a, t)
+  if t.id == tVariant and a.t.id notin {tNull, tVariant}: (let (f, t0) = (a.f, a.t); result = a; result.t = t; result.f = proc(c: Ctx): Value = f(c).marquer(t0))
+  elif a.t.id == tNull or same(a.t, t) or t.id in {tNull, tVariant}: (result = a; result.t = t; (if a.t.id in Strs and t.id in Strs: (result.t.coll = a.t.coll; result.t.collN = a.t.collN))) else: result = s.castCE(a, t)
 
 proc canon(s: Sess, e: Expr, sc: Scope): string
 proc findIn(sc: Scope, p: seq[string]): int =
@@ -134,6 +140,7 @@ proc resolveCol*(sc: Scope, p: seq[string], strict = true): tuple[lvl, idx: int,
         let k = "c" & $x.level & "." & $i
         if k in x.slots:
           var c = b.cols[i]
+          if x.partiel: c.nullable = true
           return (x.level, x.slots[k].i, c)
         if strict: raise err(8120, "Column '" & p.join(".") & "' is invalid in the select list because it is not contained in either an aggregate function or the GROUP BY clause.")
         return (x.level, -1, b.cols[i])
@@ -179,6 +186,22 @@ proc walk(e: Expr, f: proc(e: Expr): bool) =
     for o in e.over.ord: walk(o.e, f)
 
 proc ovf(t: SqlType) = raise err(8115, "Arithmetic overflow error converting expression to data type " & t.baseName & ".")
+proc decEnt(k: CE): SqlType =
+  ## une constante entière vaut numeric(nombre de chiffres, 0), comme SQL Server
+  if k.konst and k.t.id == tInt:
+    let v = (try: k.f(nil) except SqlErr, NilAccessDefect: Null)
+    if v.kind == vInt: return ty(tDec, 1, max(1, ($abs(v.i)).len), 0)
+  k.t
+proc communs(a: openArray[CE]): SqlType =
+  ## type commun de plusieurs expressions
+  result = ty(tNull)
+  for x in a: result = common(result, x.t)
+  if result.id == tDec:
+    result = ty(tNull)
+    for x in a: result = common(result, (if x.t.id in Ints: x.decEnt else: x.t))
+proc decSom(ent, sc: int): SqlType =
+  ## somme et différence : la partie entière passe avant les décimales
+  if ent + sc + 1 <= 38: ty(tDec, 0, ent + sc + 1, sc) else: ty(tDec, 0, 38, max(0, min(sc, 38 - ent)))
 proc decCap(p, sc: int): SqlType =
   if p <= 38: ty(tDec, 0, p, sc) else: ty(tDec, 0, 38, max(min(sc, 6), sc - (p - 38)))
 proc decaler(s: Sess, gauche: bool, a0, n0: CE): CE =
@@ -241,7 +264,7 @@ proc arith(s: Sess, op: string, a0, b0: CE): CE =
   let (ca, cb) = (cls(a.t.id), cls(b.t.id))
   if op == "+" and (ca == 2 or ca == 0) and (cb == 2 or cb == 0) and (ca == 2 or cb == 2):
     let u = a.t.id in NStrs or b.t.id in NStrs
-    let l = if a.t.len < 0 or b.t.len < 0: -1 else: min(a.t.len + b.t.len, (if u: 4000 else: 8000))
+    let l = if a.t.len < 0 or b.t.len < 0: -1 else: min((if ca == 0: 1 else: a.t.len) + (if cb == 0: 1 else: b.t.len), (if u: 4000 else: 8000))
     let (oa, ob) = (oper(a), oper(b))
     let cut = l > 0 and a.t.len + b.t.len > l
     let noNull = s.concatNullOff
@@ -260,7 +283,7 @@ proc arith(s: Sess, op: string, a0, b0: CE): CE =
     return
   if op == "+" and ca == 3 and cb == 3:
     let (f, g) = (a.f, b.f)
-    return CE(t: ty(tVarbinary, (if a.t.len < 0 or b.t.len < 0: -1 else: a.t.len + b.t.len)), nullable: true, f: proc(c: Ctx): Value =
+    return CE(t: ty(tVarbinary, (if a.t.len < 0 or b.t.len < 0: -1 else: a.t.len + b.t.len)), nullable: a.nullable or b.nullable, f: proc(c: Ctx): Value =
       let x = f(c)
       let y = g(c)
       if x.isNull or y.isNull: Null else: binv(x.s[] & y.s[]))
@@ -319,13 +342,13 @@ proc arith(s: Sess, op: string, a0, b0: CE): CE =
     of "&": fn = bini(iv(x and y))
     of "|": fn = bini(iv(x or y))
     else: fn = bini(iv(x xor y))
-    return CE(f: fn, t: t, nullable: nul or op in ["/", "%"], konst: a.konst and b.konst)
+    return CE(f: fn, t: t, nullable: nul or op notin ["&", "|", "^"], konst: a.konst and b.konst)
   if t.id in {tFloat, tReal}:
     let (cf, cg) = (a.t.id notin {tFloat, tReal}, b.t.id notin {tFloat, tReal})
     let (ta, tb) = (a.t, b.t)
     let rl = t.id == tReal
     let o = op[0]
-    return CE(t: t, nullable: nul or op == "/", konst: a.konst and b.konst, f: proc(c: Ctx): Value =
+    return CE(t: t, nullable: nul, konst: a.konst and b.konst, f: proc(c: Ctx): Value =
       var x = f(c)
       if x.kind == vNull: return Null
       var y = g(c)
@@ -345,22 +368,20 @@ proc arith(s: Sess, op: string, a0, b0: CE): CE =
   if t.id in Decs:
     # une constante entière vaut decimal(nombre de chiffres, 0), comme SQL Server
     proc dt(e: CE): SqlType =
-      if e.konst and e.t.id == tInt:
-        let v = e.f(nil)
-        if v.kind == vInt: return ty(tDec, 0, max(1, ($abs(v.i)).len), 0)
-      asDec(e.t)
+      asDec(e.decEnt)
     let (x, y) = (dt(a), dt(b))
     let money = t.id in {tMoney, tSmallMoney}
-    let rt = if money: t else: (case op
-      of "+", "-": decCap(max(x.prec - x.scale, y.prec - y.scale) + max(x.scale, y.scale) + 1, max(x.scale, y.scale))
+    var rt = if money: t else: (case op
+      of "+", "-": decSom(max(x.prec - x.scale, y.prec - y.scale), max(x.scale, y.scale))
       of "*": decCap(x.prec + y.prec + 1, x.scale + y.scale)
       of "/": decCap(x.prec - x.scale + y.scale + max(6, x.scale + y.prec + 1), max(6, x.scale + y.prec + 1))
       else: ty(tDec, 0, min(x.prec - x.scale, y.prec - y.scale) + max(x.scale, y.scale), max(x.scale, y.scale)))
+    if not money: rt.len = min(x.len, y.len)
     let sc = rt.scale
     let o = op[0]
     let pmax = rt.prec
     let (oa, ob) = (oper(a), oper(b))
-    return CE(t: rt, nullable: nul or op == "/", konst: a.konst and b.konst, f: proc(c: Ctx): Value =
+    return CE(t: rt, nullable: true, konst: a.konst and b.konst, f: proc(c: Ctx): Value =
       var t1, t2: Value
       let p = oa.lire(c, t1)
       if p.kind == vNull: return Null
@@ -619,6 +640,7 @@ proc compile*(s: Sess, e: Expr, sc: Scope): CE =
   ## compile, et donne au texte obtenu la collation de ses opérandes : COLLATE d'abord, puis colonne
   let avant = collVue
   collVue = (0'i16, 0'i16, 0'i8)
+  if s.devine != nil: s.deviner(e, sc)
   result = s.compile0(e, sc)
   if result.t.id notin Strs:
     collVue = avant
@@ -637,11 +659,12 @@ proc compile0(s: Sess, e: Expr, sc: Scope): CE =
     let k = s.canon(e, sc)
     if k in sc.slots:
       let (i, l) = (sc.slots[k].i, sc.level)
-      return CE(t: sc.slots[k].t, nullable: true, niv: l, col: i + 1, f: proc(c: Ctx): Value = c.cur[l][][i])
+      return CE(t: sc.slots[k].t, nullable: k notin sc.sures, niv: l, col: i + 1, f: proc(c: Ctx): Value = c.cur[l][][i])
   case e.k
   of ekLit: return konstCE(e.val, e.typ)
   of ekVar:
     if e.s.startsWith("@@"): return s.compFunc(e, sc)
+    if s.devine != nil and e.s notin s.frame.vars: return CE(t: s.devine.getOrDefault(e.s), nullable: true, f: proc(c: Ctx): Value = Null)
     let b = s.findVar(e.s)
     return CE(t: b.t, nullable: true, bx: b, f: proc(c: Ctx): Value = b.v)
   of ekCol:
@@ -662,8 +685,16 @@ proc compile0(s: Sess, e: Expr, sc: Scope): CE =
     return s.arith(e.op, a, b)
   of ekUn:
     let a = s.compile(e.a[0], sc)
-    if e.op == "-": return s.arith("-", konstCE(iv(0), (if a.t.id in Ints: a.t else: ty(tInt))), a)
+    if e.op == "-":
+      if a.konst and a.t.id == tDec and a.t.scale == 0 and a.t.prec == 10:
+        let v = a.f(nil)
+        if v.kind == vDec and $v.d == "2147483648": return konstCE(iv(-2147483648), ty(tInt))      # le plus petit int s'écrit ainsi
+      result = s.arith("-", konstCE(iv(0), (if a.t.id in Ints: a.t else: ty(tInt))), a)
+      result.nullable = a.nullable
+      if a.t.id == tDec: result = s.toT(result, a.t)
+      return
     let f = a.f
+    if a.t.id == tBit: return CE(t: a.t, nullable: a.nullable, f: proc(c: Ctx): Value = (let x = f(c); if x.isNull: Null else: bv(x.i == 0)))
     return CE(t: a.t, nullable: a.nullable, f: proc(c: Ctx): Value = (let x = f(c); if x.isNull: Null else: iv(not x.i)))
   of ekAnd, ekOr:
     let (f, g) = (s.compile(e.a[0], sc).f, s.compile(e.a[1], sc).f)
@@ -700,9 +731,17 @@ proc compile0(s: Sess, e: Expr, sc: Scope): CE =
       if a.isNull or b.isNull: Null else: bv(not n))
   of ekLike:
     let vs = ty(tNVarchar, -1)
-    let oa = oper(s.toT(s.compile(e.a[0], sc), vs))
-    let ob = oper(s.toT(s.compile(e.a[1], sc), vs))
+    let (ca, cb) = (s.compile(e.a[0], sc), s.compile(e.a[1], sc))
+    # entre deux textes non Unicode, les blancs à la fin de la valeur ne comptent pas
+    let court = ca.t.id notin NStrs and cb.t.id notin NStrs
+    let oa = oper(s.toT(ca, vs))
+    let ob = oper(s.toT(cb, vs))
     let h = if e.a.len > 2: s.compile(e.a[2], sc).f else: nil
+    proc va(x, y: string, es: Rune, he: bool, k: int16): bool =
+      result = likeMatch(x, y, es, he, k)
+      if not result and court and x.len > 0 and x[^1] == ' ':
+        var q = x
+        while not result and q.len > 0 and q[^1] == ' ': (q.setLen q.len - 1; result = likeMatch(q, y, es, he, k))
     let n = e.neg
     if h == nil and e.a[1].k == ekLit and e.a[1].val.kind == vStr:
       let y = e.a[1].val
@@ -713,7 +752,7 @@ proc compile0(s: Sess, e: Expr, sc: Scope): CE =
         if x[].isNull: return Null
         let k = collChoix(x.aux, y.aux)
         let r = (if (k and (CollCS or CollBin)) == 0: m.essai(x.s[]) else: -1)
-        bv((if r >= 0: r == 1 else: likeMatch(x.s[], y.s[], Rune(0), false, k)) != n))
+        bv((if r == 1 or r == 0 and not (court and x.s[].len > 0 and x.s[][^1] == ' '): r == 1 else: va(x.s[], y.s[], Rune(0), false, k)) != n))
     return CE(t: ty(tBit), nullable: true, f: proc(c: Ctx): Value =
       var t1, t2: Value
       let x = oa.lire(c, t1)
@@ -721,7 +760,7 @@ proc compile0(s: Sess, e: Expr, sc: Scope): CE =
       if x[].isNull or y[].isNull: return Null
       var es = Rune(0)
       if h != nil: es = h(c).s[].runeAt(0)
-      bv(likeMatch(x.s[], y.s[], es, h != nil, collChoix(x.aux, y.aux)) != n))
+      bv(va(x.s[], y.s[], es, h != nil, collChoix(x.aux, y.aux)) != n))
   of ekInList:
     let x = s.compile(e.a[0], sc)
     var t = x.t
@@ -829,9 +868,10 @@ proc compile0(s: Sess, e: Expr, sc: Scope): CE =
     var i = 0
     while i + 1 < e.a.len:
       cs.add s.compile(e.a[i], sc)
-      vs.add s.compile(e.a[i+1], sc); t = common(t, vs[^1].t); i += 2
+      vs.add s.compile(e.a[i+1], sc); i += 2
     var el = konstCE(Null, ty(tNull))
-    if i < e.a.len: el = s.compile(e.a[i], sc); t = common(t, el.t)
+    if i < e.a.len: el = s.compile(e.a[i], sc)
+    t = communs(vs & el)
     var fc, fv0: seq[Fn]
     var nul = el.nullable
     for k in 0 ..< cs.len: fc.add cs[k].f; fv0.add s.toT(vs[k], t).f; nul = nul or vs[k].nullable
@@ -1075,12 +1115,30 @@ proc sub(x: string, st, n: int): string =
   unicode.runeSubStr(x, min(a - 1, x.runeLen), l)
 proc trimEnd(x: string): string = x.strip(leading = false, chars = {' '})
 proc errOr(s: Sess, f: proc(e: SqlErr): Value): Value = (if s.errs.len == 0: Null else: f(s.errs[^1]))
+proc precSys(t: SqlType): int =
+  case t.id
+  of tInt: 10
+  of tBig: 19
+  of tSmall: 5
+  of tTiny: 3
+  of tBit: 1
+  of tFloat: 53
+  of tReal: 24
+  of tDateTime: 23
+  of tSmallDT: 16
+  of tDate: 10
+  of tDateTime2: 19 + (if t.scale > 0: t.scale + 1 else: 0)
+  of tTime: 8 + (if t.scale > 0: t.scale + 1 else: 0)
+  of tDTO: 26 + (if t.scale > 0: t.scale + 1 else: 0)
+  of tDec, tMoney, tSmallMoney: t.prec
+  else: 0
+proc echSys(t: SqlType): int = (if t.id == tDateTime: 3 elif t.id in {tDec, tMoney, tSmallMoney, tTime, tDateTime2, tDTO}: t.scale else: 0)
 proc serverProp(s: Sess, p: string): Value =
   case p.toLowerAscii
   of "productversion": sv(srv.cfg.version)
   of "productlevel": sv("RTM")
   of "edition": sv("AGPL-3.0-only (64-bit)")
-  of "engineedition": iv(4)
+  of "engineedition": iv(3)
   of "servername", "machinename", "computernamephysicalnetbios": sv(srv.cfg.serverName)
   of "instancename": Null
   of "collation": sv(srv.cfg.collation)
@@ -1109,12 +1167,27 @@ proc alea(): var Rand =
     aleaRng = (if urandom(g): initRand(cast[int64](g)) else: initRand())
     aleaPret = true
   aleaRng
+proc morceauxNom(s: string): seq[string] =
+  ## les parties d'un nom à points ; entre crochets ou guillemets, un point fait partie du nom
+  var (o, i) = ("", 0)
+  while i < s.len:
+    if s[i] in {'[', '"'} and o == "":
+      let f = (if s[i] == '[': ']' else: '"')
+      inc i
+      while i < s.len:
+        if s[i] == f: (if i + 1 < s.len and s[i + 1] == f: inc i else: break)
+        o.add s[i]; inc i
+    elif s[i] == '.': (result.add o; o = "")
+    else: o.add s[i]
+    inc i
+  result.add o
 proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
   let ses = s
   let n = e.s.toUpperAscii
   let nv = ty(tNVarchar, 4000)
   let vm = ty(tNVarchar, -1)
   proc k0(t: SqlType, f: proc(): Value): CE = CE(t: t, nullable: true, f: proc(c: Ctx): Value = f())
+  proc sur(k: CE): CE = (result = k; result.nullable = false)            # jamais nul
   if e.s == "\1dans":
     let k = s.filtres[e.slot]
     let f = s.compile(e.a[0], sc).f
@@ -1146,10 +1219,10 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
       if key(@[v]) in k.h: bv(not n) elif k.nul: Null else: bv(n))
   if e.k == ekVar:
     case n
-    of "@@ROWCOUNT": return k0(ty(tInt), proc(): Value = iv(ses.rowcount))
-    of "@@ERROR": return k0(ty(tInt), proc(): Value = iv(ses.lastErr))
-    of "@@TRANCOUNT": return k0(ty(tInt), proc(): Value = iv(ses.tran))
-    of "@@IDENTITY": return k0(ty(tDec, 0, 38, 0), proc(): Value = (if ses.derniereId.isNull: Null else: dv(decOf(ses.derniereId.i))))
+    of "@@ROWCOUNT": return sur(k0(ty(tInt), proc(): Value = iv(ses.rowcount)))
+    of "@@ERROR": return sur(k0(ty(tInt), proc(): Value = iv(ses.lastErr)))
+    of "@@TRANCOUNT": return sur(k0(ty(tInt), proc(): Value = iv(ses.tran)))
+    of "@@IDENTITY": return k0(ty(tDec, 1, 38, 0), proc(): Value = (if ses.derniereId.isNull: Null else: dv(decOf(ses.derniereId.i))))
     of "@@VERSION": return k0(nv, proc(): Value = sv(versionText()))
     of "@@SERVERNAME", "@@SERVICENAME": return k0(ty(tNVarchar, 128), proc(): Value = sv(if n == "@@SERVERNAME": srv.cfg.serverName else: "MSSQLSERVER"))
     of "@@SPID": return k0(ty(tSmall), proc(): Value = iv(ses.id))
@@ -1171,7 +1244,7 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
     let o = s.findObj(e.parts)
     if o == nil or o.k != oSeq: raise err(208, "Invalid object name '" & e.parts.join(".") & "'.")
     s.exige("UPDATE", s.resolve(e.parts).db, o)
-    return k0(o.typ, proc(): Value =
+    return sur(k0(o.typ, proc(): Value =
       if o.used: o.cur += o.inc
       else:
         o.cur = o.start
@@ -1181,14 +1254,16 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
         o.cur = (if o.inc > 0: o.mn else: o.mx)
       if ses.tran > 0 and ses.ddl: ses.wal.wObj(ses.resolve(e.parts).db, o)        # elle vient peut-être d'être créée par cette transaction
       elif not ses.seqs.anyIt(it.o == o): ses.seqs.add (ses.resolve(e.parts).db, o)
-      iv(o.cur))
+      iv(o.cur)))
   if e.parts.len == 2 and e.parts[0].toUpperAscii == "$PARTITION":
     let o = s.findObj(@[e.parts[1]])
     let ko = if o == nil: s.db.objs.getOrDefault("$pf." & lc(e.parts[1])) else: o
     if ko == nil or ko.k != oPF: raise err(208, "Invalid object name '" & e.parts[1] & "'.")
     let f = s.toT(s.compile(e.a[0], sc), ko.typ).f
     return CE(t: ty(tInt), f: proc(c: Ctx): Value = iv(partNo(ko, f(c))))
-  if e.parts.len > 1:
+  let sysFn = e.parts.len > 1 and ciEq(e.parts[^2], "sys") and n.startsWith("FN_")
+  if n == "FN_SYSPOLICY_IS_AUTOMATION_ENABLED": return konstCE(bv(false), ty(tBit))
+  if e.parts.len > 1 and not sysFn:
     let o = s.findObj(e.parts)
     if o != nil and o.k == oFunc: s.exige("EXECUTE", s.resolve(e.parts).db, o)
     if o == nil or o.k != oFunc or o.st.s != "FN": raise err(4121, "Cannot find either column \"" & e.parts[0] & "\" or the user-defined function or aggregate \"" & e.parts.join(".") & "\", or the name is ambiguous.")
@@ -1222,6 +1297,19 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
   proc num(i: int): Fn = s.toT(a[i], ty(tFloat)).f
   proc int1(i: int): Fn = s.toT(a[i], ty(tBig)).f
   proc st(i: int): SqlType = (if a[i].t.id in NStrs: ty(tNVarchar, a[i].t.len) elif a[i].t.id in Strs: ty(tVarchar, a[i].t.len) else: ty(tVarchar, 8000))
+  proc court(i, k: int): SqlType =
+    ## type d'un morceau de l'argument i : si l'argument k est une longueur constante, elle borne le résultat
+    result = (if a[i].t.id in Bins: ty(tVarchar, a[i].t.len) else: st(i))
+    if a[k].konst and a[k].t.id in Ints:
+      let v = (try: a[k].f(nil) except SqlErr, NilAccessDefect: Null)
+      if v.kind == vInt and v.i > 0 and result.len > 0 and v.i < result.len: result.len = v.i.int
+  const Inconnu = low(int)
+  proc fixe(i: int): int =
+    ## valeur d'un argument entier constant
+    if not a[i].konst: return Inconnu
+    let v = (try: a[i].f(nil) except SqlErr, NilAccessDefect: Null)
+    if v.kind == vInt and abs(v.i) < 1 shl 40: v.i.int else: Inconnu
+  proc prec7(i: int): int = (let k = (if i < a.len: fixe(i) else: Inconnu); if k in 0 .. 7: k else: 7)
   template f1(tt: SqlType, ff: Fn, body: untyped): CE =
     (block:
       let g = ff
@@ -1259,11 +1347,10 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
     let (f, g) = (a[0].f, s.toT(a[1], t).f)
     return CE(t: t, nullable: a[1].nullable, f: proc(c: Ctx): Value = (let x = f(c); if x.kind == vNull: g(c) else: x))
   of "COALESCE":
-    var t = ty(tNull)
-    for x in a: t = common(t, x.t)
+    let t = communs(a)
     var fs: seq[Fn]
     for x in a: fs.add s.toT(x, t).f
-    return CE(t: t, nullable: true, f: proc(c: Ctx): Value =
+    return CE(t: t, nullable: not a.anyIt(not it.nullable and it.t.id == t.id and (t.id != tDec or same(it.t, t))), f: proc(c: Ctx): Value =
       for f in fs:
         result = f(c)
         if result.kind != vNull: return)
@@ -1274,27 +1361,29 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
     return CE(t: a[0].t, nullable: true, f: proc(c: Ctx): Value = (if g(c).isTrue: Null else: f(c)))
   of "IIF":
     need 3
-    let t = common(a[1].t, a[2].t)
+    let t = communs(a[1 .. 2])
     let (f, g, h) = (a[0].f, s.toT(a[1], t).f, s.toT(a[2], t).f)
-    return CE(t: t, nullable: true, f: proc(c: Ctx): Value = (if f(c).isTrue: g(c) else: h(c)))
+    return CE(t: t, nullable: a[1].nullable or a[2].nullable, f: proc(c: Ctx): Value = (if f(c).isTrue: g(c) else: h(c)))
   of "CHOOSE":
-    var t = ty(tNull)
-    for i in 1 ..< a.len: t = common(t, a[i].t)
+    let t = communs(a[1 .. ^1])
     var fs: seq[Fn]
     for i in 1 ..< a.len: fs.add s.toT(a[i], t).f
     let f = int1(0)
     return CE(t: t, nullable: true, f: proc(c: Ctx): Value = (let x = f(c); if x.isNull or x.i < 1 or x.i > fs.len: Null else: fs[x.i-1](c)))
-  of "LEN": need 1; return f1(ty(if a[0].t.len < 0: tBig else: tInt), str(0), iv(charLen(trimEnd(x.s[]))))
+  of "LEN":
+    need 1
+    if a[0].t.id in Bins - {tVector}: return f1(ty(if a[0].t.len < 0: tBig else: tInt), a[0].f, (let b = x.s[]; var n = b.len; (while n > 0 and b[n - 1] == ' ': dec n); iv(n)))
+    return f1(ty(if a[0].t.len < 0: tBig else: tInt), str(0), iv(charLen(trimEnd(x.s[]))))
   of "DATALENGTH":
     need 1
-    let t = a[0].t
-    return f1(ty(tInt), a[0].f, (if x.kind == vStr: iv(if t.id in NStrs: octetsN(x.s[]).len elif t.enUtf8: x.s[].len else: charLen(x.s[])) elif x.kind == vBin: iv(x.s[].len) else: iv(t.maxLen)))
-  of "LEFT": need 2; return f2(st(0), str(0), int1(1), (if y.i < 0: raise err(536, "Invalid length parameter passed to the left function."); sv(sub(x.s[], 1, y.i.int))))
-  of "RIGHT": need 2; return f2(st(0), str(0), int1(1), (if y.i < 0: raise err(536, "Invalid length parameter passed to the right function."); (let l = charLen(x.s[]); sv(sub(x.s[], max(1, l - y.i.int + 1), y.i.int)))))
+    let t0 = a[0].t
+    return f1(ty(if t0.len < 0: tBig else: tInt), a[0].f, (let t = (if t0.id == tVariant: x.typeVariant else: t0); if x.kind == vStr: iv(if t.id in NStrs: octetsN(x.s[]).len elif t.enUtf8: x.s[].len elif t.pageDe.double: toCp(x.s[], t.pageDe).len else: charLen(x.s[])) elif x.kind == vBin: iv(x.s[].len) else: iv(t.maxLen)))
+  of "LEFT": need 2; return f2(court(0, 1), str(0), int1(1), (if y.i < 0: raise err(536, "Invalid length parameter passed to the left function."); sv(sub(x.s[], 1, y.i.int))))
+  of "RIGHT": need 2; return f2(court(0, 1), str(0), int1(1), (if y.i < 0: raise err(536, "Invalid length parameter passed to the right function."); (let l = charLen(x.s[]); sv(sub(x.s[], max(1, l - y.i.int + 1), y.i.int)))))
   of "SUBSTRING":
     need 3
-    if a[0].t.id in Bins: return f3(a[0].t, a[0].f, int1(1), int1(2), (let p = max(0, y.i.int - 1); binv(if p >= x.s[].len: "" else: x.s[][p ..< min(x.s[].len, p + z.i.int)])))
-    return f3(st(0), str(0), int1(1), int1(2), (if z.i < 0: raise err(537, "Invalid length parameter passed to the LEFT or SUBSTRING function."); sv(sub(x.s[], y.i.int, min(z.i, 1 shl 40).int))))
+    if a[0].t.id in Bins: return f3((var tb = a[0].t; (if tb.id != tImage: tb = ty(tVarbinary, court(0, 2).len)); tb), a[0].f, int1(1), int1(2), (let p = max(0, y.i.int - 1); binv(if p >= x.s[].len: "" else: x.s[][p ..< min(x.s[].len, p + z.i.int)])))
+    return f3(court(0, 2), str(0), int1(1), int1(2), (if z.i < 0: raise err(537, "Invalid length parameter passed to the LEFT or SUBSTRING function."); sv(sub(x.s[], y.i.int, min(z.i, 1 shl 40).int))))
   of "CHARINDEX":
     need 2, 3
     let g = if a.len > 2: int1(2) else: konstCE(iv(1), ty(tInt)).f
@@ -1348,7 +1437,7 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
         o.add x.s[][i ..< p]; o.add z.s[]; i = p + nd.len
       o.add x.s[][i .. ^1]
       sv(o)))
-  of "REPLICATE": need 2; return f2(ty(st(0).id, (if a[0].t.len < 0: -1 else: 8000)), str(0), int1(1), (if y.i < 0: Null else: sv(x.s[].repeat(y.i.int))))
+  of "REPLICATE": need 2; return f2(ty(st(0).id, (if a[0].t.len < 0: -1 else: (let (m, k) = ((if a[0].t.id in NStrs: 4000 else: 8000), fixe(1)); if k == Inconnu: m else: clamp(max(k, 1) * st(0).len, 1, m)))), str(0), int1(1), (if y.i < 0: Null else: sv(if a[0].t.len < 0: x.s[].repeat(y.i.int) else: (let m = (if a[0].t.id in NStrs: 4000 else: 8000); cutU(x.s[].repeat(min(y.i.int, m div max(1, charLen(x.s[])) + 1)), m)))))
   of "REVERSE": need 1; return f1(st(0), str(0), sv(unicode.reversed(x.s[])))
   of "LTRIM", "RTRIM":
     need 1, 2
@@ -1366,27 +1455,45 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
     need 4
     let g = str(3)
     let (f, h, k) = (str(0), int1(1), int1(2))
-    return CE(t: ty(st(0).id, (if a[0].t.len < 0: -1 else: 8000)), nullable: true, f: proc(c: Ctx): Value =
+    let lt = (block:
+      let (d, r, m) = (fixe(1), fixe(2), (if st(0).id == tNVarchar: 4000 else: 8000))
+      let l0 = st(0).len
+      if a[0].t.len < 0: -1
+      elif d == Inconnu or r == Inconnu or d > l0 or r < 0 or a[3].t.len < 0: m
+      else: clamp(l0 - min(r, l0 - max(d, 1) + 1) + (if a[3].t.id in Strs: a[3].t.len else: 1), 1, m))
+    return CE(t: ty(st(0).id, lt), nullable: true, f: proc(c: Ctx): Value =
       let (x, y, z) = (f(c), h(c), k(c))
       if x.isNull or y.isNull or z.isNull: return Null
       let w = g(c)
       let l = charLen(x.s[])
       if y.i < 1 or y.i > l or z.i < 0: return Null
       sv(sub(x.s[], 1, y.i.int - 1) & (if w.isNull: "" else: w.s[]) & sub(x.s[], y.i.int + z.i.int, l + 1)))
-  of "SPACE": need 1; return f1(ty(tVarchar, 8000), int1(0), (if x.i < 0: Null else: sv(repeat(' ', x.i.int))))
-  of "CHAR": need 1; return f1(ty(tChar, 1), int1(0), (if x.i < 0 or x.i > 255: Null else: sv($Rune(x.i.int))))
+  of "SPACE": need 1; return f1(ty(tVarchar, (let k = fixe(0); if k == Inconnu: 8000 else: clamp(k, 1, 8000))), int1(0), (if x.i < 0: Null else: sv(repeat(' ', x.i.int))))
+  of "CHAR":
+    need 1
+    let pc = ty(tChar, 1).pageDe
+    return f1(ty(tChar, 1), int1(0), (if x.i < 0 or x.i > 255: Null else: (let u = $chr(x.i.int); if x.i > 127 and pc.double: Null elif pc == 65001 and x.i > 127: Null else: sv(deCp(u, pc)))))
   of "NCHAR": need 1; return f1(ty(tNChar, 1), int1(0), (if x.i < 0 or x.i > 1114111: Null else: sv($Rune(x.i.int))))
-  of "ASCII", "UNICODE": need 1; return f1(ty(tInt), str(0), (if x.s[] == "": Null else: iv(x.s[].runeAt(0).int)))
+  of "ASCII": need 1; (let pa = a[0].t.pageDe; return f1(ty(tInt), str(0), (if x.s[] == "": Null else: iv(toCp($x.s[].runeAt(0), pa)[0].ord))))
+  of "UNICODE": need 1; return f1(ty(tInt), str(0), (if x.s[] == "": Null else: iv(x.s[].runeAt(0).int)))
   of "STR":
     need 1, 3
     let (g, h) = ((if a.len > 1: int1(1) else: konstCE(iv(10), ty(tInt)).f), (if a.len > 2: int1(2) else: konstCE(iv(0), ty(tInt)).f))
-    return f3(ty(tVarchar, 8000), num(0), g, h, (let r = $convertTo(x, ty(tFloat), ty(tDec, 0, 38, min(16, z.i.int))).d; sv(if r.len > y.i.int: (let q = r.split('.')[0]; if q.len <= y.i.int: r[0 ..< y.i.int] else: repeat('*', y.i.int)) else: align(r, y.i.int))))
+    return f3(ty(tVarchar, (if a.len < 2: 10 elif a[1].konst: (let v = int1(1)(newCtx(s)); if v.isNull: 1 else: clamp(v.i.int, 1, 8000)) else: 8000)), num(0), g, h, (let r = $convertTo(x, ty(tFloat), ty(tDec, 0, 38, min(16, z.i.int))).d; sv(if r.len > y.i.int: (let q = r.split('.')[0]; if q.len <= y.i.int: r[0 ..< y.i.int] else: repeat('*', y.i.int)) else: align(r, y.i.int))))
   of "CONCAT", "CONCAT_WS":
     var fs: seq[Fn]
     var u = false
     for i in 0 ..< a.len: fs.add str(i); (if a[i].t.id in NStrs: u = true)
     let ws = n == "CONCAT_WS"
-    return CE(t: ty((if u: tNVarchar else: tVarchar), (if u: 4000 else: 8000)), f: proc(c: Ctx): Value =
+    # longueur annoncée : la somme de celles des arguments, quand elles sont connues
+    var lc = 0
+    for i, x in a:
+      let l = (if x.t.id == tNull: 0 elif x.t.id in Strs and x.t.id notin {tXml, tText, tNText}: x.t.len elif x.t.id == tInt: 12 elif x.t.id == tDec: 41 else: Inconnu)
+      if l == Inconnu: (lc = Inconnu; break)
+      if l < 0: (lc = -1; break)
+      lc += (if ws and i == 0: l * max(0, a.len - 2) else: l)
+    let mx = (if u: 4000 else: 8000)
+    return CE(t: ty((if u: tNVarchar else: tVarchar), (if lc == Inconnu: mx elif lc < 0: -1 else: clamp(lc, 1, mx))), f: proc(c: Ctx): Value =
       var r = ""
       var sep = ""
       var first = true
@@ -1408,8 +1515,8 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
       else: Null))
   of "TRANSLATE":
     need 3
-    return f3(st(0), str(0), str(1), str(2), (let p = y.s[].toRunes; let q = z.s[].toRunes; var o = ""; (for r in runes(x.s[]): (let i = p.find(r); o.add $(if i >= 0 and i < q.len: q[i] else: r))); sv(o)))
-  of "STRING_ESCAPE": need 2; return f1(st(0), str(0), sv(jstr(x.s[])))
+    return f3(ty(st(0).id, (if a[0].t.len < 0: -1 elif st(0).id == tNVarchar: 4000 else: 8000)), str(0), str(1), str(2), (let p = y.s[].toRunes; let q = z.s[].toRunes; (if p.len != q.len: raise err(9828, "The second and third arguments of the TRANSLATE built-in function must contain an equal number of characters.")); var o = ""; (for r in runes(x.s[]): (let i = p.find(r); o.add $(if i >= 0 and i < q.len: q[i] else: r))); sv(o)))
+  of "STRING_ESCAPE": need 2; return f1(vm, str(0), sv(jstr(x.s[])))
   of "FORMAT":
     need 2, 3
     let t = a[0].t
@@ -1418,18 +1525,27 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
   of "ABS":
     need 1
     if a[0].t.id in Strs: a[0] = s.castCE(a[0], ty(tFloat))
+    let entier = a[0].t.id == tInt
     return f1(a[0].t, a[0].f, (case x.kind
-      of vInt: iv(abs(x.i))
+      of vInt:
+        if x.i == (if entier: -2147483648'i64 else: low(int64)): raise err(8115, "Arithmetic overflow error converting expression to data type " & (if entier: "int." else: "bigint."))
+        iv(abs(x.i))
       of vFloat: fv(abs(x.f))
       of vDec: dv(Dec(hi: x.d.hi, lo: x.d.lo, scale: x.d.scale))
       else: x))
-  of "SIGN": need 1; return f1(a[0].t, a[0].f, (let r = compare(x, iv(0)); convertTo(iv(r), ty(tInt), a[0].t)))
+  of "SIGN":
+    need 1
+    let nul0 = a[0].nullable
+    var r0 = f1(a[0].t, a[0].f, (let r = compare(x, iv(0)); convertTo(iv(r), ty(tInt), a[0].t)))
+    r0.nullable = nul0
+    return r0
   of "CEILING", "FLOOR":
     need 1
     let up = n == "CEILING"
     let t = if a[0].t.id in Strs: ty(tFloat) else: a[0].t
-    let rt = if t.id == tDec: ty(tDec, 0, t.prec, 0) else: t
-    return f1(rt, s.toT(a[0], t).f, (case x.kind
+    let rt = if t.id == tDec: ty(tDec, t.len, t.prec, 0) else: t
+    let nul0 = a[0].nullable
+    var r0 = f1(rt, s.toT(a[0], t).f, (case x.kind
       of vInt: x
       of vFloat: fv(if up: ceil(x.f) else: floor(x.f))
       of vDec:
@@ -1438,11 +1554,14 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
         let q = if up and c0 < 0: addDec(r, decOf(1)) elif not up and c0 > 0: addDec(r, decOf(-1)) else: r
         dv(q.rescale(rt.scale))
       else: x))
+    r0.nullable = nul0
+    return r0
   of "ROUND":
     need 2, 3
     let t = if a[0].t.id in Strs: ty(tFloat) elif a[0].t.id in {tTiny, tSmall}: ty(tInt) else: a[0].t
     let g = if a.len > 2: int1(2) else: konstCE(iv(0), ty(tInt)).f
-    return f3(t, s.toT(a[0], t).f, int1(1), g, (
+    let nul0 = a.anyIt(it.nullable)
+    var r0 = f3(t, s.toT(a[0], t).f, int1(1), g, (
       let p = y.i.int
       let tr = z.i != 0
       case x.kind
@@ -1453,18 +1572,22 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
       of vDec, vInt:
         let d = if x.kind == vInt: decOf(x.i) else: x.d
         if p >= d.scale: x
-        elif p >= 0: (let r = dv(d.rescale(p, tr).rescale(d.scale)); if x.kind == vInt: iv(r.d.toInt) else: r)
+        elif p >= 0: (let r = dv(d.rescale(p, tr).rescale(d.scale)); (if t.id == tDec and r.d.digits.len > t.prec: raise err(8115, "Arithmetic overflow error converting expression to data type numeric.")); (if x.kind == vInt: iv(r.d.toInt) else: r))
         else:
           var sh = Dec(neg: d.neg, hi: d.hi, lo: d.lo, scale: d.scale - p)
           sh = sh.rescale(0, tr)
           var r = sh
           for _ in 1 .. -p: r = mulDec(r, decOf(10), 0)
-          if x.kind == vInt: iv(r.toInt) else: dv(r.rescale(d.scale))
+          let q = (if x.kind == vInt: iv(r.toInt) else: dv(r.rescale(d.scale)))
+          if t.id == tDec and q.d.digits.len > t.prec: raise err(8115, "Arithmetic overflow error converting expression to data type numeric.")
+          q
       else: x))
+    r0.nullable = nul0
+    return r0
   of "POWER":
     need 2
     let t = if a[0].t.id in Strs: ty(tFloat) elif a[0].t.id in {tTiny, tSmall, tBit}: ty(tInt) else: a[0].t
-    return f2(t, num(0), num(1), convertTo(fv(pow(x.f, y.f)), ty(tFloat), t))
+    return f2((if t.id == tDec: ty(tDec, t.len, 38, t.scale) else: t), num(0), num(1), (let r = pow(x.f, y.f); (if r != r: raise err(3623, "An invalid floating point operation occurred.")); (if abs(r) == Inf: raise err(8115, "Arithmetic overflow error converting expression to data type float.")); convertTo(fv(r), ty(tFloat), t)))
   of "SQRT": need 1; return f1(ty(tFloat), num(0), (if x.f < 0: raise err(3623, "An invalid floating point operation occurred."); fv(sqrt(x.f))))
   of "SQUARE": need 1; return f1(ty(tFloat), num(0), fv(x.f * x.f))
   of "EXP": need 1; return f1(ty(tFloat), num(0), fv(exp(x.f)))
@@ -1477,16 +1600,37 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
   of "COS": need 1; return f1(ty(tFloat), num(0), fv(cos(x.f)))
   of "TAN": need 1; return f1(ty(tFloat), num(0), fv(tan(x.f)))
   of "ASIN": need 1; return f1(ty(tFloat), num(0), fv(arcsin(x.f)))
-  of "ACOS": need 1; return f1(ty(tFloat), num(0), fv(arccos(x.f)))
+  of "ACOS": need 1; return f1(ty(tFloat), num(0), (if abs(x.f) > 1: raise err(3623, "An invalid floating point operation occurred."); fv(arccos(x.f))))
   of "ATAN": need 1; return f1(ty(tFloat), num(0), fv(arctan(x.f)))
   of "ATN2": need 2; return f2(ty(tFloat), num(0), num(1), fv(arctan2(x.f, y.f)))
   of "COT": need 1; return f1(ty(tFloat), num(0), fv(cot(x.f)))
-  of "DEGREES": need 1; return f1(ty(tFloat), num(0), fv(radToDeg(x.f)))
-  of "RADIANS": need 1; return f1(ty(tFloat), num(0), fv(degToRad(x.f)))
+  of "DEGREES", "RADIANS":
+    # comme SQL Server : un entier donne un entier, un décimal garde 18 décimales
+    need 1
+    let deg = n == "DEGREES"
+    let t = (case a[0].t.id
+      of tBit, tTiny, tSmall, tInt: ty(tInt)
+      of tBig, tMoney: a[0].t
+      of tSmallMoney: ty(tMoney)
+      of tDec: ty(tDec, a[0].t.len, 38, max(18, a[0].t.scale))
+      else: ty(tFloat))
+    let nul0 = deg or a[0].nullable                 # les degrés peuvent déborder, les radians jamais
+    var r0 = (if t.id == tDec: f1(t, num(0), dv(parseDec(formatFloat((if deg: radToDeg(x.f) else: degToRad(x.f)), ffDecimal, min(t.scale, 30))).rescale(t.scale)))
+              else: f1(t, num(0), convertTo(fv(if deg: radToDeg(x.f) else: degToRad(x.f)), ty(tFloat), t)))
+    r0.nullable = nul0
+    return r0
   of "PI": return konstCE(fv(PI), ty(tFloat))
   of "RAND":
-    if a.len > 0: (let f = int1(0); return f1(ty(tFloat), f, (var r = initRand(x.i xor 0x5DEECE66D); fv(r.rand(1.0)))))
-    let v = alea().rand(1.0)
+    # générateur de L'Ecuyer, celui de SQL Server : RAND(1) = 0.713591993212924 ; la graine vaut pour la suite de la session
+    proc suivant(s: Sess): float =
+      s.graine.a = 40014 * s.graine.a mod 2147483563
+      s.graine.b = 40692 * s.graine.b mod 2147483399
+      var z = s.graine.a - s.graine.b
+      if z < 1: z += 2147483562
+      z.float * 4.656613e-10
+    if a.len > 0: (let f = int1(0); return f1(ty(tFloat), f, (ses.graine = ((x.i mod 2147483563 + 2147483563) mod 2147483563, 67890'i64); fv(ses.suivant))))
+    if s.graine.b == 0: s.graine = (int64(alea().rand(1 .. 2147483562)), int64(alea().rand(1 .. 2147483398)))
+    let v = s.suivant
     return CE(t: ty(tFloat), f: proc(c: Ctx): Value = fv(v))
   of "GETDATE", "CURRENT_TIMESTAMP": (let v = dtv(roundDatetime(nowTicks())); return CE(t: ty(tDateTime), f: proc(c: Ctx): Value = v))
   of "GETUTCDATE": (let v = dtv(roundDatetime(nowUtcTicks())); return CE(t: ty(tDateTime), f: proc(c: Ctx): Value = v))
@@ -1496,6 +1640,11 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
   of "DATEADD", "DATEDIFF", "DATEDIFF_BIG", "DATEPART", "DATENAME", "DATETRUNC":
     let p = partOf(e.op)
     proc dt(i: int): CE = (if a[i].t.id in Dates: a[i] elif a[i].t.id in Strs: s.castCE(a[i], ty(tDateTime2, 0, 0, 7)) else: s.castCE(a[i], ty(tDateTime)))
+    let heure = p in ["hour", "minute", "second", "millisecond", "microsecond", "nanosecond"]
+    if n in ["DATEADD", "DATEPART", "DATENAME", "DATETRUNC"]:
+      let td = a[(if n == "DATEADD": 1 else: 0)].t.id
+      if td == tDate and (heure or p == "tzoffset") or td == tTime and not heure:
+        raise err(9810, "The datepart " & p & " is not supported by date function " & lc(n) & " for data type " & (if td == tDate: "date" else: "time") & ".")
     if n == "DATEADD":
       let d = dt(1)
       let t = if a[1].t.id in Strs or a[1].t.id == tNull: ty(tDateTime) else: d.t
@@ -1508,7 +1657,10 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
       return f1(ty(tNVarchar, 30), dt(0).f, (case p
         of "month": sv(if ses.fr: MoisFr[ses.datePart(p, x.i)-1] else: MoisL[ses.datePart(p, x.i)-1])
         of "weekday": sv((if ses.fr: JoursFr else: Jours)[x.i div TicksDay mod 7])
-        else: sv($ses.datePart(p, x.i))))
+        of "tzoffset":
+          let o = (if x.kind == vDto: x.aux.int else: 0)
+          sv((if o < 0: "-" else: "+") & align($(abs(o) div 60), 2, '0') & ":" & align($(abs(o) mod 60), 2, '0'))
+        else: sv($ses.datePart(p, x.i + (if x.kind == vDto: x.aux.int64 * 60 * TicksSec else: 0)))))
     return f1(dt(0).t, dt(0).f, (let (yy, mm, dd) = civil(x.i div TicksDay); dtv(case p
       of "year": mkTicks(yy, 1, 1)
       of "quarter": mkTicks(yy, (mm - 1) div 3 * 3 + 1, 1)
@@ -1534,12 +1686,11 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
   of "CURRENT_DATE": (let v = dtv(nowTicks() div TicksDay * TicksDay); return CE(t: ty(tDate), f: proc(c: Ctx): Value = v))
   of "GREATEST", "LEAST":
     if a.len notin 1 .. 254: raise err(174, "The " & n.toLowerAscii & " function requires 1 to 254 arguments.", 15)
-    var t = ty(tNull)
-    for x in a: t = common(t, x.t)
+    let t = communs(a)
     var fs: seq[Fn]
     for x in a: fs.add s.toT(x, t).f
     let sens = (if n == "GREATEST": 1 else: -1)
-    return CE(t: t, nullable: true, f: proc(c: Ctx): Value =
+    return CE(t: t, nullable: a.anyIt(it.nullable or it.t.id != t.id), f: proc(c: Ctx): Value =
       for f in fs:
         let x = f(c)
         if x.kind != vNull and (result.kind == vNull or compare(x, result) * sens > 0): result = x)
@@ -1577,7 +1728,7 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
     need 10
     var fs: seq[Fn]
     for i in 0 ..< a.len: fs.add int1(i)
-    return CE(t: ty(tDTO, 0, 0, 7), nullable: true, f: proc(c: Ctx): Value =
+    return CE(t: ty(tDTO, 0, 0, prec7(9)), nullable: a.anyIt(it.nullable), f: proc(c: Ctx): Value =
       var v: seq[int]
       for f in fs: (let x = f(c); (if x.isNull: return Null); v.add x.i.int)
       if v[0] notin 1 .. 9999 or v[1] notin 1 .. 12 or v[2] < 1 or v[2] > daysInMonth(v[0], v[1]) or v[3] notin 0 .. 23 or v[4] notin 0 .. 59 or v[5] notin 0 .. 59 or v[9] notin 0 .. 7: raise err(289, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
@@ -1588,7 +1739,7 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
     let (t, essai) = (e.typ, n == "TRY_PARSE")
     if t.id notin Nums + Dates: raise err(10761, "Invalid data type " & t.baseName & " in function " & n & ".")
     let g = if a.len > 1: str(1) else: konstCE(sv(if s.fr: "fr-FR" else: "en-US"), vm).f
-    return f2(t, str(0), g, (block:
+    return f2((if t.id == tDec: ty(tDec, 1, t.prec, t.scale) else: t), str(0), g, (block:
       discard culture(y.s[])
       try:
         if t.id in Dates:
@@ -1650,7 +1801,7 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
         return binv(chiffrerPhrase(octetsN(p.s[]), x.s[], auth))
       let r = dechiffrerPhrase(octetsN(p.s[]), x.s[], auth)
       if r.ok: binv(r.s) else: Null)
-  of "SOUNDEX": need 1; return f1(ty(tVarchar, 4), str(0), sv(soundex(x.s[])))
+  of "SOUNDEX": need 1; return f1(ty(tVarchar, 5), str(0), sv(soundex(x.s[])))
   of "DIFFERENCE": need 2; return f2(ty(tInt), str(0), str(1), (let (p, q) = (soundex(x.s[]), soundex(y.s[])); var k = 0; (for i in 0 .. 3: (if p[i] == q[i]: inc k)); iv(k)))
   of "EDIT_DISTANCE", "EDIT_DISTANCE_SIMILARITY":
     need 2
@@ -1760,7 +1911,7 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
       let q = e.a[i]
       js.add q.k == ekFunc and q.parts.len == 1 and q.s in ["JSON_QUERY", "JSON_MODIFY", "JSON_OBJECT", "JSON_ARRAY", "$JSONAGG"] or q.k == ekSub and q.sel.forKind == "JSON" or x.t.id in {tJson, tVector}
       ts.add x.t; fs.add (if objet and i mod 2 == 0: str(i) else: x.f)
-    return CE(t: vm, nullable: morceau, f: proc(c: Ctx): Value =
+    return CE(t: vm, nullable: true, f: proc(c: Ctx): Value =
       var r = ""
       var i = 0
       while i < fs.len:
@@ -1808,16 +1959,21 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
       iv(oui.int)))
   of "VECTOR_DISTANCE", "VECTOR_NORM", "VECTOR_NORMALIZE", "VECTORPROPERTY": return s.fonctionVecteur(n, a)
   of "JSON_PATH_EXISTS": need 2; return f2(ty(tInt), str(0), str(1), (try: iv(ord(jget(jparse(x.s[]), y.s[]) != nil)) except SqlErr: iv(0)))
-  of "DATEFROMPARTS": need 3; return f3(ty(tDate), int1(0), int1(1), int1(2), (if x.i < 1 or x.i > 9999 or y.i < 1 or y.i > 12 or z.i < 1 or z.i > daysInMonth(x.i.int, y.i.int): raise err(289, "Cannot construct data type date, some of the arguments have values which are not valid."); dtv(mkTicks(x.i.int, y.i.int, z.i.int))))
+  of "DATEFROMPARTS":
+    need 3
+    let nul0 = a.anyIt(it.nullable)
+    var r0 = f3(ty(tDate), int1(0), int1(1), int1(2), (if x.i < 1 or x.i > 9999 or y.i < 1 or y.i > 12 or z.i < 1 or z.i > daysInMonth(x.i.int, y.i.int): raise err(289, "Cannot construct data type date, some of the arguments have values which are not valid."); dtv(mkTicks(x.i.int, y.i.int, z.i.int))))
+    r0.nullable = nul0
+    return r0
   of "DATETIMEFROMPARTS", "DATETIME2FROMPARTS", "SMALLDATETIMEFROMPARTS", "TIMEFROMPARTS":
     var fs: seq[Fn]
     for i in 0 ..< a.len: fs.add int1(i)
     let t = (case n
       of "DATETIMEFROMPARTS": ty(tDateTime)
       of "SMALLDATETIMEFROMPARTS": ty(tSmallDT)
-      of "TIMEFROMPARTS": ty(tTime, 0, 0, 7)
-      else: ty(tDateTime2, 0, 0, 7))
-    return CE(t: t, nullable: true, f: proc(c: Ctx): Value =
+      of "TIMEFROMPARTS": ty(tTime, 0, 0, prec7(4))
+      else: ty(tDateTime2, 0, 0, prec7(7)))
+    return CE(t: t, nullable: a.anyIt(it.nullable), f: proc(c: Ctx): Value =
       var v: seq[int]
       for f in fs: (let x = f(c); (if x.isNull: return Null); v.add x.i.int)
       if t.id == tTime:
@@ -1829,20 +1985,36 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
       dtv(mkTicks(v[0], v[1], v[2], v[3], v[4], v[5], (if t.id == tDateTime: v[6].int64 * 10000 elif t.id == tDateTime2: fraction(v[6], v[7]) else: 0))))
   of "AT_TIME_ZONE", "SWITCHOFFSET", "TODATETIMEOFFSET":
     let t0 = a[0].t
-    let g = str(1)
-    return f2(ty(tDTO, 0, 0, 7), a[0].f, g, (
+    if t0.id notin {tDateTime, tDateTime2, tSmallDT, tDTO, tNull} and (n == "AT_TIME_ZONE" or t0.id notin Strs + {tDate}):
+      raise err(8116, "Argument data type " & t0.baseName & " is invalid for argument 1 of " & (if n == "AT_TIME_ZONE": "AT TIME ZONE" else: n.toLowerAscii) & " function.")
+    let ech = (case t0.id
+      of tDTO, tDateTime2: t0.scale
+      of tDateTime: 3
+      of tSmallDT, tDate: 0
+      else: 7)
+    if t0.id in Strs: a[0] = s.castCE(a[0], (if n == "SWITCHOFFSET": ty(tDTO, 0, 0, 7) else: ty(tDateTime2, 0, 0, 7)))
+    let zone = n == "AT_TIME_ZONE"
+    let g = (if a[1].t.id in Ints: a[1].f else: str(1))
+    return f2(ty(tDTO, 0, 0, ech), a[0].f, g, (
       var off = 0
-      if y.s[].len > 0 and y.s[][0] in {'+', '-'}: discard parseDT("2000-01-01 00:00 " & y.s[], off)
-      elif not y.s[].toUpperAscii.contains("UTC"):
-        let ut = if x.kind == vDto: x.i else: x.i
-        off = tzMinutesA((ut - epochTicksP()) div TicksSec)
+      if y.kind == vInt: off = y.i.int
+      elif zone:
+        let z = zoneDe(y.s[])
+        if z < 0: raise err(9820, "The time zone parameter '" & y.s[] & "' provided to AT TIME ZONE clause is invalid.")
+        if x.kind == vDto: off = z.decalage((x.i - epochTicksP()) div TicksSec)
+        else:
+          let (d, saut) = z.decalageLocal((x.i - epochTicksP()) div TicksSec)
+          return Value(kind: vDto, i: x.i - (d - saut).int64 * 60 * TicksSec, aux: d.int16)
+      elif y.s[].len == 6 and y.s[][0] in {'+', '-'} and y.s[][3] == ':': discard parseDT("2000-01-01 00:00 " & y.s[], off)
+      else: raise err(9812, "The timezone provided to builtin function " & n.toLowerAscii & " is invalid.")
+      if abs(off) > 840: raise err(9812, "The timezone provided to builtin function " & n.toLowerAscii & " is invalid.")
       if x.kind == vDto: Value(kind: vDto, i: x.i, aux: off.int16) else: Value(kind: vDto, i: x.i - off.int64 * 60 * TicksSec, aux: off.int16)))
   of "ISDATE": need 1; return f1(ty(tInt), str(0), (var o = 0; iv(int(parseDT(x.s[], o) >= 639905 * TicksDay))))
   of "ISNUMERIC":
     need 1
     let nu = a[0].t.id in Nums
     let f = a[0].f
-    return CE(t: ty(tInt), f: proc(c: Ctx): Value =
+    return CE(t: ty(tInt), nullable: true, f: proc(c: Ctx): Value =
       let x = f(c)
       if x.isNull: return iv(0)
       if nu: return iv(1)
@@ -1873,6 +2045,19 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
   of "CHECKSUM", "BINARY_CHECKSUM":
     var fs: seq[Fn]
     for x in a: fs.add x.f
+    # entiers, et textes de BINARY_CHECKSUM : le calcul de SQL Server (rotation de 4 bits puis ou exclusif)
+    if a.len > 0 and a.allIt(it.t.id in {tTiny, tSmall, tInt} or n[0] == 'B' and it.t.id in {tChar, tVarchar}):
+      let pcs = a.mapIt(it.t.pageDe)
+      return CE(t: ty(tInt), nullable: true, f: proc(c: Ctx): Value =
+        var h = 0'u32
+        for q, f in fs:
+          let v = f(c)
+          var k = 0'u32
+          if v.kind == vInt: k = cast[uint32](v.i.int32)
+          elif v.kind == vStr: (for c in toCp(v.s[].strip(leading = false, chars = {' '}), pcs[q]): k = rotateLeftBits(k, 4) xor c.uint32)
+          else: k = 0x7FFFFFFF'u32
+          h = rotateLeftBits(h, 4) xor k
+        iv(cast[int32](h)))
     return CE(t: ty(tInt), f: proc(c: Ctx): Value =
       var r: Row
       for f in fs: r.add f(c)
@@ -1880,8 +2065,8 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
   of "OBJECT_ID":
     need 1, 2
     return f1(ty(tInt), str(0), (
-      var p = initParser(x.s[])
-      let nm = try: p.qname except SqlErr: return Null
+      let nm = try: nomDe(x.s[]) except SqlErr: return Null
+      if nm[^1].startsWith("#"): (let p = srv.dbs["tempdb"].objs.getOrDefault(okey("dbo", ses.nomTemp(nm[^1]))); if p != nil and p.k == oProc: return iv(p.id))
       if nm[^1].startsWith("#"): (let t = ses.findTemp(nm[^1]); return (if t == nil: Null else: iv(-t.id)))
       let o = ses.findObjBrut(nm)
       if o == nil: Null else: iv(o.id)))
@@ -1907,6 +2092,19 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
     if a.len > 0: return f1(ty(tNVarchar, 128), a[0].f, (let q = srv.secu.princ(if x.kind == vBin: (var k = 0; (for ch in x.s[]: k = k * 256 + ch.ord); k) else: toInt(convertTo(x, a[0].t, ty(tDec, 0, 38, 0)).d).int); if q == nil: Null elif q.id == 1: sv(srv.cfg.user) else: sv(q.name)))
     let u = (if n == "ORIGINAL_LOGIN": s.user else: s.nomCompte)
     return konstCE(sv(u), ty(tNVarchar, 128))
+  of "FN_VARBINTOHEXSTR", "FN_VARBINTOHEXSUBSTRING":
+    if n == "FN_VARBINTOHEXSTR": (need 1; return f1(vm, a[0].f, sv("0x" & toHex(x.s[]).toLowerAscii)))
+    need 4
+    let (fp, fd, fn2) = (int1(0), int1(2), int1(3))
+    let fb = a[1].f
+    return CE(t: vm, nullable: true, f: proc(c: Ctx): Value =
+      let b = fb(c)
+      if b.isNull: return Null
+      let d = max(0, fd(c).i.int - 1)
+      let k = fn2(c).i.int
+      let t = b.s[]
+      sv((if fp(c).i != 0: "0x" else: "") & toHex(if d >= t.len: "" elif k <= 0: t[d .. ^1] else: t[d ..< min(t.len, d + k)]).toLowerAscii))
+  of "SID_BINARY": need 1; return f1(ty(tVarbinary, 85), str(0), Null)
   of "SUSER_ID", "SUSER_SID":
     let sid = n == "SUSER_SID"
     proc val(nom: string): Value = (let c = compteDe(nom); if c == nil: Null elif sid: binv(sidDe(c)) else: iv(c.id))
@@ -1960,19 +2158,52 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
       if c < 0: Null
       else:
         case y.s[].toLowerAscii
-        of "tdscollation": binv("\x0C\x04\xD0\x00\x00")
-        of "codepage": iv(if u.endsWith("_UTF8"): 65001 else: 1252)
-        of "lcid": (if u.startsWith("FRENCH"): iv(1036) elif "LATIN1_GENERAL" in u: iv(1033) else: Null)
+        of "tdscollation": binv(octetsColl(collDe(x.s[]).n))
+        of "codepage": iv(decrireColl(x.s[]).page)
+        of "lcid": (let b = decrireColl(x.s[]).tds; iv(b[0].ord or (b[1].ord shl 8) or ((b[2].ord and 15) shl 16)))
         of "comparisonstyle": iv(if (c and CollBin) != 0: 0 else: 196608 + (if (c and CollCS) != 0: 0 else: 1) + (if (c and CollAI) != 0: 2 else: 0))
         of "version": iv(if "_140_" in u: 3 elif "_100_" in u: 2 elif "_90_" in u: 1 else: 0)
         else: Null))
+  of "CONVERT_ODBC_DATE": return k0(ty(tVarchar, 10), proc(): Value = sv(dtStyle(nowTicks(), tDate, 0, 23, 0)))
+  of "CONVERT_ODBC_TIME": return k0(ty(tVarchar, 15), proc(): Value = sv(toStr(dtv(nowTicks()), ty(tDateTime2, 0, 0, 7), 121)[11 .. ^1][0 .. min(14, 15)]))
+  of "ASSEMBLYPROPERTY": need 2; return konstCE(Null, ty(tVariant))
+  of "SESSIONPROPERTY": need 1; return f1(ty(tVariant), str(0), (case x.s[].toUpperAscii
+      of "ANSI_NULLS", "ANSI_PADDING", "ANSI_WARNINGS", "ARITHABORT": iv(1)
+      of "QUOTED_IDENTIFIER": iv(ord(not ses.guillemets))
+      of "CONCAT_NULL_YIELDS_NULL": iv(ord(not ses.concatNullOff))
+      of "NUMERIC_ROUNDABORT": iv(0)
+      else: Null))
+  of "SQL_VARIANT_PROPERTY":
+    need 2
+    let src = a[0].t
+    return f2(ty(tVariant), a[0].f, str(1), (block:
+      let t = (if src.id == tVariant: x.typeVariant else: src)
+      case y.s[].toLowerAscii
+      of "basetype": sv(t.baseName)
+      of "precision": iv(case t.id
+        of tBit: 1
+        of tTiny: 3
+        of tSmall: 5
+        of tInt: 10
+        of tBig: 19
+        of tReal: 24
+        of tFloat: 53
+        of tDateTime: 23
+        of tSmallDT: 16
+        of tDate: 10
+        else: t.prec)
+      of "scale": iv(if t.id == tDateTime: 3 else: t.scale)
+      of "maxlength": iv(t.maxLen)
+      of "totalbytes": iv(t.maxLen + 2)
+      of "collation": (if t.id in Strs: sv(ses.db.collation) else: Null)
+      else: Null))
   of "SERVERPROPERTY": need 1; return f1(ty(tVariant), str(0), ses.serverProp(x.s[]))
   of "FULLTEXTSERVICEPROPERTY": return konstCE(iv(1), ty(tInt))
   of "DATABASEPROPERTYEX":
     return f2(ty(tVariant), str(0), str(1), (case y.s[].toLowerAscii
-      of "status": sv("ONLINE")
+      of "status": (let q = findDb(x.s[]); (if q == nil: Null else: sv(if q.restaure == "": "ONLINE" elif q.restaure == "!": "SUSPECT" else: "RESTORING")))
       of "collation": sv(ses.db.collation)
-      of "recovery": sv("SIMPLE")
+      of "recovery": (let q = findDb(x.s[]); (if q == nil: Null else: sv(["SIMPLE", "FULL", "BULK_LOGGED"][q.modele])))
       of "updateability": sv("READ_WRITE")
       of "useraccess": sv("MULTI_USER")
       of "version": iv(904)
@@ -1986,14 +2217,37 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
   of "COL_NAME": need 2; return f2(ty(tNVarchar, 128), int1(0), int1(1), ((for o in ses.db.objs.values: (if o.id == x.i and o.tbl != nil and y.i >= 1 and y.i <= o.tbl.cols.len: return sv(o.tbl.cols[y.i-1].name))); Null))
   of "COL_LENGTH":
     need 2
-    return f2(ty(tSmall), str(0), str(1), (var p = initParser(x.s[]); let t = ses.findTbl(p.qname); (if t == nil: return Null); let i = t.colIdx(y.s[]); if i < 0: Null else: iv(t.cols[i].typ.maxLen)))
+    return f2(ty(tSmall), str(0), str(1), (let t = ses.findTbl(nomDe(x.s[])); (if t == nil: return Null); let i = t.colIdx(y.s[]); if i < 0: Null else: iv(t.cols[i].typ.maxLen)))
   of "OBJECTPROPERTY", "OBJECTPROPERTYEX":
+    if n == "OBJECTPROPERTYEX" and e.a.len == 2 and e.a[1].k == ekLit and ciEq(e.a[1].val.s[], "BaseType"):
+      return f1(ty(tVariant), int1(0), (block:
+        for o in ses.db.objs.values:
+          if o.id == x.i:
+            var b = o
+            if o.k == oSyn: b = (try: ses.findObj(@[o.schema, o.name]) except SqlErr: nil)
+            return (if b == nil: Null else: sv(objType(b)[0]).marquer(ty(tChar, 2)))
+        Null))
     return f2(ty(tInt), int1(0), str(1), ((for o in ses.db.objs.values: (if o.id == x.i: return iv(int(case y.s[].toLowerAscii
       of "istable", "isusertable": o.k == oTable
       of "isencrypted": o.chiffre
       of "isview": o.k == oView
       of "isprocedure": o.k == oProc
       of "istrigger": o.k == oTrig
+      of "isinlinefunction": o.k == oFunc and o.st.s == "IF"
+      of "istablefunction": o.k == oFunc and o.st.s notin ["FN", "IF"]
+      of "isansinullson", "isquotedidenton", "execisansinullson", "execisquotedidenton": o.k in {oProc, oFunc, oTrig, oView, oTable}
+      of "execisaftertrigger": o.k == oTrig and o.st.s == "AFTER"
+      of "execisinsteadoftrigger": o.k == oTrig and o.st.s == "INSTEAD"
+      of "execistriggerdisabled": o.disabled
+      of "tablehasprimarykey": o.k == oTable and o.tbl.ixs.anyIt(it.pk)
+      of "tablehasindex": o.k == oTable and o.tbl.ixs.len > 0
+      of "tablehasclustindex": o.k == oTable and o.tbl.ixs.anyIt(it.clustered)
+      of "tablehasforeignkey": o.k == oTable and o.tbl.fks.len > 0
+      of "tablehascheckcnst": o.k == oTable and o.tbl.checks.len > 0
+      of "tablehasdefaultcnst": o.k == oTable and o.tbl.cols.anyIt(it.def != nil and not it.computed)
+      of "tablehastimestamp": o.k == oTable and o.tbl.cols.anyIt(it.typ.id == tTimestamp)
+      of "tablehasactivefulltextindex": o.k == oTable and o.tbl.ftCols.len > 0
+      of "istabletype": o.k == oType and o.tbl != nil
       of "isscalarfunction": o.k == oFunc and o.st.s == "FN"
       of "tablehasidentity": (o.k == oTable and (block:
         var r = false
@@ -2010,11 +2264,11 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
       of "precision": q.typ.prec
       of "scale": q.typ.scale
       else: 0)))))); Null))
-  of "TYPE_NAME": return f1(ty(tNVarchar, 128), int1(0), ((for t in Tid: (if sysTypeId(t) == x.i: return sv(ty(t).baseName))); Null))
+  of "TYPE_NAME": return f1(ty(tNVarchar, 128), int1(0), ((if x.i == 108: return sv("numeric")); (for t in Tid: (if sysTypeId(t) == x.i: return sv(ty(t).baseName))); Null))
   of "TYPE_ID": return f1(ty(tInt), str(0), ((for t in Tid: (if ty(t).baseName.ciEq(x.s[]): return iv(sysTypeId(t)))); (let o = ses.findObj(@["$type", x.s[]]); if o != nil: iv(o.id) else: Null)))
-  of "SCOPE_IDENTITY": return k0(ty(tDec, 0, 38, 0), proc(): Value = (if ses.frame.identity.isNull: Null else: dv(decOf(ses.frame.identity.i))))
+  of "SCOPE_IDENTITY": return k0(ty(tDec, 1, 38, 0), proc(): Value = (if ses.frame.identity.isNull: Null else: dv(decOf(ses.frame.identity.i))))
   of "IDENT_CURRENT", "IDENT_SEED", "IDENT_INCR":
-    return f1(ty(tDec, 0, 38, 0), str(0), (var p = initParser(x.s[]); let t = ses.findTbl(p.qname); (if t == nil: return Null); (for c in t.cols: (if c.identity: return dv(decOf(if n == "IDENT_SEED": c.seed elif n == "IDENT_INCR": c.incr elif t.idUsed: t.lastId else: c.seed)))); Null))
+    return f1(ty(tDec, 1, 38, 0), str(0), (let t = ses.findTbl(nomDe(x.s[])); (if t == nil: return Null); (for c in t.cols: (if c.identity: return dv(decOf(if n == "IDENT_SEED": c.seed elif n == "IDENT_INCR": c.incr elif t.idUsed: t.lastId else: c.seed)))); Null))
   of "ERROR_NUMBER": return k0(ty(tInt), proc(): Value = ses.errOr(proc(e: SqlErr): Value = iv(e.num)))
   of "ERROR_MESSAGE": return k0(ty(tNVarchar, 4000), proc(): Value = ses.errOr(proc(e: SqlErr): Value = sv(e.msg)))
   of "ERROR_SEVERITY": return k0(ty(tInt), proc(): Value = ses.errOr(proc(e: SqlErr): Value = iv(e.sev)))
@@ -2026,7 +2280,7 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
   of "UPDATE":
     let c0 = lc(e.a[0].parts[^1])
     return k0(ty(tBit), proc(): Value = bv(c0 in ses.frame.updCols))
-  of "PARSENAME": need 2; return f2(ty(tNVarchar, 128), str(0), int1(1), (let p = x.s[].multiReplace(("[", ""), ("]", "")).split('.'); if y.i < 1 or y.i > p.len: Null else: sv(p[p.len - y.i.int])))
+  of "PARSENAME": need 2; return f2(ty(tNVarchar, 128), str(0), int1(1), (let p = x.s[].morceauxNom; if y.i < 1 or y.i > p.len or p.len > 4 or p[p.len - y.i.int] == "": Null else: sv(p[p.len - y.i.int])))
   of "ISJSON":
     let g = e.op
     if g notin ["", "VALUE", "ARRAY", "OBJECT", "SCALAR"]: raise err(102, "Incorrect syntax near '" & g & "'.", 15)
@@ -2084,12 +2338,64 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
   of "FORMATMESSAGE":
     var fs: seq[Fn]
     for i in 0 ..< a.len: fs.add a[i].f
-    return CE(t: ty(tNVarchar, 2047), nullable: true, f: proc(c: Ctx): Value =
+    return CE(t: ty(tNVarchar, 4000), nullable: true, f: proc(c: Ctx): Value =
       var v: seq[Value]
       for f in fs: v.add f(c)
       if v[0].isNull: Null else: sv(fmtMsg(v[0].s[], v[1..^1])))
   of "SESSION_CONTEXT": need 1; return f1(ty(tVariant), str(0), (if x.s[] in ses.ctxSess: ses.ctxSess[x.s[]].v else: Null))
   of "EVENTDATA": return k0(ty(tXml), proc(): Value = (if ses.frame != nil and ses.frame.evenement != "": sv(ses.frame.evenement) else: Null))
   of "CONTEXT_INFO": return k0(ty(tVarbinary, 128), proc(): Value = (if "\0context_info" in ses.ctxSess: ses.ctxSess["\0context_info"].v else: Null))
-  of "PERMISSIONS", "STATS_DATE", "INDEXPROPERTY", "FILE_NAME": return konstCE(Null, ty(tVariant))
+  of "PERMISSIONS": return konstCE(iv(-1), ty(tInt))
+  of "STATS_DATE": return konstCE(Null, ty(tDateTime))
+  of "FILEPROPERTY":
+    need 2
+    let quoi = str(1)
+    return f1(ty(tInt), str(0), (block:
+      let p = quoi(c)
+      let journal = ciEq(x.s[], ses.db.name & "_log")
+      if p.isNull or not journal and not ciEq(x.s[], ses.db.name): Null
+      else:
+        case p.s[].toUpperAscii
+        of "ISREADONLY": iv(0)
+        of "ISPRIMARYFILE": iv(int(not journal))
+        of "ISLOGFILE": iv(int(journal))
+        of "SPACEUSED":
+          var n = 0
+          if not journal: (for o in ses.db.objs.values: (if o.k == oTable and o.tbl != nil: n += o.tbl.pages(o.tbl.live)))
+          iv(n)
+        else: Null))
+  of "FILE_NAME", "FILEGROUP_NAME": (if n == "FILEGROUP_NAME": return f1(ty(tNVarchar, 128), int1(0), (if x.i == 1: sv("PRIMARY") else: Null))); return f1(ty(tNVarchar, 128), int1(0), (if x.i == 1: sv(ses.db.name) elif x.i == 2: sv(ses.db.name & "_log") else: Null))
+  of "INDEXPROPERTY":
+    need 3
+    return f3(ty(tInt), int1(0), str(1), str(2), (block:
+      for o in ses.db.objs.values:
+        if o.id == x.i and o.tbl != nil:
+          for i in o.tbl.ixs:
+            if ciEq(i.name, y.s[]):
+              return iv(case z.s[].toLowerAscii
+                of "isclustered": i.clustered.int
+                of "isunique": i.unique.int
+                of "indexid": i.id
+                of "isdisabled": i.disabled.int
+                of "iscolumnstore": i.column.int
+                of "indexdepth": 1
+                of "indexfillfactor", "ispadindex", "isautostatistics", "isstatistics", "ishypothetical", "isfulltextkey", "ispagelockdisallowed", "isrowlockdisallowed": 0
+                else: return Null)
+      Null))
+  of "TYPEPROPERTY":
+    need 2
+    return f2(ty(tInt), str(0), str(1), (block:
+      let nt = nomDe(x.s[])[^1]
+      var t = ty(tNull)
+      for q in Tid: (if q notin {tNull, tTable, tCursor} and ty(q, ord(q != tDec)).baseName.ciEq(nt): t = ty(q, (if q in {tNVarchar, tNChar}: 4000 elif q in {tVarchar, tChar, tVarbinary, tBinary}: 8000 else: 0)))
+      if t.id == tNull:
+        let o = ses.db.objs.getOrDefault("$type." & lc(nt))
+        if o != nil: t = o.typ elif nt.ciEq("sysname"): t = ty(tNVarchar, 128) elif nt.ciEq("numeric"): t = ty(tDec, 0, 38, 38) else: return Null
+      case y.s[].toLowerAscii
+      of "precision": iv(if t.id in Strs + Bins: t.len elif t.id == tDec: 38 else: precSys(t))
+      of "scale": (if t.id in Strs + Bins: Null else: iv(echSys(t)))
+      of "allowsnull": iv(ord(not nt.ciEq("sysname")))
+      of "ownerid": iv(1)
+      of "usesansitrim": (if t.id in Strs + Bins: iv(1) else: Null)
+      else: Null))
   else: raise err(195, "'" & e.parts.join(".") & "' is not a recognized built-in function name.", 15)

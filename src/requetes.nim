@@ -269,7 +269,7 @@ proc sourceFunc(s: Sess, src: Src, sc: Scope): proc(c: Ctx): Rel =
         let tv = (if fs[0].t.id in Strs: ty((if fs[0].t.id in NStrs or fs[1].t.id in NStrs: tNVarchar else: tVarchar), fs[0].t.len) else: ty(tNVarchar, 4000))
         for k in 0 ..< 2: fs[k] = s.toT(fs[k], ty(tNVarchar, -1))
         return proc(c: Ctx): Rel =
-          result = relOf(@[RCol(name: "value", typ: tv, nullable: true)])
+          result = relOf(@[RCol(name: "value", typ: tv)])
           if rang: result.cols.add RCol(name: "ordinal", typ: ty(tBig))
           if ses.dry > 0: return rename(result, src.alias, src.cols, 0)
           let (x, d) = (fs[0].f(c), fs[1].f(c))
@@ -346,6 +346,19 @@ proc sourceFunc(s: Sess, src: Src, sc: Scope): proc(c: Ctx): Rel =
     if lc(src.parts[0]) == "sys" and nm == "dm_exec_sql_text":
       if fs.len != 1: raise err(313, "An insufficient number of arguments were supplied for the procedure or function sys.dm_exec_sql_text.")
       return proc(c: Ctx): Rel = rename(ses.texteDe(if ses.dry > 0: Null else: fs[0].f(c)), src.alias, src.cols, 0)
+    if lc(src.parts[0]) == "sys" and nm in ["dm_exec_describe_first_result_set", "dm_exec_describe_first_result_set_for_object"]:
+      let parObjet = nm.endsWith("object")
+      if fs.len < (if parObjet: 2 else: 1): raise err(313, "An insufficient number of arguments were supplied for the procedure or function sys." & nm & ".")
+      return proc(c: Ctx): Rel =
+        var (q, ps) = ("", "")
+        if ses.dry == 0:
+          let v = fs[0].f(c)
+          if parObjet:
+            if not v.isNull: (for o in ses.db.objs.values: (if o.id == v.i and o.k == oProc: (q = "exec [" & o.schema & "].[" & o.name & "]")))
+          else:
+            if not v.isNull: q = toStr(v, fs[0].t)
+            if fs.len > 1: (let w = fs[1].f(c); if not w.isNull: ps = toStr(w, fs[1].t))
+        rename(ses.decrire(q, ps, true), src.alias, src.cols, 0)
     if lc(src.parts[0]) == "sys" or nm.startsWith("fn_") and s.findObj(src.parts) == nil:
       return proc(c: Ctx): Rel =
         let r = ses.catalogView("sys", nm)
@@ -386,7 +399,7 @@ proc sourceFunc(s: Sess, src: Src, sc: Scope): proc(c: Ctx): Rel =
     for r in fs: (var x: seq[Fn]; (for k, y in r: x.add s.toT(y, ts[k]).f); g.add x)
     return proc(c: Ctx): Rel =
       result = relOf(@[])
-      for k, t in ts: result.cols.add RCol(name: "c" & $k, typ: t, nullable: true, lit: lits[k])
+      for k, t in ts: result.cols.add RCol(name: "c" & $k, typ: t, nullable: g.anyIt(false) or fs.anyIt(it[k].nullable), lit: lits[k])
       if ses.dry == 0:
         for r in g: (var x = newSeqOfCap[Value](r.len); (for f in r: x.add f(c)); result.rows.add x)
       if src.cols.len > 0 or src.alias != "": result = rename(result, src.alias, src.cols, 0)
@@ -627,8 +640,8 @@ proc mkUnit(s: Sess, src: Src, u: var int, parent: Scope, level: int, c: Ctx, ne
     let r = s.resolve(nm)
     let sv0 = s.db
     s.db = r.db
-    let v = (try: s.catalogView((if r.schema == "": "sys" else: lc(r.schema)), lc(r.name)) finally: s.db = sv0)
-    if v != nil and (r.schema != "" or lc(r.name).startsWith("sys")): return rel(rename(v, src.alias, src.cols, my))
+    let v = (try: s.catalogView((if r.schema != "": lc(r.schema) elif r.db.name == "msdb": "dbo" else: "sys"), lc(r.name)) finally: s.db = sv0)
+    if v != nil and (r.schema != "" or r.db.name == "msdb" or lc(r.name).startsWith("sys") or lc(r.name) == "spt_values" and r.db.name == "master"): return rel(rename(v, src.alias, src.cols, my))
     raise err(208, "Invalid object name '" & nm.join(".") & "'.")
   of tsSub:
     let r = s.execSelect(s.plusTot(src.sel, preds, src.alias, src.cols, parent), parent, (if c == nil: newCtx(s) else: c), enCols = true)
@@ -700,8 +713,8 @@ proc mkUnit(s: Sess, src: Src, u: var int, parent: Scope, level: int, c: Ctx, ne
       let sc = Scope(cols: l.cols, parent: parent, level: level)
       for x in src.inCols: ins.add sc.resolveCol(@[x]).idx
       for i, cc in l.cols: (if i notin ins: (ks.add i; r.cols.add cc))
-      r.cols.add RCol(name: src.valCol, typ: l.cols[ins[0]].typ)
-      r.cols.add RCol(name: src.forCol, typ: ty(tNVarchar, 128))
+      r.cols.add RCol(name: src.valCol, typ: l.cols[ins[0]].typ, nullable: true)
+      r.cols.add RCol(name: src.forCol, typ: ty(tNVarchar, 128), nullable: true)
       for x in l.rows:
         for i in ins:
           if x[i].isNull: continue
@@ -955,6 +968,7 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
         verInv = t.ver
       completer()
       relire = completer
+    if s.tranche.a > 0: (parInv = false; relire = nil; ix = nil)         # la suite d'un parcours commencé sans index
     if parInv: ix = nil
     # TOP … ORDER BY, MIN, MAX : un index déjà trié rend les premières lignes sans tout lire
     var lim = (if parInv: 0 else: un.lim)
@@ -1014,7 +1028,7 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
         n.large = 9
         relier(n, res)
       return
-    if ix == nil and not parInv and eqc.len > 0 and t.live > 32 and s.dry == 0:
+    if ix == nil and not parInv and eqc.len > 0 and t.live > 32 and s.dry == 0 and s.tranche.a == 0:
       var k = ""
       for e in eqc: k.add $e.c & ","
       # un parcours par lots va plus vite qu'un index qui rendrait une grande part de la table
@@ -1090,7 +1104,7 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
           if t.chg.len > 0 and not lec.saute and t.autres(s.id):
             s.attendre(t, -1, lec.m, proc(): int =
               for r, g in t.chg:
-                if g.who == s.id: continue
+                if g.who == s.id or s.tranche.b > 0 and ix == nil and not parInv and (r < s.tranche.a or r >= s.tranche.b): continue
                 if g.ix >= 0 and passe(g.im.lire(g.ix), r) or t.alive[r] and passe(t.getRow(r), r): return g.who
               0, lec.presse)
       if relire != nil and verInv != t.ver: relire()              # la table a changé pendant l'attente
@@ -2526,12 +2540,13 @@ type
     sep: string
 proc aggType(fn: string, t: SqlType): SqlType =
   case fn
-  of "COUNT", "GROUPING", "GROUPING_ID", "CHECKSUM_AGG": ty(tInt)
+  of "COUNT", "GROUPING_ID", "CHECKSUM_AGG": ty(tInt)
+  of "GROUPING": ty(tTiny)
   of "COUNT_BIG", "APPROX_COUNT_DISTINCT": ty(tBig)
   of "SUM", "AVG":
     if t.id in {tTiny, tSmall, tInt, tBit, tNull}: ty(tInt)
     elif t.id == tBig: t
-    elif t.id == tDec: ty(tDec, 0, 38, (if fn == "SUM": t.scale else: max(t.scale, 6)))
+    elif t.id == tDec: ty(tDec, t.len, 38, (if fn == "SUM": t.scale else: max(t.scale, 6)))
     elif t.id in {tMoney, tSmallMoney}: ty(tMoney)
     elif t.id in {tReal, tFloat}: ty(tFloat)
     else: raise err(8117, "Operand data type " & t.baseName & " is invalid for " & fn.toLowerAscii & " operator.")
@@ -2844,7 +2859,7 @@ proc groupesEnVecs(s: Sess, z: Puits, ordre: seq[int32], cols: seq[RCol], defs: 
 
 proc groupBy(s: Sess, q: Select, r: Rel, aggs: seq[Expr], sc: Scope, c: Ctx, level: int, enCols = false): tuple[r: Rel, sc: Scope, avant: int] =
   ## avant : nombre de groupes, si HAVING a déjà été appliqué ; -1 sinon
-  let g = Scope(parent: sc.parent, level: level, grouped: true, base: sc, slots: initTable[string, tuple[i: int, t: SqlType]]())
+  let g = Scope(parent: sc.parent, level: level, grouped: true, partiel: q.groupSets.len > 0, base: sc, slots: initTable[string, tuple[i: int, t: SqlType]]())
   var keys: seq[CE]
   var kcan: seq[string]
   for e in q.group:
@@ -2857,7 +2872,7 @@ proc groupBy(s: Sess, q: Select, r: Rel, aggs: seq[Expr], sc: Scope, c: Ctx, lev
   for e in aggs:
     let cn = s.canon(e, sc)
     if cn in g.slots: continue
-    let d = if e.s in ["GROUPING", "GROUPING_ID"]: AggDef(e: e, rt: ty(tInt)) else: s.mkAgg(e, sc)
+    let d = if e.s in ["GROUPING", "GROUPING_ID"]: AggDef(e: e, rt: ty(if e.s == "GROUPING": tTiny else: tInt)) else: s.mkAgg(e, sc)
     d.k = cn
     g.slots[cn] = (keys.len + defs.len, d.rt)
     defs.add d
@@ -3147,6 +3162,7 @@ proc windows(s: Sess, wins: seq[Expr], r: Rel, sc: Scope, c: Ctx, level: int) =
   for e in wins:
     let cn = s.canon(e, sc)
     if cn in sc.slots: continue
+    var nulDisc = 1
     let ov = e.over
     s.stat("win" & $e.pos, "Window Aggregate", ""):
       var gk = ""
@@ -3205,7 +3221,8 @@ proc windows(s: Sess, wins: seq[Expr], r: Rel, sc: Scope, c: Ctx, level: int) =
         af = s.compile(e.a[0], sc); rt = af.t
         if e.a.len > 1: af2 = s.compile(e.a[1], sc).f
         if e.a.len > 2: af3 = s.toT(s.compile(e.a[2], sc), rt).f
-      of "PERCENTILE_CONT", "PERCENTILE_DISC": rt = ty(tFloat); af = s.compile(e.a[0], sc); af2 = s.toT(s.compile(e.ord[0].e, sc), ty(tFloat)).f
+      of "PERCENTILE_CONT": rt = ty(tFloat); af = s.compile(e.a[0], sc); af2 = s.toT(s.compile(e.ord[0].e, sc), ty(tFloat)).f
+      of "PERCENTILE_DISC": (let y = s.compile(e.ord[0].e, sc); nulDisc = ord(y.nullable); rt = y.t; af = s.compile(e.a[0], sc); af2 = y.f)          # rend une des valeurs, avec son type
       else:
         if fn notin AggNames: raise err(195, "'" & fn & "' is not a recognized function name.", 15)
         d = s.mkAgg(e, sc); rt = d.rt
@@ -3242,15 +3259,20 @@ proc windows(s: Sess, wins: seq[Expr], r: Rel, sc: Scope, c: Ctx, level: int) =
             let j = if fn == "LAG": i - off else: i + off
             let df = if af3 == nil: Null else: af3(c)
             if j >= a and j < b: (c.cur[level] = r.rows.at(j); vals[i] = af.f(c)) else: vals[i] = df
-        of "PERCENTILE_CONT", "PERCENTILE_DISC":
+        of "PERCENTILE_DISC":
+          var xs: seq[Value]
+          for i in a ..< b: (c.cur[level] = r.rows.at(i); let v = af2(c); (if not v.isNull: xs.add v))
+          xs.sort(compare); (if e.ord[0].desc: xs.reverse)
+          let res = (if xs.len > 0: xs[max(0, int(ceil(convertTo(af.f(c), af.t, ty(tFloat)).f * xs.len.float)) - 1)] else: Null)
+          for i in a ..< b: vals[i] = res
+        of "PERCENTILE_CONT":
           var xs: seq[float]
           for i in a ..< b: (c.cur[level] = r.rows.at(i); let v = af2(c); (if not v.isNull: xs.add v.f))
           xs.sort; (if e.ord[0].desc: xs.reverse)
           let p = convertTo(af.f(c), af.t, ty(tFloat)).f
           var res = Null
           if xs.len > 0:
-            if fn == "PERCENTILE_DISC": res = fv(xs[max(0, int(ceil(p * xs.len.float)) - 1)])
-            else: (let x = p * (xs.len - 1).float; let lo = int(floor(x)); let hi = min(lo + 1, xs.high); res = fv(xs[lo] + (xs[hi] - xs[lo]) * (x - lo.float)))
+            (let x = p * (xs.len - 1).float; let lo = int(floor(x)); let hi = min(lo + 1, xs.high); res = fv(xs[lo] + (xs[hi] - xs[lo]) * (x - lo.float)))
           for i in a ..< b: vals[i] = res
         else:
           # cadre : défaut = début de partition -> dernier pair ; sans ORDER BY = toute la partition
@@ -3290,13 +3312,14 @@ proc windows(s: Sess, wins: seq[Expr], r: Rel, sc: Scope, c: Ctx, level: int) =
       for i in 0 ..< cnt: (var x = r.rows.take(i); x.add vals[i]; o.add x)
       r.rows = o
       sc.slots[cn] = (base + k, rt)
+      if fn == "PERCENTILE_DISC" and nulDisc == 0: sc.sures.incl cn
       inc k
       relier(n, r, r)
       if n != nil: (n.read += cnt; n.outp += cnt; n.detail = short(e.text); n.est = r.est; n.cols.add "Expr" & $(1001 + base + k))
 
 # ---- FOR XML / FOR JSON ----
 proc xmlVal(v: Value, t: SqlType): string =
-  if v.kind == vFloat: formatFloat(v.f, ffScientific, 15) elif v.kind == vDT: dtStyle(v.i, t.id, t.scale, (if t.id == tDate: 23 else: 126), 0) else: toStr(v, t)
+  if v.kind == vFloat: toStr(v, ty(tFloat), 2) elif v.kind == vDT: dtStyle(v.i, t.id, t.scale, (if t.id == tDate: 23 else: 126), 0) else: toStr(v, t)
 proc forXml(q: Select, r: Rel): string =
   let elems = q.forMode == "PATH" or "ELEMENTS" in q.forOpts
   let rn = if q.forMode == "PATH" and q.forElem == "" and '\'' in q.src[][q.pos ..< q.fin].split("PATH")[^1].split("path")[^1]: "" elif q.forElem != "": q.forElem elif q.forMode == "AUTO" and r.cols.len > 0 and r.cols[0].alias != "": r.cols[0].alias else: "row"
@@ -3304,13 +3327,15 @@ proc forXml(q: Select, r: Rel): string =
   var decl = ""
   for i in countdown(q.xns.len - 2, 0, 2): decl.add " xmlns" & (if q.xns[i] == "": "" else: ":" & q.xns[i]) & "=\"" & xesc(q.xns[i + 1]).replace("\"", "&quot;") & "\""
   let aRoot = "ROOT" in q.forOpts
+  let nil1 = "XSINIL" in q.forOpts            # les colonnes nulles sont écrites, marquées xsi:nil
+  if nil1: decl.add " xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\""
   let (dl, dc) = ((if aRoot: "" else: decl), (if aRoot or rn != "": "" else: decl))
   for x in r.rows:
     var at, bd = ""
     var open: seq[string]
     for i, cc in r.cols:
-      if x[i].isNull: continue
-      let v = if cc.typ.id == tXml: x[i].s[] else: xesc(xmlVal(x[i], cc.typ))
+      if x[i].isNull and not (nil1 and elems and cc.name != "" and cc.name[0] != '@' and cc.name notin ["*", "text()", "data()"] and not cc.name.split('/')[^1].startsWith("@")): continue
+      let v = if x[i].isNull: "" elif cc.typ.id == tXml: x[i].s[] else: xesc(xmlVal(x[i], cc.typ))
       if cc.name.startsWith("@"): at.add " " & cc.name[1..^1] & "=\"" & v.replace("\"", "&quot;") & "\""
       elif cc.name == "" or cc.name in ["*", "text()", "data()"]:
         if cc.name == "data()" and bd != "": bd.add " "
@@ -3324,6 +3349,7 @@ proc forXml(q: Select, r: Rel): string =
         if p[^1] == "text()": bd.add v
         elif p[^1].startsWith("@"):
           let z = bd.rfind('>'); bd.insert(" " & p[^1][1..^1] & "=\"" & v & "\"", z)
+        elif x[i].isNull: bd.add "<" & p[^1] & (if open.len == 0: dc else: "") & " xsi:nil=\"true\"/>"
         else: bd.add "<" & p[^1] & (if open.len == 0: dc else: "") & ">" & v & "</" & p[^1] & ">"
       else: at.add " " & cc.name & "=\"" & v.replace("\"", "&quot;") & "\""
     while open.len > 0: bd.add "</" & open.pop & ">"
@@ -3337,7 +3363,7 @@ proc forJson(q: Select, r: Rel, isJ: seq[bool]): string =
     elif t.id == tVector: texteVecteur(v.s[], t.scale == 1, true)
     elif j or t.id == tJson: v.s[]
     elif t.id == tBit: (if v.i != 0: "true" else: "false")
-    elif t.id in {tFloat, tReal}: formatFloat(v.f, ffScientific, 15)
+    elif t.id in {tFloat, tReal}: toStr(v, ty(tFloat), 2)
     elif t.id in Nums: toStr(v, t, 2)
     elif v.kind == vDT: "\"" & xmlVal(v, t) & "\""
     else: "\"" & jstr(toStr(v, t)) & "\""
@@ -3376,7 +3402,12 @@ proc sortBy(s: Sess, rows, keys: var Rows, ord: seq[OrdItem], lim = high(int)): 
 proc topOf(s: Sess, q: Select, parent: Scope): int =
   ## nombre de lignes utiles après le tri, s'il est connu d'avance
   result = high(int)
-  if q.ties or q.percent or s.dry > 0: return
+  if s.dry > 0: return
+  if q.offset != nil:
+    if s.compile(q.offset, nil).f(newCtx(s)).i < 0: raise err(10742, "The offset specified in a OFFSET clause may not be negative.")
+    if q.fetch != nil and s.compile(q.fetch, nil).f(newCtx(s)).i < 1: raise err(10744, "The number of rows provided for a FETCH clause must be greater then zero.")
+  if q.top != nil and (let v = s.compile(q.top, parent).f(newCtx(s)); not v.isNull and v.kind == vInt and v.i < 0): raise err(127, "A TOP N or FETCH rowcount value may not be negative.", 15)
+  if q.ties or q.percent: return
   if q.top != nil: (let v = s.compile(q.top, parent).f(newCtx(s)); (if not v.isNull: result = max(0, convertTo(v, ty(tNull), ty(tBig)).i.int)))
   elif q.offset != nil and q.fetch != nil: result = max(0, s.compile(q.offset, nil).f(newCtx(s)).i.int + s.compile(q.fetch, nil).f(newCtx(s)).i.int)
 proc distinctRows(s: Sess, rows, keys: var Rows, depth = 0): int {.discardable.} =
@@ -3453,6 +3484,7 @@ proc setOp(s: Sess, op: string, a, b: Rows, res: var Rows, depth = 0): int {.dis
 
 proc cutRows(s: Sess, q: Select, r: Rel, keys: Rows, sc: Scope) =
   if s.dry > 0: return
+  discard s.topOf(q, sc)
   if q.offset != nil:
     let o = s.compile(q.offset, nil).f(newCtx(s)).i.int
     r.rows = r.rows.slice(o)
@@ -3489,6 +3521,7 @@ proc recursive(s: Sess, d: CteDef, c: Ctx) =
   d.recur = true
   let base = s.execSelect(anchor, d.scope, c)
   let shape = rename(base, d.c.name, d.c.cols, 0)
+  for x in shape.cols.mitems: x.nullable = true          # ce que rend le membre récursif n'est pas connu d'avance
   var all = Rel(cols: shape.cols, rows: shape.rows.share)
   var cur = shape
   var lim = 100
@@ -3742,7 +3775,7 @@ proc execSelect*(s: Sess, q: Select, parent: Scope, c: Ctx, top = false, enCols 
     for i in 0 ..< a.cols.len:
       let t = common(a.cols[i].typ, b.cols[i].typ)
       if t.id in Opaques and q.setop != "UNION ALL": raise err(5335, "The data type " & t.baseName & " cannot be used as an operand to the UNION, INTERSECT or EXCEPT operators because it is not comparable.")
-      result.cols[i].typ = t; result.cols[i].nullable = a.cols[i].nullable or b.cols[i].nullable; result.cols[i].lit = a.cols[i].lit and b.cols[i].lit; (if a.cols[i].mq == "": result.cols[i].mq = b.cols[i].mq)
+      result.cols[i].typ = t; result.cols[i].nullable = (if q.setop == "EXCEPT": a.cols[i].nullable elif q.setop == "INTERSECT": a.cols[i].nullable and b.cols[i].nullable else: a.cols[i].nullable or b.cols[i].nullable); result.cols[i].lit = a.cols[i].lit and b.cols[i].lit; (if a.cols[i].mq == "": result.cols[i].mq = b.cols[i].mq)
       ca.add not same(t, a.cols[i].typ) and a.cols[i].typ.id != tNull; cb.add not same(t, b.cols[i].typ) and b.cols[i].typ.id != tNull
     proc conv(r: Rel, cv: seq[bool], res: Rel) =
       if true in cv:
@@ -3919,11 +3952,16 @@ proc execSelect*(s: Sess, q: Select, parent: Scope, c: Ctx, top = false, enCols 
     if it.e.k != ekStar: items.add it; continue
     let qual = if it.e.parts.len > 0: it.e.parts[^1] else: ""
     var cs: seq[int]
-    for i, x in rel.cols: (if not x.hidden and (qual == "" or ciEq(x.alias, qual)): cs.add i)
+    for i, x in rel.cols:
+      if x.hidden or not (qual == "" or ciEq(x.alias, qual)): continue
+      # table à COLUMN_SET : * rend le jeu de colonnes et tait les colonnes SPARSE
+      if x.tbl != nil and x.o < x.tbl.cols.len and x.tbl.cols[x.o].sparse and x.tbl.cols[x.o].name == x.name and x.tbl.cols.anyIt(it.jeu) and rel.cols.countIt(it.tbl == x.tbl and it.alias == x.alias) >= x.tbl.cols.len: continue
+      cs.add i
     if cs.len == 0 and q.frm.len == 0: raise err(263, "Must specify table to select from.")
     if cs.len == 0: raise err(107, "The column prefix '" & qual & "' does not match with a table name or alias name used in the query.", 15)
     cs.sort(proc(a, b: int): int = (result = cmp(rel.cols[a].u, rel.cols[b].u); (if result == 0: result = cmp(rel.cols[a].o, rel.cols[b].o))))
     for i in cs: items.add SelItem(e: Expr(k: ekSlot, slot: i, typ: rel.cols[i].typ), alias: rel.cols[i].name)
+  if items.len > 4096 and level == 0 and s.inExpr == 0: raise err(1056, "The number of elements in the select list exceeds the maximum allowed number of 4096 elements.", 15)
   # alias de colonnes dans ORDER BY
   var ords = q.ord
   var ordOut = newSeq[int](ords.len)

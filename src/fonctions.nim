@@ -384,7 +384,7 @@ proc remplacer*(m: Motif, t: seq[Rune], par: string, depuis, laquelle: int): str
 # ---------------------------------------------------------------- Gzip
 proc gzip*(s: string): string =
   ## RFC 1952 ; répétitions cherchées dans 32 Kio, code de Huffman fixe
-  var r = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x0b"
+  var r = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x04\x00"
   var (tampon, nb) = (0'u64, 0)
   proc bits(v, n: int) =
     tampon = tampon or (v.uint64 shl nb); nb += n

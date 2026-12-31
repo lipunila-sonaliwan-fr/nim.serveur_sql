@@ -15,6 +15,7 @@ type
     ctx: P
     autosigne*: bool
   Canal* = ref object
+    annulation*: bool                ## client : demande d'annulation partie, accusé de réception attendu
     sock*: Socket
     ssl: P
     entree, sortie: P           ## tampons d'OpenSSL : octets chiffrés reçus, octets chiffrés à envoyer
@@ -211,7 +212,15 @@ proc brut(c: Canal, p: P, n: int): int =
     when defined(posix): (if result < 0 and errno == EINTR: continue)
     break
   if result <= 0: raise newException(IOError, "connexion fermée")
-proc envoyerBrut(c: Canal, s: string) = (if s.len > 0: c.sock.send(s))
+proc envoyerBrut(c: Canal, s: string) =
+  ## Socket.send n'est pas employé : quand le client a coupé, il avale l'erreur et recommence sans fin
+  var i = 0
+  while i < s.len:
+    let n = nativesockets.send(c.sock.getFd, unsafeAddr s[i], (s.len - i).cint, (when defined(linux): MSG_NOSIGNAL.cint else: 0.cint))
+    if n > 0: i += n
+    else:
+      when defined(posix): (if n < 0 and errno == EINTR: continue)
+      raise newException(OSError, "connexion fermée par le client")
 template sousVerrou(c: Canal, body: untyped) =
   acquire(c.verrou)
   try: body
@@ -278,7 +287,10 @@ proc apercu*(c: Canal): int =
   if c.ssl == nil:
     var b: array[8, char]
     let g = (when defined(windows): recv(c.sock.getFd, addr b[0], 8, MSG_PEEK.cint) else: posix.recv(c.sock.getFd, addr b[0], 8, MSG_PEEK.cint))
-    return (if g == 0: -2 elif g > 0: b[0].ord else: -1)
+    if g < 0:                          # quelque chose à lire et lecture impossible : le client a coupé brutalement
+      when defined(posix): (if errno in [EINTR, EAGAIN]: return -1)
+      return -2
+    return (if g == 0: -2 else: b[0].ord)
   try:
     var t: array[16384, char]
     c.nourrir(addr t[0], c.brut(addr t[0], t.len))

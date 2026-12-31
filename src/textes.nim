@@ -244,6 +244,50 @@ proc jset*(j: JsonNode, p: string, v: JsonNode, app, del: bool) =
   else: n[nm] = v
 
 # ---------------------------------------------------------------- XML
+proc nomXml*(s: string): string =
+  ## nom de colonne écrit en nom d'élément : ce qui n'y a pas sa place devient _xHHHH_
+  var debut = true
+  for r in runes(s):
+    let c = r.int
+    if c >= 128 or chr(c) in Letters + {'_'} or not debut and chr(c) in Digits + {'-', '.'}: result.add $r
+    else: result.add "_x" & toHex(c, 4) & "_"
+    debut = false
+proc deNomXml(s: string): string =
+  var i = 0
+  while i < s.len:
+    if s[i] == '_' and i + 6 < s.len and s[i + 1] == 'x' and s[i + 6] == '_' and s[i + 2 .. i + 5].allCharsInSet(HexDigits): (result.add $Rune(parseHexInt(s[i + 2 .. i + 5])); i += 7)
+    else: (result.add s[i]; inc i)
+proc elementsXml*(s: string): seq[(string, string)] =
+  ## <a>1</a><b>2</b> -> (a, 1), (b, 2) : éléments simples à la suite, tels qu'en rend un COLUMN_SET
+  var i = 0
+  proc faux() = raise err(9400, "XML parsing: line 1, character " & $(i + 1) & ", unexpected end of input or element")
+  while true:
+    while i < s.len and s[i] in Whitespace: inc i
+    if i >= s.len: return
+    if s[i] != '<': faux()
+    let f = s.find('>', i)
+    if f < 0: faux()
+    var n = s[i + 1 ..< f]
+    let vide = n.endsWith("/")
+    if vide: n.setLen n.len - 1
+    let k = n.find(Whitespace)
+    if k >= 0: n.setLen k                      # attributs (xml:space…) : ignorés
+    i = f + 1
+    if vide: (result.add (deNomXml(n), ""); continue)
+    let g = s.find("</" & n & ">", i)
+    if g < 0: faux()
+    var t = s[i ..< g]
+    if '<' in t: raise err(6966, "The column set value must contain only simple elements: '" & n & "'.")
+    var j = 0
+    while (j = t.find("&#", j); j >= 0):
+      let e = t.find(';', j)
+      if e < 0: break
+      let c = (try: (if t[j + 2] in {'x', 'X'}: parseHexInt(t[j + 3 ..< e]) else: parseInt(t[j + 2 ..< e])) except ValueError: -1)
+      if c < 0: (j = e; continue)
+      t = t[0 ..< j] & $Rune(c) & t[e + 1 .. ^1]
+      inc j
+    result.add (deNomXml(n), t.multiReplace(("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")))
+    i = g + n.len + 3
 proc xesc*(s: string): string =
   for c in s:
     case c

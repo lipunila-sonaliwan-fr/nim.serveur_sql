@@ -57,9 +57,9 @@ proc repartirLignes(s: Sess, c: Ctx, dop, n: int, corps: proc(w: Ouvrier, m, a, 
     let v = n div (dop * 4)
     if v < pas: max(1, v) else: min(16384, v div pas * pas))
   let ch = Chantier(s: s, causes: newSeq[ref Exception](dop))
-  let (esp, jd, ctx) = (espace, jourDabord, c)
+  let (esp, jd, pb, ctx) = (espace, jourDabord, pageBase, c)
   result = equipe(dop, proc(k: int) =
-    if k > 0: (espace = esp; jourDabord = jd; lus = 0)
+    if k > 0: (espace = esp; jourDabord = jd; pageBase = pb; lus = 0)
     try:
       let w = Ouvrier(k: k, c: Ctx(s: s, cur: ctx.cur), ch: ch)
       while not ch.arret:

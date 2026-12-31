@@ -37,9 +37,13 @@ ATT = 'c-rlpOK<GRk%j+?psmevz8^wQ14Xj97+`*Z+Y3HdMz3tZKYzZ+Bqi!qYJ1wgi_yK^x1=JAWRa
 # --- fichier natif écrit par le pilote de Microsoft
 ecrit('n.bcp', dec(BCP)); ecrit('n.fmt', dec(FMT)); att = json.loads(dec(ATT))
 def lu(t): return [[None if v is None else v.hex() if isinstance(v, bytes) else str(v) for v in r] for r in q(f'select {REQ} from {t}')]
+def pareil(a, b):
+    if a == b: return True
+    try: return 'e' in a and abs(float(a) - float(b)) <= 1e-15 * abs(float(a))          # la référence n'a que 16 chiffres
+    except (TypeError, ValueError): return False
 def compare(n, t='n9'):
     r = lu(t); cle = lambda x: str(x)
-    faux = [(a, b) for x, y in zip(sorted(r, key=cle), sorted(att, key=cle)) for a, b in zip(x, y) if a != b]
+    faux = [(a, b) for x, y in zip(sorted(r, key=cle), sorted(att, key=cle)) for a, b in zip(x, y) if not pareil(a, b)]
     bien(n, len(r) == len(att) and not faux, (len(r), len(att), faux[:3]))
 q(f'create table n9({COL})')
 q("bulk insert n9 from 'n.bcp' with (datafiletype='native')"); compare('natif')
