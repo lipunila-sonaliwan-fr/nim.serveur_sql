@@ -174,7 +174,8 @@ proc rdVal*(r: Rdr, t: SqlType, fixed: bool, inRow = false): Value =
     let pl = r.n(1)
     let pr = r.nb(pl)
     let b = r.nb(e - r.i)
-    rdRaw(b, (case bt
+    # la valeur garde son type d'origine
+    let base = (case bt
       of 0x38: ty(tInt)
       of 0x7F: ty(tBig)
       of 0x34: ty(tSmall)
@@ -194,7 +195,8 @@ proc rdVal*(r: Rdr, t: SqlType, fixed: bool, inRow = false): Value =
       of 0x29: ty(tTime, 0, 0, pr[0].ord)
       of 0x2A: ty(tDateTime2, 0, 0, pr[0].ord)
       of 0x2B: ty(tDTO, 0, 0, pr[0].ord)
-      else: ty(tNVarchar)))
+      else: ty(tNVarchar))
+    convertTo(rdRaw(b, base), base, ty(tVariant))
   else:
     let k = r.n(1)
     if k == 0: Null else: rdRaw(r.nb(k), t)

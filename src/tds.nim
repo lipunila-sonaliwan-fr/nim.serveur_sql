@@ -569,7 +569,7 @@ proc doBulk(c: Conn, r: Rdr) =
     for x in rows:
       for q, v in x:
         if v.kind == vStr and ct[q].len > 0 and charLen(v.s[]) > ct[q].len or v.kind == vBin and ct[q].len > 0 and ct[q].id in Bins and v.s[].len > ct[q].len: raise err(4815, "Received an invalid column length from the bcp client for colid " & $(q + 1) & ".")
-    s.bulkInsert(t, cols, ct.mapIt(it.sansPage), rows, "FIRE_TRIGGERS" in c.bulk.options, "KEEP_NULLS" in c.bulk.options)
+    s.bulkInsert(t, cols, ct.mapIt(it.sansPage), rows, "FIRE_TRIGGERS" in c.bulk.options, "KEEP_NULLS" in c.bulk.options, "CHECK_CONSTRAINTS" in c.bulk.options)
     n = rows.len)
   if ok: c.sink.doneTok(0xFD, 0x10, 0xF0, n); c.sink.flushDone(false)
   else: c.finish(false)

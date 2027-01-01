@@ -37,7 +37,7 @@ bien('sp_cursor : UPDATE, DELETE, INSERT', r[2] == [(1, 'n1', 1), (2, 'maj', 1),
 r = tous(k, O % (1, 4) + "exec sp_cursorfetch @c, 1, 0, 2; exec sp_cursor @c, 33, 0, N't', N'set n=concat(n,char(33))'; exec sp_cursoroption @c, 2, N'monc'; exec sp_cursorfetch @c, 2, 0, 1; update t set k=0 where current of monc; exec sp_cursorclose @c; select i,n,k from t where i<5")
 bien('sur tout le tampon, puis par son nom', r[-1] == [(1, 'n1!', 2), (2, 'maj!', 4), (4, 'n4', 0)], r)
 r = tous(k, "declare @h int,@c int,@r int; exec sp_cursorprepare @h output, N'@a int', N'select i from t where i>@a order by i', 1, 8, 1; exec sp_cursorexecute @h, @c output, 8, 1, @r output, 8; exec sp_cursorfetch @c,2,0,9; exec sp_cursorclose @c; exec sp_cursorexecute @h, @c output, 8, 1, @r output, 9; select @r; exec sp_cursorclose -1; exec sp_cursorunprepare @h"); bien('préparé', r[1] == [(9, 1), (10, 1), (77, 1)] and r[3] == [(2,)], r)
-r = tous(k, "declare @c int,@s int=0x6010,@m int=1,@r int=50; exec sp_cursoropen @c output, N'select i from t where i<3', @s output, @m output, @r output; select @c, @r"); bien('AUTO_FETCH et AUTO_CLOSE', r == [[(1, 1), (2, 1)], [(0, 2)]], r)
+r = tous(k, "declare @c int,@s int=0x6010,@m int=1,@r int=50; exec sp_cursoropen @c output, N'select i from t where i<3', @s output, @m output, @r output; select @c, @r"); bien('AUTO_FETCH et AUTO_CLOSE', r == [[(1, 1), (2, 1)], [(0, -1)]], r)
 for s, n in (('exec sp_cursorfetch 5, 2, 0, 1', 16909), (O % (8, 1) + "exec sp_cursorfetch @c,2,0,1; exec sp_cursor @c,33,1,N'',@n='x'", 16929), (O % (1, 4) + "exec sp_cursor @c,34,1,N''", 16930), (O % (4, 4) + 'exec sp_cursorfetch @c,8,0,1', 16911), ("declare @c int; exec sp_cursoropen @c output, N'update t set k=k'", 16937), ("declare @c int; exec sp_cursoropen @c output, N'select * from nulle'", 208)): r = err(k, s); bien(s[-90:], r == n, (r, n))
 q(k, "exec sp_cursorclose -1"); q(k, "delete l; delete t; insert t select value, concat('n',value), value*2 from generate_series(1,10)")
 # --- par le pilote de Microsoft
@@ -115,7 +115,7 @@ if mssql_python_odbc:
     def erreur(f):
         try: f(); return 0
         except Err as e: return e.args[0][0][1] or e.args[0][0][0]
-    for typ, conc, rt, rc in ((3, 1, 3, 1), (1, 1, 1, 1), (1, 2, 1, 2), (1, 3, 1, 3), (1, 4, 1, 4), (2, 4, 1, 4), (0, 1, 0, 1), (0, 2, 0, 2)):
+    for typ, conc, rt, rc in ((3, 1, 3, 1), (1, 1, 1, 1), (1, 2, 1, 2), (1, 3, 1, 3), (1, 4, 1, 4), (2, 4, 2, 4), (0, 1, 0, 1), (0, 2, 0, 2)):
         s = c.st(typ, conc, 3); s.ex('select i,n from t order by i').bind(int, str); bien(f'type et concurrence obtenus {typ}/{conc}', (s.attr(6), s.attr(7)) == (rt, rc), (s.attr(6), s.attr(7), s.nb()))
         r = [[x[0] for x in s.f() or []]]
         if typ: r += [[x[0] for x in s.f(o, n) or []] for o, n in ((3, 0), (4, 0), (5, 5), (6, -1), (2, 0), (4, 0), (1, 0), (5, -2), (5, 99), (4, 0), (6, -50))]

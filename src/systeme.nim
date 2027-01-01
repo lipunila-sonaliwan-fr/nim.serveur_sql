@@ -99,6 +99,8 @@ proc mkRel(spec: string): Rel =
       of "O": ty(tDTO, 0, 0, 7)
       of "g": ty(tGuid)
       of "f": ty(tFloat)
+      of "N": ty(tDec, 1, 25, 0)
+      of "M": ty(tDec, 1, 20, 0)
       of "w": ty(tVariant)
       of "X": ty(tXml)
       elif tn[0] == 'a': ty(tVarchar, parseInt(tn[1 .. ^1]))
@@ -365,10 +367,10 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
     for d in srv.dbs.values: result.rows.add @[sv(d.name), iv(d.id), Null, binv("\x01"), dtv(d.created), iv(d.compat), sv(d.collation), iv(0), sv("MULTI_USER"), bv(false), bv(false), bv(false), iv(d.etatBase.k), sv(d.etatBase.t), bv(false), iv(ord(d.snap)), sv(if d.snap: "ON" else: "OFF"), bv(d.rcsi), iv([3, 1, 2][d.modele]), sv(["SIMPLE", "FULL", "BULK_LOGGED"][d.modele]), iv(2), bv(true), bv(false), bv(false), bv(false), iv(0), iv(d.id),
       bv(false), bv(false), bv(false), bv(true), bv(true), sv("CHECKSUM"), binv(md5(d.name & $d.id)[0 .. 15]), iv(d.attenteJournal.k), sv(d.attenteJournal.t)]
   of "database_recovery_status":
-    result = mkRel("database_id i;database_guid g?;family_guid g?;last_log_backup_lsn f?;recovery_fork_guid g?;first_recovery_fork_guid g?;fork_point_lsn f?")
+    result = mkRel("database_id i;database_guid g?;family_guid g?;last_log_backup_lsn N?;recovery_fork_guid g?;first_recovery_fork_guid g?;fork_point_lsn N?")
     for d in srv.dbs.values:
       let g = (if d.chaine != "": binv(guidPq(d.chaine)) else: Null)
-      result.rows.add @[iv(d.id), binv(md5(d.name & $d.id)[0 .. 15]), g, (if d.chaine != "": fv(parseFloat(lsnTexte(d.lsnLog))) else: Null), g, Null, Null]
+      result.rows.add @[iv(d.id), binv(md5(d.name & $d.id)[0 .. 15]), g, (if d.chaine != "": dv(parseDec(lsnTexte(d.lsnLog))) else: Null), g, Null, Null]
   of "dm_db_log_space_usage":
     result = mkRel("database_id s;total_log_size_in_bytes B;used_log_space_in_bytes B;used_log_space_in_percent f;log_space_in_bytes_since_last_backup B")
     let n = octetsJournal()
@@ -585,7 +587,7 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
   of "dm_exec_sessions", "sysprocesses", "dm_exec_requests", "dm_exec_connections":
     result = mkRel("session_id i;spid i;login_time d;host_name n?;program_name n?;login_name;loginame;status;database_id i;dbid i;open_transaction_count i;is_user_process b;blocking_session_id i;blocked i;command n?;client_net_address n?;auth_scheme;net_transport;encrypt_option;encrypt_protocol n?;transaction_isolation_level s;language n?;cpu_time i;total_elapsed_time i")
     let toutes = s.aServeur("VIEW SERVER STATE")
-    for x in sessions: (if toutes or x == s: result.rows.add @[iv(x.id), iv(x.id), dtv(roundDatetime(x.login)), sv(x.host), sv(x.app), sv(x.user), sv(x.user), sv(x.status), iv(x.db.id), iv(x.db.id), iv(x.tran), bv(true), iv(srv.waits.getOrDefault(x.id, 0)), iv(srv.waits.getOrDefault(x.id, 0)), sv(short(x.lastSql, 60)), sv("127.0.0.1"), sv("SQL"), sv("TCP"), sv(if x.chiffre == "": "FALSE" else: "TRUE"), (if x.chiffre == "": Null else: sv(x.chiffre)), iv(max(1, 1 + ["READ UNCOMMITTED", "READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE", "SNAPSHOT"].find(x.isolation))), sv(x.lang), iv(x.cpuUs div 1000), iv(x.dureeUs div 1000)])
+    for x in sessions: (if toutes or x == s: result.rows.add @[iv(x.id), iv(x.id), dtv(roundDatetime(x.login)), sv(x.host), sv(x.app), sv(x.user), sv(x.user), sv(x.status), iv(x.db.id), iv(x.db.id), iv(x.tran), bv(true), iv(srv.waits.getOrDefault(x.id, 0)), iv(srv.waits.getOrDefault(x.id, 0)), sv(short(x.lastSql, 60)), sv(if x.adresse == "": "127.0.0.1" else: x.adresse), sv("SQL"), sv("TCP"), sv(if x.chiffre == "": "FALSE" else: "TRUE"), (if x.chiffre == "": Null else: sv(x.chiffre)), iv(max(1, 1 + ["READ UNCOMMITTED", "READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE", "SNAPSHOT"].find(x.isolation))), sv(x.lang), iv(x.cpuUs div 1000), iv(x.dureeUs div 1000)])
   of "dm_tran_locks", "syslockinfo":
     result = mkRel("resource_type;resource_subtype;resource_database_id i;resource_description;resource_associated_entity_id B;request_mode;request_type;request_status;request_session_id i;request_owner_type")
     let rs = result
@@ -620,13 +622,20 @@ proc vueCatalogue(s: Sess, schema, name: string): Rel =
     result = mkRel("session_id i;transaction_id B;name;open_transaction_count i;is_user_transaction b;isolation;changes B")
     for x in sessions: (if x.tran > 0: result.rows.add @[iv(x.id), iv(x.id), sv("user_transaction"), iv(x.tran), bv(true), sv(x.tranIso), iv(x.undo.len)])
   of "dm_os_sys_info":
-    result = mkRel("cpu_count i;physical_memory_kb B;sqlserver_start_time d;committed_kb B;max_workers_count i;scheduler_count i")
-    result.rows.add @[iv(cpuCount()), iv(0), dtv(roundDatetime(srv.started)), iv(pool.used div 1024), iv(512), iv(coeursMax)]
+    result = mkRel("cpu_count i;physical_memory_kb B;sqlserver_start_time d;committed_kb B;max_workers_count i;scheduler_count i;affinity_type i;affinity_type_desc n60;socket_count i;numa_node_count i")
+    result.rows.add @[iv(cpuCount()), iv(0), dtv(roundDatetime(srv.started)), iv(pool.used div 1024), iv(512), iv(coeursMax), iv(2), sv("AUTO"), iv(1), iv(1)]
   of "dm_os_workers":
     ## fils auxiliaires, créés au premier besoin
     result = mkRel("worker_id i;scheduler_id i;state")
     let e = etat()
     for i in 1 .. e.fils: result.rows.add @[iv(i), iv(i mod coeursMax), sv("AVAILABLE")]
+  of "dm_os_nodes":
+    result = mkRel("node_id s;node_state_desc n256;memory_node_id s;cpu_affinity_mask B;online_scheduler_count s;online_scheduler_mask B;processor_group s;cpu_count i")
+    let m = (if coeursMax >= 64: -1 else: (1 shl coeursMax) - 1)
+    result.rows.add @[iv(0), sv("ONLINE"), iv(0), iv(m), iv(coeursMax), iv(m), iv(0), iv(cpuCount())]
+  of "dm_os_memory_nodes":
+    result = mkRel("memory_node_id s;virtual_address_space_committed_kb B;pages_kb B")
+    result.rows.add @[iv(0), iv(pool.used div 1024), iv(pool.used div 1024)]
   of "dm_os_schedulers":
     result = mkRel("scheduler_id i;cpu_id i;status;is_online b;current_workers_count i;active_workers_count i;work_queue_count B")
     let e = etat()

@@ -297,7 +297,7 @@ proc treeKey*(t: Tbl, ix: Index, v: openArray[Value], side = 0, ok: var bool): s
   for j, x in v:
     let k = ix.keys[j]
     if not encKey(result, t.cols[k.c].typ, colKind(t.cols[k.c].typ), x, k.desc, (if j == v.high: side else: 0)): ok = false
-proc rowKey(t: Tbl, ix: Index, row: int): string =
+proc rowKey*(t: Tbl, ix: Index, row: int): string =
   var v = newSeq[Value](ix.keys.len)
   for j, k in ix.keys: v[j] = t.data[k.c].get(row)
   var ok = true

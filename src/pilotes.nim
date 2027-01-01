@@ -69,9 +69,10 @@ proc sousMotif(x, motif: string, motifs: bool): bool =
 proc deviner(s: Sess, e: Expr, sc: Scope) =
   ## sp_describe_undeclared_parameters : un paramètre inconnu prend le type de ce à quoi on le compare
   proc inconnu(x: Expr): bool = x.k == ekVar and not x.s.startsWith("@@") and x.s notin s.frame.vars and s.devine.getOrDefault(x.s).id == tNull
-  proc retenir(x: Expr, t: SqlType) =
+  proc retenir(x: Expr, t: SqlType, exact = false) =
     if t.id == tNull: return
     var t = t
+    if exact: (s.devine[x.s] = t; return)          # comparé à une colonne : son type même ; ailleurs, le plus long de sa famille
     case t.id
     of tVarchar, tChar: t = ty(tVarchar, (if t.len < 0: -1 else: 8000))
     of tNVarchar, tNChar: t = ty(tNVarchar, (if t.len < 0: -1 else: 4000))
@@ -81,13 +82,14 @@ proc deviner(s: Sess, e: Expr, sc: Scope) =
   proc typeDe(x: Expr): SqlType = (try: s.compile0(x, sc).t except SqlErr: ty(tNull))
   case e.k
   of ekBin:
-    if e.a[0].inconnu and not e.a[1].inconnu: e.a[0].retenir(typeDe(e.a[1]))
-    elif e.a[1].inconnu and not e.a[0].inconnu: e.a[1].retenir(typeDe(e.a[0]))
+    let cmp = e.op in ["=", "<>", "!=", "<", ">", "<=", ">=", "!<", "!>"]
+    if e.a[0].inconnu and not e.a[1].inconnu: e.a[0].retenir(typeDe(e.a[1]), cmp and e.a[1].k == ekCol)
+    elif e.a[1].inconnu and not e.a[0].inconnu: e.a[1].retenir(typeDe(e.a[0]), cmp and e.a[0].k == ekCol)
   of ekBetween, ekInList, ekLike:
     var t = ty(tNull)
     for x in e.a: (if t.id == tNull and not x.inconnu: t = typeDe(x))
     if e.k == ekLike and t.id notin Strs: t = ty(tNVarchar, 4000)
-    for x in e.a: (if x.inconnu: x.retenir(t))
+    for x in e.a: (if x.inconnu: x.retenir(t, e.k != ekLike and e.a[0].k == ekCol))
   of ekInSub:
     if e.a[0].inconnu: (try: e.a[0].retenir(s.describe(e.sel, sc)[0].typ) except SqlErr: discard)
   of ekFunc:
@@ -137,7 +139,10 @@ proc parametresDe(s: Sess, tsql, declares: string): seq[tuple[n: string, t: SqlT
       for st in l:
         if st == nil: continue
         case st.k
-        of sSelect: discard s.describe(st.sel, nil)
+        of sSelect:
+          discard s.describe(st.sel, nil)
+          # les sous-requêtes que la description n'a pas eu besoin de regarder
+          deepExpr(st.sel.where, proc(x: Expr) = discard, proc(q: Select) = (try: discard s.describe(q, nil) except SqlErr: discard))
         of sInsert:
           let t = s.findTbl(st.tgt.parts)
           if t == nil: raise err(208, "Invalid object name '" & st.tgt.parts.join(".") & "'.")
@@ -158,14 +163,34 @@ proc parametresDe(s: Sess, tsql, declares: string): seq[tuple[n: string, t: SqlT
             for i, it in st.sel.items: (if it.e.k == ekVar and i < cs.len and it.e.s in noms: exacts[it.e.s] = t.cols[cs[i]].typ)
             discard s.describe(st.sel, nil)
         of sUpdate, sDelete:
-          let q = Select(items: @[SelItem(e: Expr(k: ekLit, val: iv(1), typ: ty(tInt)))], where: st.where, frm: (if st.frm.len > 0: st.frm else: @[st.tgt]), src: st.src)
           let t = s.findTbl(st.tgt.parts)
+          # la table visée n'est pas toujours nommée dans FROM
+          var nommee = false
+          let cible = st.tgt.parts[^1]
+          proc voir(x: Src) = (if x != nil: ((if ciEq(x.alias, cible): nommee = true); voir(x.l); voir(x.r)))
+          for x in st.frm: voir(x)
+          let q = Select(items: @[SelItem(e: Expr(k: ekLit, val: iv(1), typ: ty(tInt)))], where: st.where, frm: (if nommee: st.frm else: @[st.tgt] & st.frm), src: st.src)
           for x in st.sets:
             let e = x.e
             if e.k == ekVar and e.s in noms and t != nil:
               let k = t.colIdx(x.alias.split('.')[^1])
               if k >= 0: exacts[e.s] = t.cols[k].typ
             else: q.items.add SelItem(e: e)
+          discard s.describe(q, nil)
+        of sMerge:
+          let t = (try: s.findTbl(st.tgt.parts) except SqlErr: nil)
+          let q = Select(items: @[SelItem(e: Expr(k: ekLit, val: iv(1), typ: ty(tInt)))], where: st.where, frm: @[st.tgt] & st.frm, src: st.src)
+          for a in st.acts:
+            if a.cond != nil: q.items.add SelItem(e: Expr(k: ekCase, a: @[a.cond, Expr(k: ekLit, val: iv(1), typ: ty(tInt))]))
+            var cs: seq[int]
+            if a.act == 'I' and t != nil: (if a.cols.len > 0: (for c in a.cols: cs.add t.colIdx(c)) else: cs = t.colList)
+            for i, e in a.vals:
+              if e.k == ekVar and e.s in noms and i < cs.len and cs[i] >= 0: exacts[e.s] = t.cols[cs[i]].typ
+              elif e.k != ekSlot: q.items.add SelItem(e: e)
+            for x in a.sets:
+              let k = (if t == nil: -1 else: t.colIdx(x.alias.split('.')[^1]))
+              if x.e.k == ekVar and x.e.s in noms and k >= 0: exacts[x.e.s] = t.cols[k].typ
+              else: q.items.add SelItem(e: x.e)
           discard s.describe(q, nil)
         of sExec:
           let o = s.findObj(st.name)

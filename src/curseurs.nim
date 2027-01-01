@@ -2,7 +2,7 @@
 # © 2026 Jean-Marc QUÉRÉ, sonaliwan.fr
 # ---- curseurs de l'API : sp_cursoropen, sp_cursorfetch, sp_cursor, sp_cursoroption, sp_cursorclose, sp_cursorprepare… ----
 # Ce sont ceux qu'ouvrent ODBC, OLE DB et JDBC quand un programme demande un curseur défilant ou modifiable. La liste des lignes est
-# figée à l'ouverture. Un curseur KEYSET (ou DYNAMIC, rendu en KEYSET) relit à chaque lecture les colonnes venues d'une table :
+# figée à l'ouverture, sauf pour un curseur DYNAMIC (voir dynamiques.nim). Un curseur KEYSET relit à chaque lecture les colonnes venues d'une table :
 # il montre les modifications des autres, et signale les lignes supprimées dans une colonne de plus, ROWSTAT.
 const
   opKeyset = 1
@@ -26,9 +26,6 @@ tableTenue = proc(t: Tbl): bool {.nimcall, gcsafe.} =
         for c in f.cursors.values: (if noteCurseur(c, t): return true)
         for b in f.vars.values: (if noteCurseur(b.cur, t): return true)
         f = f.parent
-type CapCurseur = ref object of CapSink
-  suite: Sink
-method info*(k: CapCurseur, num, state, sev: int, msg: string, line: int, prc: string) = k.suite.info(num, state, sev, msg, line, prc)
 proc racineCadres(s: Sess): Frame = (result = s.frame; (while result.parent != nil: result = result.parent))
 proc cadreParams(s: Sess, defs: string, vals: seq[Arg]): Frame =
   ## variables d'une requête paramétrée
@@ -39,6 +36,7 @@ proc cadreParams(s: Sess, defs: string, vals: seq[Arg]): Frame =
     for j, a in vals: (if a.name == p.name or a.name == "" and j == i: k = j)
     let t = (if p.typName.len > 0: s.userType(p.typName) else: p.typ)
     if k < 0 and p.def == nil: raise err(8178, "The parameterized query expects the parameter '" & p.name & "', which was not supplied.")
+    if t.id == tTable: (result.vars[p.name] = VarBox(t: t, v: Null, tbl: (if k >= 0 and vals[k].box != nil: vals[k].box.tbl else: nil)); continue)
     result.vars[p.name] = VarBox(t: t, v: (if k >= 0: convertTo(vals[k].v, vals[k].t, t) else: s.evalK(p.def)))
 proc avecStat(cols: seq[RCol]): seq[RCol] =
   ## une ligne supprimée revient avec des NULL partout : aucune colonne n'est annoncée non nulle
@@ -50,18 +48,9 @@ proc nomTable(s: Sess, t: Tbl): string =
 proc ligneApi(s: Sess, a: ApiCur, i: int): Row =
   ## ligne i telle que le client doit la voir, et son état : 1 présente, 2 supprimée
   let c = a.c
-  let n = c.rel.cols.len
-  result = c.rel.rows[i][0 ..< n]
   var etat = 1
-  if a.vif:
-    for k, x in c.tbls:
-      let v = c.rel.rows[i][n + k]
-      if v.isNull or x.gen != x.t.gen: continue
-      let r = v.i.int
-      if not x.t.prive and s.isolation != "READ UNCOMMITTED": s.lockRow(x.t, r, (if (a.cc and ccVerrous) != 0 and s.tran > 0: lkU else: lkS))
-      if not x.t.alive[r]: (etat = 2; break)
-      for j, y in c.rel.cols: (if y.tbl == x.t and y.mq == "" and y.ob in 1 .. x.t.cols.len and (c.tbls.countIt(it.t == x.t) == 1 or ciEq(y.alias, x.alias)): result[j] = x.t.data[y.ob - 1].get(r))
-    if etat == 2: (for v in result.mitems: v = Null)
+  if a.vif: (result, etat) = s.ligneVive(c, i, (if (a.cc and ccVerrous) != 0 and s.tran > 0: lkU else: lkS))
+  else: result = c.rel.rows[i][0 ..< c.rel.cols.len]
   result.add iv(etat)
 proc envoyerApi(s: Sess, a: ApiCur, r: Rel) =
   ## avec chaque description des colonnes, le pilote attend l'origine de chacune
@@ -79,6 +68,11 @@ proc lireApi(s: Sess, a: ApiCur, deb, n: int) =
     for i in a.deb ..< a.deb + a.nb: (s.check; a.buf.add s.ligneApi(a, i); r.rows.add a.buf[^1])
   s.rowcount = a.nb
   s.envoyerApi(a, r)
+proc lireVif(s: Sess, a: ApiCur, l: seq[Row]) =
+  ## curseur DYNAMIC : ces lignes deviennent le tampon
+  a.c.rel.rows = l
+  a.deb = (if l.len > 0 or a.c.bord > 0: 0 else: -1); a.nb = l.len
+  s.lireApi(a, a.deb, a.nb)
 proc apiDe(s: Sess, v: Value): ApiCur =
   let h = (if v.isNull: 0 else: v.i.int)
   if h notin s.apis: raise err(16909, "sp_cursor: The cursor identifier value provided (" & toHex(h, 8).toLowerAscii & ") is not valid.")
@@ -104,14 +98,18 @@ proc ouvrirApi(s: Sess, sql, defs: string, vals: seq[Arg], scroll, cc, lire: int
     let utiles = l.filterIt(it.k != sDeclare)
     if l.len == 1 and l[0].k == sSelect and l[0].sel.into.len == 0 and l[0].sel.forKind == "":
       c.sel = l[0].sel
+      c.voulu = (if genre == opStatic: "STATIC" elif genre == opRapide: "RAPIDE" elif genre in [opDynamic, opAvant]: "DYNAMIC" else: "KEYSET")
       s.ouvrirCurseur(c)
+      c.saute = false
       if lectureSeule and c.lecture == "": c.lecture = "ouvert en lecture seule"
     elif utiles.len == 1 and utiles[0].k in {sExec, sExecStr, sSelect}:
       # procédure, ou SELECT que rien ne relie à une table : lecture seule, sur ce qu'elle rend
-      let k = CapCurseur(suite: sk)
+      let k = CapSuivi(suite: sk)
       s.sink = k
       try: s.runStmts(l) finally: s.sink = sk
-      if k.rels.len == 0: raise err(16937, "A server cursor cannot be opened on the given statement or statements. Use a default result set or client cursor.")
+      if k.rels.len == 0:                # la procédure ne rend rien : elle a fait son travail, sans curseur
+        sk.info(16954, 1, 10, "Executing SQL directly; no cursor.", 1, "")
+        return (0, scroll, cc, 0, 0)
       c.rel = k.rels[0]; c.lecture = "résultat d'une procédure"
     elif (cc and ccDirect) != 0: direct = true
     else: raise err(16937, "A server cursor cannot be opened on the given statement or statements. Use a default result set or client cursor.")
@@ -122,24 +120,54 @@ proc ouvrirApi(s: Sess, sql, defs: string, vals: seq[Arg], scroll, cc, lire: int
   finally: s.frame = fr
   c.open = true
   let seul = c.lecture != ""
-  let a = ApiCur(c: c, deb: -1, vif: c.tbls.len > 0 and genre notin [opStatic, opRapide])
-  a.scroll = (if genre in [opAvant, opRapide, opStatic]: genre elif a.vif: opKeyset else: opStatic)
+  let a = ApiCur(c: c, deb: -1, vif: c.tbls.len > 0 and (genre notin [opStatic, opRapide] or c.genre == 'D'))
+  a.scroll = (if genre in [opAvant, opRapide, opStatic] or c.genre == 'D': genre elif a.vif: opKeyset else: opStatic)
   a.cc = (if seul: ccLecture elif (cc and 0xF) == 0: 4 else: cc and 0xF)
   s.nextApi = (if s.nextApi == 0: 180150003 else: s.nextApi + 2)
   let h = s.nextApi
   a.nom = "\1api" & $h
   s.apis[h] = a
   s.racineCadres.cursors[a.nom] = c
-  result = (h, a.scroll, a.cc, c.rel.rows.len, 0)
+  let dyn = c.genre == 'D'
+  result = (h, a.scroll, a.cc, (if dyn: -1 else: c.rel.rows.len), 0)
   if (scroll and opAutoLire) != 0:
-    s.lireApi(a, 0, max(1, lire))
-    if (scroll and opAutoFermer) != 0 and a.nb >= c.rel.rows.len: (s.fermerApi(h); result.h = 0; result.ret = 0x10)
+    if dyn:
+      s.atomic: s.lireVif(a, s.lireDyn(c, true, max(1, lire)))
+    else: s.lireApi(a, 0, max(1, lire))
+    if (scroll and opAutoFermer) != 0 and (if dyn: a.nb < max(1, lire) else: a.nb >= c.rel.rows.len): (s.fermerApi(h); result.h = 0; result.ret = 0x10)
   else: s.envoyerApi(a, Rel(cols: avecStat(c.rel.cols), rows: newRows()))
 proc positionApi(s: Sess, a: ApiCur, genre: int, k, n: int): int =
   ## sp_cursorfetch ; rend le code de retour : 2 si un recul demandé au-delà du début a été ramené à la première ligne
   let nb = a.c.rel.rows.len
   if a.scroll in [opAvant, opRapide] and (genre and 0xFF) in [4, 8, 0x10, 0x20] or (genre and 0x200) != 0 and a.scroll in [opAvant, opRapide]: raise err(16911, "fetch: The fetch type cannot be used with forward only cursors.")
   let n = (if n < 0: 0 else: n)
+  if a.c.genre == 'D':
+    let c = a.c
+    var l: seq[Row]
+    var ret = 0
+    proc recule() =
+      # moins de lignes que demandé avant la position : on rend le début de la table
+      let q = s.lireDyn(c, false, n)
+      if q.len == n or q.len == 0: (l = q; l.reverse)
+      else:
+        c.bord = -1
+        l = s.lireDyn(c, true, (if (genre and 0x200) != 0: q.len else: n))
+        ret = (if (genre and 0x200) != 0: 0 else: 2)
+    s.atomic:
+      case genre and 0x3FF
+      of 1: (c.bord = -1; l = s.lireDyn(c, true, n))
+      of 2: l = s.lireDyn(c, true, n)
+      of 4, 0x200: recule()
+      of 8: (c.bord = 1; l = s.lireDyn(c, false, n); l.reverse)
+      of 0x20: l = s.allerDyn(c, k, n)
+      of 0x10:
+        if k == 0: c.bord = -1
+        elif k > 0: (c.bord = -1; l = s.allerDyn(c, k, n))
+        else: (c.bord = 1; l = s.allerDyn(c, k, n))
+      of 0x80: (for i in 0 ..< c.rel.rows.len: l.add c.rel.rows[i][0 .. ^1])
+      else: raise err(16910, "The cursor fetch type " & $genre & " is not valid.")
+      s.lireVif(a, l)
+    return ret
   case genre and 0x3FF
   of 1: s.lireApi(a, (if n == 0: -1 else: 0), n)
   of 2: s.lireApi(a, (if a.deb < 0: 0 else: a.deb + a.nb), n)
@@ -269,7 +297,7 @@ proc curseurApi(s: Sess, nm: string, args: seq[Arg]): int =
     let a = s.apiDe(v(0))
     let g = n(1, 2)
     if (g and 0x3FF) == 0x100:           # INFO : position et taille
-      rend(2, (if a.deb < 0: 0 else: a.deb + 1)); rend(3, a.c.rel.rows.len)
+      rend(2, (if a.deb < 0: 0 else: a.deb + 1)); rend(3, (if a.c.genre == 'D': -1 else: a.c.rel.rows.len))
       return 0
     s.positionApi(a, g, n(2), n(3, 20))
   of "sp_cursor":
@@ -287,7 +315,7 @@ proc curseurApi(s: Sess, nm: string, args: seq[Arg]): int =
       f.cursors[a.alias] = a.c
     of 4: rend(2, a.scroll)
     of 5: rend(2, a.cc)
-    of 6: rend(2, a.c.rel.rows.len)
+    of 6: rend(2, (if a.c.genre == 'D': -1 else: a.c.rel.rows.len))
     else: discard                        # 1 et 3 : pointeurs de texte, sans objet ici
     0
   of "sp_cursorclose":

@@ -515,6 +515,7 @@ Conseils produits : index manquant (avec le script), filtre non indexable, conve
     python3 tests/coupures.py                clients qui coupent en pleine réponse ou cessent de lire
     python3 tests/fuseaux.py                 AT TIME ZONE comparé à Python ; réponses relevées sur SQL Server 2025
     python3 tests/vues.py                    modifier par une vue ou une CTE, comparé à la table
+    python3 tests/dynamiques.py              curseurs dynamiques pendant des écritures ; jointures envoyées à mesure
     python3 tests/index_speciaux.py          index vectoriels, spatiaux et JSON, avec et sans
     python3 tests/speciaux_disque.py         ces index sur disque : arrêts brutaux, cache étroit, compactage
     python3 tests/ecritures_simultanees.py   sessions qui écrivent ensemble : rien de perdu, qui attend qui

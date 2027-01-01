@@ -8,6 +8,7 @@ const Collations = """
 Albanian 1052 1250
 Arabic 1025 1256
 Bosnian_Latin 5146 1250
+Chinese_Hong_Kong_Stroke 3076 950
 Chinese_PRC 2052 936
 Chinese_PRC_Stroke 133124 936
 Chinese_Taiwan_Bopomofo 197636 950

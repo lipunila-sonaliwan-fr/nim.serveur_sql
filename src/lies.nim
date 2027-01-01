@@ -341,7 +341,7 @@ proc insererDistant(s: Sess, st: Stmt, d: seq[string]) =
     else:
       var rs: seq[Rel]
       if st.exec != nil:
-        let k = CapSink()
+        let k = CapSuivi(suite: s.sink)
         let av = s.sink
         s.sink = k
         try: s.runStmts(@[st.exec]) finally: s.sink = av

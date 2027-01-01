@@ -283,9 +283,10 @@ proc sourceFunc(s: Sess, src: Src, sc: Scope): proc(c: Ctx): Rel =
         var t = common(fs[0].t, fs[1].t)
         if fs.len > 2: t = common(t, fs[2].t)
         if t.id notin {tTiny, tSmall, tInt, tBig, tDec}: raise err(5373, "All the input parameters should be of the same type. Supported types are tinyint, smallint, int, bigint, decimal and numeric.")
+        let nul = fs.anyIt(it.nullable)
         for f in fs.mitems: f = s.toT(f, t)
         return proc(c: Ctx): Rel =
-          result = relOf(@[RCol(name: "value", typ: t)])
+          result = relOf(@[RCol(name: "value", typ: t, nullable: nul)])
           if ses.dry > 0: return rename(result, src.alias, src.cols, 0)
           let (a, b) = (fs[0].f(c), fs[1].f(c))
           let zero = convertTo(iv(0), ty(tInt), t)
@@ -871,7 +872,8 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
     var trouvees: seq[int32]                        # lignes données par un index inversé
     var parInv = s.candidats.t == t and s.candidats.t != nil
     var accInv = ""
-    if parInv: (trouvees = s.candidats.l; accInv = s.candidats.acces; s.candidats.t = nil)
+    let stricte = parInv and s.stricte
+    if parInv: (trouvees = s.candidats.l; accInv = s.candidats.acces; s.candidats.t = nil; s.stricte = false)
     var fs: seq[Fn]
     proc own(e: Expr): int =
       if e.k == ekCol:
@@ -968,7 +970,8 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
         verInv = t.ver
       completer()
       relire = completer
-    if s.tranche.a > 0: (parInv = false; relire = nil; ix = nil)         # la suite d'un parcours commencé sans index
+    let tranchee = s.tranche.b > 0 and s.trancheT == t        # le parcours de cette table est découpé
+    if tranchee and s.tranche.a > 0: (parInv = false; relire = nil; ix = nil)         # la suite d'un parcours commencé sans index
     if parInv: ix = nil
     # TOP … ORDER BY, MIN, MAX : un index déjà trié rend les premières lignes sans tout lire
     var lim = (if parInv: 0 else: un.lim)
@@ -1028,7 +1031,7 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
         n.large = 9
         relier(n, res)
       return
-    if ix == nil and not parInv and eqc.len > 0 and t.live > 32 and s.dry == 0 and s.tranche.a == 0:
+    if ix == nil and not parInv and eqc.len > 0 and t.live > 32 and s.dry == 0 and not (tranchee and s.tranche.a > 0):
       var k = ""
       for e in eqc: k.add $e.c & ","
       # un parcours par lots va plus vite qu'un index qui rendrait une grande part de la table
@@ -1104,7 +1107,7 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
           if t.chg.len > 0 and not lec.saute and t.autres(s.id):
             s.attendre(t, -1, lec.m, proc(): int =
               for r, g in t.chg:
-                if g.who == s.id or s.tranche.b > 0 and ix == nil and not parInv and (r < s.tranche.a or r >= s.tranche.b): continue
+                if g.who == s.id or stricte and r notin trouvees or tranchee and ix == nil and not parInv and (r < s.tranche.a or r >= s.tranche.b): continue
                 if g.ix >= 0 and passe(g.im.lire(g.ix), r) or t.alive[r] and passe(t.getRow(r), r): return g.who
               0, lec.presse)
       if relire != nil and verInv != t.ver: relire()              # la table a changé pendant l'attente
@@ -1143,7 +1146,7 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
         defer: atomicDec(pool.used, octets)       # les morceaux comptent dans le cache tant qu'ils ne sont pas réunis
         let dop = (if z != nil and z.serie: 1 else: max(1, s.degre(total)))
         let pas = if rangs == nil: SegRows else: 1024
-        let deb = (if rangs == nil: s.tranche.a else: 0)
+        let deb = (if rangs == nil and tranchee: s.tranche.a else: 0)
         var sorties = newSeq[Rows](if z == nil: nbMorceaux(dop, total, pas) else: 0)
         var vms = newSeq[VM](dop)
         let (ps, pv) = (addr sorties, addr vms)
@@ -1307,8 +1310,8 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
           var cl = false
           for x in t.ixs: (if x.column: (cs = true; atomicInc x.scans)); (if x.clustered: (cl = true; atomicInc x.scans))
           acc = (if cs: "Columnstore Index Scan" elif cl: "Clustered Index Scan" else: "Table Scan")
-          let (t0, t1) = (if s.tranche.b > 0: (s.tranche.a, min(s.tranche.b, t.alive.len)) else: (0, t.alive.len))
-          if s.tranche.b > 0: s.tranche.vue = true
+          let (t0, t1) = (if tranchee: (s.tranche.a, min(s.tranche.b, t.alive.len)) else: (0, t.alive.len))
+          if tranchee: s.tranche.vue = true
           if not aPlusieurs(t1 - t0, nil):
            c.cur[level] = addr row
            for r in t0 ..< t1:
@@ -1324,6 +1327,7 @@ proc scan(s: Sess, un: Unit, preds: seq[Expr], parent: Scope, level: int, c0: Ct
         for m in t.anc: (if m.ts > lec.ts: (for r in m.lignes: rs.add r))
         rs.sort
         rs = rs.deduplicate(isSorted = true)
+        if stricte: rs = rs.filterIt(it in trouvees)
         for r in rs:
           var im: Row
           if s.visible(t, r, lec.ts, im):
@@ -3745,6 +3749,11 @@ proc regrouperAvant(s: Sess, q: Select, parent: Scope): Select =
       dehors.add lien
       n.where = dehors.etDe
     return n
+proc entierConst(q: Select, i: int, t: SqlType): SqlType =
+  ## dans une UNION avec des décimaux, une constante entière vaut numeric(nombre de chiffres, 0)
+  if t.id == tInt and q.setop == "" and q.frm.len == 0 and i < q.items.len and q.items.allIt(it.e.k != ekStar) and q.items[i].e.k == ekLit and q.items[i].e.val.kind == vInt:
+    ty(tDec, 1, max(1, ($abs(q.items[i].e.val.i)).len), 0)
+  else: t
 proc execSelect*(s: Sess, q: Select, parent: Scope, c: Ctx, top = false, enCols = false): Rel =
   ## enCols : l'appelant accepte des lignes rangées en colonnes
   gardePile()
@@ -3773,7 +3782,8 @@ proc execSelect*(s: Sess, q: Select, parent: Scope, c: Ctx, top = false, enCols 
     var rows = newRows()
     var ca, cb: seq[bool]
     for i in 0 ..< a.cols.len:
-      let t = common(a.cols[i].typ, b.cols[i].typ)
+      var t = common(a.cols[i].typ, b.cols[i].typ)
+      if t.id == tDec: t = common(entierConst(q.l, i, a.cols[i].typ), entierConst(q.r, i, b.cols[i].typ))
       if t.id in Opaques and q.setop != "UNION ALL": raise err(5335, "The data type " & t.baseName & " cannot be used as an operand to the UNION, INTERSECT or EXCEPT operators because it is not comparable.")
       result.cols[i].typ = t; result.cols[i].nullable = (if q.setop == "EXCEPT": a.cols[i].nullable elif q.setop == "INTERSECT": a.cols[i].nullable and b.cols[i].nullable else: a.cols[i].nullable or b.cols[i].nullable); result.cols[i].lit = a.cols[i].lit and b.cols[i].lit; (if a.cols[i].mq == "": result.cols[i].mq = b.cols[i].mq)
       ca.add not same(t, a.cols[i].typ) and a.cols[i].typ.id != tNull; cb.add not same(t, b.cols[i].typ) and b.cols[i].typ.id != tNull

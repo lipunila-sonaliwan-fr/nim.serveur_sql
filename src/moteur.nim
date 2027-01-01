@@ -96,6 +96,7 @@ type
     t*: SqlType
     tbl*: Tbl
     cur*: Cursor
+  LigneLue* = tuple[l: Row, k: string, r: int]      ## une ligne, sa clé dans l'index suivi, son numéro
   Cursor* = ref object
     sel*: Select
     rel*: Rel
@@ -104,6 +105,20 @@ type
     tbls*: seq[tuple[t: Tbl, alias: string, gen: int]]     ## tables modifiables par WHERE CURRENT OF ; leurs numéros de ligne finissent chaque ligne de rel
     lecture*: string          ## pourquoi ce curseur est en lecture seule ; vide : il ne l'est pas
     colsMaj*: seq[string]     ## FOR UPDATE OF
+    voulu*: string            ## STATIC, KEYSET, DYNAMIC, FAST_FORWARD ; vide : au choix du serveur
+    genre*: char              ## 'S' figé, 'K' les lignes de l'ouverture avec leurs valeurs actuelles, 'D' la table telle qu'elle est
+    avantSeul*: bool          ## ne sait que FETCH NEXT
+    saute*: bool              ## KEYSET par défaut d'index : une ligne supprimée est passée, comme le ferait DYNAMIC
+    dt*: Tbl                  ## seule table de la requête
+    dq*: Select               ## requête à refaire sur quelques lignes
+    dix*: Index               ## index suivi ; nil : l'ordre des lignes
+    dinv*, pur*: bool         ## parcouru à l'envers ; rien d'autre que cette table n'entre dans le résultat
+    dgen*, dcols*, bord*: int      ## bord : -1 avant la première ligne, 1 après la dernière
+    kDeb*, kFin*: string      ## position : clés de la première et de la dernière ligne lues
+    rDeb*, rFin*: int
+    tampon*: seq[LigneLue]    ## lues d'avance, la prochaine à la fin
+    tVer*: int64
+    tSuite*, tPas*: int
     status*: int
   Frame* = ref object
     vars*: Table[string, VarBox]
@@ -209,6 +224,7 @@ type
     suites*: seq[tuple[t: Tbl, ev: string, ins, del: Rows, cols: seq[string]]]      ## lignes touchées par cascade : leurs déclencheurs partiront à la fin
     sonde*: bool                                   ## statsOn ne sert qu'à l'historique des plans : l'arbre peut compter plusieurs passages
     tranche*: tuple[a, b: int, vue: bool]           ## le prochain parcours complet se limite à ces lignes ; vue : il en a tenu compte
+    trancheT*: Tbl              ## la table découpée
     reperes*: tuple[t: Tbl, p: int]       ## lignes repérées d'avance : celles que d'autres ont changées depuis sont dans t.journal, à partir de p
     apiEnCours*: bool           ## appel d'une procédure de curseur : ce qu'elle lit n'est pas connu d'avance
     saves*: Table[string, tuple[u: int, w: int64]]
@@ -273,6 +289,8 @@ type
     nomsOn*: seq[tuple[src: Src, hors, sur: HashSet[string]]]      ## jointures externes de la requête : noms cités ailleurs que dans leur ON, et dans leur ON
     sansVoisines*: bool         ## la recherche des plus proches est déjà en cours
     sansSpeciaux*: bool         ## les index de vecteurs, de formes et de JSON sont ignorés (essais)
+    sansControle*: bool         ## import en masse : CHECK et clés étrangères ne sont pas contrôlées
+    stricte*: bool              ## … et seulement celles-là, même si d'autres changent
     candidats*: tuple[t: Tbl, l: seq[int32], acces: string]        ## prochain parcours de t : lignes à visiter, trouvées par un index inversé
     ridsCur*: seq[tuple[t: Tbl, alias: string]]       ## ouverture d'un curseur : tables dont il faut garder le numéro de ligne
     viewDepth*: int
@@ -325,6 +343,9 @@ proc compareRows(a, b: Row): bool
 const s_checkNames = false
 type CapSink* = ref object of Sink
   rels*: seq[Rel]
+type CapSuivi* = ref object of CapSink       ## garde les résultats, mais laisse passer les messages et les erreurs
+  suite*: Sink
+method info*(k: CapSuivi, num, state, sev: int, msg: string, line: int, prc: string) = k.suite.info(num, state, sev, msg, line, prc)
 method meta*(k: CapSink, cols: seq[RCol]) = k.rels.add Rel(cols: cols)
 method row*(k: CapSink, r: Row) = k.rels[^1].rows.add r
 proc recursive(s: Sess, d: CteDef, c: Ctx)

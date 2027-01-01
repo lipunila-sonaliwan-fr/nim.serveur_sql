@@ -21,7 +21,7 @@ type
     format, ft, rt, code, fichierErr, seul, ficFormat, natif: string
     prem, dern, maxErr, lot: int
     q: char
-    entete, garderNul, garderId, declen: bool
+    entete, garderNul, garderId, declen, controle: bool
 const Bloc1 = 1 shl 20
 include formats
 
@@ -177,7 +177,8 @@ proc optionsMasse(s: Sess, os: seq[SelItem]): OptsMasse =
     of "KEEPIDENTITY": result.garderId = true
     of "FIRE_TRIGGERS": result.declen = true
     of "SINGLE_BLOB", "SINGLE_CLOB", "SINGLE_NCLOB": result.seul = x.alias
-    of "CHECK_CONSTRAINTS", "TABLOCK", "ORDER", "ROWS_PER_BATCH", "KILOBYTES_PER_BATCH", "PARSER_VERSION": discard       # contraintes toujours contrôlées ; le reste n'est que conseil
+    of "CHECK_CONSTRAINTS": result.controle = true          # sinon, ni CHECK ni clé étrangère ne sont vérifiés
+    of "TABLOCK", "ORDER", "ROWS_PER_BATCH", "KILOBYTES_PER_BATCH", "PARSER_VERSION": discard       # de simples conseils
     of "DATA_SOURCE", "FORMATFILE_DATA_SOURCE", "ERRORFILE_DATA_SOURCE", "DATA_COMPRESSION": raise err(4870, "L'option " & x.alias & " n'est pas prise en charge.")
     else: raise err(155, "'" & x.alias & "' is not a recognized BULK option.", 15)
   if not ftVu or result.ft == "": result.ft = (if result.format == "CSV": "," else: "\t")

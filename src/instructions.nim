@@ -218,7 +218,7 @@ proc tctx(s: Sess, t: Tbl): TCtx =
   let r = TCtx(c: newCtx(s))
   r.sc = Scope(level: 0)
   for i, x in t.cols: r.sc.cols.add RCol(name: x.name, alias: t.name, typ: x.typ, nullable: x.nullable, o: i, tbl: t)
-  for k in t.checks: (if not k.disabled: r.checks.add (k.name, s.compile(k.e, r.sc).f))
+  for k in t.checks: (if not k.disabled and not s.sansControle: r.checks.add (k.name, s.compile(k.e, r.sc).f))
   if s.optVue.t == t and t != nil:
     let sv = Scope(level: 0)
     for c in r.sc.cols: (var d = c; d.alias = s.optVue.al; sv.cols.add d)
@@ -240,6 +240,7 @@ proc coerce*(t: Tbl, i: int, v: Value, frm: SqlType): Value =
     if v.kind == vStr and c.typ.id in Strs and v.s[].len > c.typ.len and charLen(trimEnd(v.s[])) > c.typ.len: discard trunc(t, c, v)
     if v.kind == vBin and c.typ.id in Bins and v.s[].len > c.typ.len: discard trunc(t, c, v)
   result = (if same(frm, c.typ) and v.kind != vStr: v else: convertTo(v, frm, c.typ))
+  if result.kind == vBin and c.typ.id == tBinary and result.s[].len < c.typ.len: result = binv(result.s[] & repeat('\0', c.typ.len - result.s[].len))       # un pilote peut l'envoyer plus court
   if result.kind == vStr and c.typ.id != tVariant: result.aux = c.typ.coll.deCol      # la valeur suit désormais les règles de sa colonne
 proc describeKey(t: Tbl, x: Index, r: int): string =
   var p: seq[string]
@@ -506,7 +507,7 @@ proc insertRows(s: Sess, t: Tbl, cols: seq[int], types: seq[SqlType], rows: Rows
     if tc.checks.len > 0: s.checkRow(t, tc, verb)
     let id = s.putIns(t, tc.row)
     if t.ixs.len > 0: s.checkUnique(t, tc, id)
-    if t.fks.len > 0: s.checkFk(t, id, verb)
+    if t.fks.len > 0 and not s.sansControle: s.checkFk(t, id, verb)
     if want: result.add t.getRow(id)
   if not last.isNull:
     s.frame.identity = last
@@ -718,6 +719,11 @@ type ColVue = tuple[nom, base: string]       ## nom vu à travers la vue, colonn
 proc vueColonnes(s: Sess, o: Obj, t: Tbl): seq[ColVue] =
   for c in s.viewCols(o):
     result.add (c.name, (if c.tbl == t and c.ob > 0 and c.ob <= t.cols.len: t.cols[c.ob - 1].name else: ""))
+proc colonnesDe(s: Sess, o: Obj, t: Tbl): seq[ColVue] =
+  ## les mêmes, pour une CTE
+  inc s.dry
+  let r = (try: s.execSelect(o.st.sel, nil, newCtx(s)) finally: dec s.dry)
+  for i, c in r.cols: result.add ((if i < o.st.cols.len: o.st.cols[i] else: c.name), (if c.tbl == t and c.ob in 1 .. t.cols.len: t.cols[c.ob - 1].name else: ""))
 proc baseDeVue(o: Obj, vc: seq[ColVue], n: string): string =
   for x in vc:
     if ciEq(x.nom, n):
@@ -761,7 +767,7 @@ proc vueDirecte(st: Stmt, o: Obj, vc: seq[ColVue]): bool =
   for x in vc: (if not ciEq(x.nom, x.base): return)
   if o.st.sel.where != nil:
     var ok = true
-    deepExpr(o.st.sel.where, proc(e: Expr) = (if e.k == ekCol and e.parts.len > 1 or e.sel != nil: ok = false))
+    deepExpr(o.st.sel.where, proc(e: Expr) = (if e.k == ekCol and e.parts.len > 1: ok = false), proc(q: Select) = ok = false)
     if not ok: return
   true
 
@@ -842,7 +848,7 @@ proc doInsert(s: Sess, st: Stmt) =
   var r: Rel
   if st.flag: r = Rel(rows: @[newSeq[Value]()]); cols = @[]
   elif st.exec != nil:
-    let k = CapSink()
+    let k = CapSuivi(suite: s.sink)
     let old = s.sink
     s.sink = k
     try: s.runStmts(@[st.exec]) finally: s.sink = old
@@ -922,12 +928,24 @@ proc cibleDistante(s: Sess, st: Stmt): seq[string] =
   s.distant(parts)
 proc nouveauCurseur(st: Stmt): Cursor =
   result = Cursor(sel: st.sel, pos: -1)
-  for (k, v) in st.opts: (if k == "OF": result.colsMaj.add v elif result.lecture == "": result.lecture = v)
+  var defile, avant = false
+  for (k, v) in st.opts:
+    if k == "OF": result.colsMaj.add v
+    elif k == "GENRE":
+      if v == "SCROLL": defile = true
+      elif v == "FORWARD_ONLY": avant = true
+      else: result.voulu = (if v == "INSENSITIVE": "STATIC" else: v)
+    elif result.lecture == "": result.lecture = v
+  if avant and defile: raise err(1048, "Conflicting cursor options FORWARD_ONLY and SCROLL.")
+  result.avantSeul = not defile and (avant or result.voulu in ["", "FAST_FORWARD"])
+  if result.voulu == "": result.voulu = (if defile: "KEYSET" else: "DEFAUT")
+include dynamiques
 proc ouvrirCurseur(s: Sess, c: Cursor) =
   ## lit la requête du curseur ; si elle s'y prête, garde le numéro de ligne de chaque table pour WHERE CURRENT OF
-  c.tbls = @[]
+  c.tbls = @[]; c.dt = nil; c.dq = nil; c.tampon = @[]; c.bord = -1; c.saute = false; c.genre = 'S'
   let q = c.sel
-  var pourquoi = c.lecture
+  var pourquoi = (if c.voulu in ["STATIC", "FAST_FORWARD"] or c.voulu == "": c.lecture else: "")
+  let propre = c.lecture
   if pourquoi == "":
     if q.setop != "" or q.isDist or q.group.len > 0 or q.groupSets.len > 0 or q.having != nil: pourquoi = "DISTINCT, GROUP BY ou UNION"
     for it in q.items: walk(it.e, proc(x: Expr): bool = (if x.isAgg and x.over == nil: pourquoi = "agrégat"); true)
@@ -941,15 +959,49 @@ proc ouvrirCurseur(s: Sess, c: Cursor) =
       voir(x.l); voir(x.r)
     for x in q.frm: voir(x)
     if ts.len == 0: pourquoi = "aucune table modifiable"
-  c.lecture = pourquoi
+  c.lecture = (if propre != "": propre else: pourquoi)
   if ts.len == 0: (c.rel = s.masquer(s.execSelect(q, nil, newCtx(s))); return)
+  if c.voulu notin ["STATIC", "FAST_FORWARD"]: c.genre = 'K'
+  for x in ts: c.tbls.add (x.t, x.alias, x.t.gen)
+  if c.genre == 'K' and ts.len == 1 and q.frm.len == 1 and q.frm[0].k in {tsName, tsVar} and q.ctes.len == 0 and q.top == nil and q.offset == nil and q.fetch == nil and q.forKind == "":
+    let t = ts[0].t
+    let dyn = c.voulu in ["DYNAMIC", "DEFAUT", "RAPIDE"] and s.dynamisable(c, q, t)
+    var fenetre = false
+    c.pur = true
+    proc voir(e: Expr) =
+      if e == nil: return
+      walk(e, proc(x: Expr): bool =
+        if x.over != nil: fenetre = true
+        if x.sel != nil or x.k == ekFunc: c.pur = false
+        true)
+    for it in q.items: voir(it.e)
+    voir(q.where)
+    if not fenetre:
+      c.dt = t; c.dgen = t.gen; c.dcols = t.cols.len
+      c.dq = Select(); c.dq[] = q[]
+      c.dq.ord = @[]
+      c.dq.items.add SelItem(e: Expr(k: ekCol, parts: @[ts[0].alias, "$rid"], src: q.src), alias: "$rid")
+      if dyn:
+        c.genre = 'D'
+        c.tVer = -1; c.tPas = 0
+        c.rel = s.surLignes(c, c.dq, @[])
+        c.rel.cols.setLen c.rel.cols.len - 1
+        c.rel.rows = newRows()
+        return
+      c.dq.where = nil                  # une ligne KEYSET reste dans le curseur même si elle ne répond plus au WHERE
+  c.saute = c.genre == 'K' and c.voulu in ["DYNAMIC", "DEFAUT"]
+  if c.voulu == "RAPIDE":               # vers l'avant, en lecture : figé quand il ne peut pas suivre la table
+    c.genre = 'S'; c.tbls = @[]; c.dt = nil
+    c.rel = s.masquer(s.execSelect(q, nil, newCtx(s)))
+    return
   let q2 = Select()
   q2[] = q[]
   for x in ts: q2.items.add SelItem(e: Expr(k: ekCol, parts: @[x.alias, "$rid"], src: q.src), alias: "$rid")
   s.ridsCur = ts
   c.rel = (try: s.masquer(s.execSelect(q2, nil, newCtx(s))) finally: s.ridsCur = @[])
   c.rel.cols.setLen c.rel.cols.len - ts.len
-  for x in ts: c.tbls.add (x.t, x.alias, x.t.gen)
+  # rien de calculé : la table suffit, sans refaire la requête
+  if c.dt != nil and c.rel.cols.allIt(it.tbl == c.dt and it.mq == "" and it.ob in 1 .. c.dt.cols.len): c.dt = nil
 proc ligneCourante(s: Sess, st: Stmt, t: Tbl, alias: string): tuple[r: Rel, ctx: Ctx, sc: Scope] =
   ## la ligne de t sur laquelle se trouve le curseur, relue telle qu'elle est maintenant
   let c = s.cursorOf(st.s)
@@ -1006,7 +1058,7 @@ proc reperer(s: Sess, st: Stmt, t: Tbl, alias: string): bool =
     var (a, pas) = (0, 1024)
     while a < fin:
       let t0 = getMonoTime()
-      s.tranche = (a, min(fin, a + pas), false)
+      s.tranche = (a, min(fin, a + pas), false); s.trancheT = t
       s.ridsCur = @[(t, alias)]
       let r = s.execSelect(q, nil, newCtx(s))
       for i in 0 ..< r.rows.len: l.add r.rows[i][0].i.int32
@@ -1243,14 +1295,49 @@ proc supLignes(s: Sess, st: Stmt, t: Tbl, alias, key: string, cteQ: Select, noms
   s.sink.done((if s.nocount: -1 else: s.rowcount), 0xC4)
 
 proc doMerge(s: Sess, st: Stmt) =
-  let (t, _, key, _) = s.targetOf(st)
-  if t == nil: raise err(50000, "MERGE : la cible doit être une table.")
-  s.exigeTable("SELECT", t)
-  for a in st.acts:
-    case a.act
-    of 'D': s.exigeTable("DELETE", t)
-    of 'I': s.exigeTable("INSERT", t)
-    else: s.exigeTable("UPDATE", t, a.sets.mapIt(lc(it.alias)))
+  var st = st
+  var (t, alias, key, view) = s.targetOf(st)
+  var sous: Select                       # la cible est une vue ou une CTE : la requête qui la définit
+  var noms: seq[string]
+  if t == nil:
+    var o = view
+    if o == nil:
+      let d = defCible(st, st.tgt.parts[^1])
+      if d.sel == nil: raise err(208, "Invalid object name '" & st.tgt.parts.join(".") & "'.")
+      o = Obj(k: oView, name: d.name, st: Stmt(sel: d.sel, cols: d.cols))
+    t = s.simpleView(o)
+    if t == nil: raise err(4405, "View or function '" & o.name & "' is not updatable because the modification affects multiple base tables.")
+    let vc = (if view != nil: s.vueColonnes(o, t) else: s.colonnesDe(o, t))
+    for a in st.acts:
+      let droit = (case a.act
+        of 'D': "DELETE"
+        of 'I': "INSERT"
+        else: "UPDATE")
+      if view != nil:
+        if s.triggers(key, droit, "INSTEAD").len > 0: raise err(5316, "The target '" & o.name & "' of the MERGE statement has an INSTEAD OF trigger on some, but not all, of the actions specified in the MERGE statement. In a MERGE statement, a target must either have all or none of the INSTEAD OF triggers for the specified actions.")
+        s.exigeCible(st, droit, nil, view, a.sets.mapIt(lc(it.alias)))
+      else: s.exigeTable(droit, t)
+    if view == nil: s.exigeTable("SELECT", t)
+    let z = Stmt(); z[] = st[]
+    z.output = sortieDeVue(st, vc)
+    for a in z.acts.mitems:
+      for x in a.sets.mitems: (if x.alias != "": x.alias = baseDeVue(o, vc, x.alias))
+      if a.act == 'I':
+        if a.cols.len > 0: (for x in a.cols.mitems: x = baseDeVue(o, vc, x))
+        else: a.cols = vc.mapIt(baseDeVue(o, vc, it.nom)).filterIt(not t.cols[t.colIdx(it)].identity)
+    st = z
+    sous = avecRang(o.st.sel)
+    noms = o.st.cols
+    key = okey(t.schema, t.name)
+    if view != nil and view.st.s2 == "CHECK" and view.st.sel.where != nil: s.optVue = (t, view.st.sel.frm[0].alias, view.st.sel.where)
+  else:
+    s.exigeTable("SELECT", t)
+    for a in st.acts:
+      case a.act
+      of 'D': s.exigeTable("DELETE", t)
+      of 'I': s.exigeTable("INSERT", t)
+      else: s.exigeTable("UPDATE", t, a.sets.mapIt(lc(it.alias)))
+  defer: s.optVue.t = nil
   s.atomic:
     s.lockTbl(t, lkX)          # la cible est lue en entier : verrou de table
     let base = s.withScope(st)
@@ -1258,11 +1345,14 @@ proc doMerge(s: Sess, st: Stmt) =
     let star = toHashSet(["*"])
     var none: seq[Pred]
     var u = 0
-    let tg = Src(k: st.tgt.k, parts: st.tgt.parts, alias: (if st.tgt.alias != "": st.tgt.alias else: st.tgt.parts[^1]))
-    s.ridTbl = t; s.ridAlias = tg.alias
+    let nomCible = (if st.tgt.alias != "": st.tgt.alias else: st.tgt.parts[^1])
+    let tg = (if sous != nil: Src(k: tsSub, sel: sous, alias: nomCible, cols: (if noms.len > 0: noms & @["rid0"] else: @[]))
+              else: Src(k: st.tgt.k, parts: st.tgt.parts, alias: nomCible))
+    s.ridTbl = t; s.ridAlias = (if sous != nil: sous.frm[0].alias else: tg.alias)
     let rt = s.planGroup(@[tg], none, base, 0, c, star, star, u)
     s.ridTbl = nil
     let rs0 = s.planGroup(st.frm, none, base, 0, c, star, star, u)
+    s.enLignes(rs0)
     let rs = Rel(cols: rs0.cols & @[RCol(name: "$src", typ: ty(tInt), hidden: true)], rows: newRows(), nd: rs0.nd)
     for i in 0 ..< rs0.rows.len: (var x = rs0.rows.take(i); x.add iv(1); rs.rows.add x)
     var byS = false
@@ -1270,10 +1360,11 @@ proc doMerge(s: Sess, st: Stmt) =
     var on: seq[Expr]
     conj(st.where, on)
     let r = s.outerJoin(rs, rt, on, (if byS: jFull else: jLeft), base, 0, c, Src(r: tg))
+    s.enLignes(r)          # au-delà de quelques milliers de lignes, une jointure rend des colonnes
     s.dernierNd = r.nd
     if s.node != nil and s.planVrai != '\0': s.node.kids.add StatNode(op: "Mise à jour", key: "merge", obj: "", tbl: (try: s.findTbl(tg.parts) except SqlErr: nil), execs: 1, ent: (if r.nd != nil: @[r.nd] else: @[]))
     let sc = Scope(cols: r.cols, parent: base, level: 0)
-    let (rid, sr) = (sc.findIn(@["$rid"]), sc.findIn(@["$src"]))
+    let (rid, sr) = (sc.findIn(@[(if sous != nil: "rid0" else: "$rid")]), sc.findIn(@["$src"]))
     type A = object
       a: MergeAct
       cond: Fn
@@ -2155,31 +2246,76 @@ proc annoncerSeules(s: Sess, q: Select, e: SqlErr) =
     s.sink.meta(d.cols)
     if tryDepth > 0: s.sink.done(-1, 0xC1)          # l'erreur sera traitée par CATCH : ce résultat vide compte pour un
 const CoulerPas = (when defined(petits): 2 else: 4096)
+type Coulee = object
+  t: Tbl                      ## la table découpée en tranches
+  src: Src
+  directe: bool               ## nommée dans la requête elle-même, pas dans une vue
+  autres: int                 ## lignes des autres tables, relues à chaque tranche
+  tables: seq[tuple[parts: seq[string], t: Tbl]]
+proc convient(e: Expr): bool =
+  ## calculable tranche par tranche, avec le même résultat
+  var ok = e.sure
+  walk(e, proc(x: Expr): bool =
+    if x.k == ekFunc and x.s in ["GETDATE", "CURRENT_TIMESTAMP", "GETUTCDATE", "SYSDATETIME", "SYSUTCDATETIME"]: ok = false
+    ok)
+  ok
+proc aCouler(s: Sess, q: Select, c: var Coulee, libre: bool, p: int, brut = false): bool =
+  ## toutes les tables de cette requête, et la plus grande de celles que l'on peut découper : ni répétée, ni du côté facultatif d'une jointure
+  if q == nil or p > 8 or q.setop != "" or q.ctes.len > 0 or q.group.len > 0 or q.groupSets.len > 0 or q.having != nil or q.isDist or q.top != nil or q.offset != nil or q.fetch != nil: return
+  if q.forKind != "" or q.items.len == 0 or q.frm.len == 0 or p > 0 and q.ord.len > 0: return
+  for it in q.items: (if it.setVar != "" or it.e.k != ekStar and not convient(it.e): return)
+  if q.where != nil and not convient(q.where): return
+  proc voir(c: var Coulee, x: Src, libre: bool): bool =
+    if x == nil: return true
+    case x.k
+    of tsName, tsVar:
+      if x.asOf != nil or x.asOfAll: return
+      if x.k == tsName and (x.parts.len == 0 or x.parts.len > 3): return
+      if x.k == tsName and x.hints.len > 0 and brut: return
+      var t: Tbl
+      if x.k == tsVar: (try: t = s.findVar(x.parts[0]).tbl except SqlErr: discard)
+      else:
+        let o = (try: s.findObj(x.parts) except SqlErr: nil)
+        if o != nil and o.k == oView:
+          if o.st == nil or o.st.sel == nil or s.masques: return
+          return s.aCouler(o.st.sel, c, libre, p + 1)
+        t = (try: s.findTbl(x.parts) except SqlErr: nil)
+      if t == nil or t.isView or t.memOpt or c.tables.anyIt(it.t == t): return
+      if x.k == tsName: c.tables.add (x.parts, t) else: c.tables.add (@[], t)
+      if libre and x.k == tsName and (c.t == nil or t.live > c.t.live):
+        if c.t != nil: c.autres += c.t.live
+        c.t = t; c.src = x; c.directe = p == 0
+      else: c.autres += t.live
+      return true
+    of tsSub: return s.aCouler(x.sel, c, libre, p + 1)
+    of tsJoin:
+      if x.on != nil and not convient(x.on): return
+      case x.jk
+      of jInner, jCross: return voir(c, x.l, libre) and voir(c, x.r, libre)
+      of jLeft: return voir(c, x.l, libre) and voir(c, x.r, false)
+      of jRight: return voir(c, x.l, false) and voir(c, x.r, libre)
+      of jFull: return false
+    else: return false
+  for x in q.frm: (if not voir(c, x, libre): return)
+  true
 proc couler(s: Sess, q: Select): bool =
   ## SELECT d'une seule table, sans regroupement ni tri à faire : les lignes partent par tranches, au lieu d'être toutes calculées
   ## d'abord. Le client reçoit celles qui précèdent une ligne verrouillée ou un calcul impossible, la mémoire reste bornée, et la table
   ## est rendue aux écrivains pendant l'envoi. Faux : à exécuter comme d'habitude
   if not s.sink.direct or s.inExpr > 0 or s.dry > 0 or s.statsOn and not s.sonde or s.planVrai != '\0' or s.fmtonly or s.rcLimit > 0 or s.candidats.t != nil or s.ridsCur.len > 0: return
-  if q.setop != "" or q.ctes.len > 0 or q.frm.len != 1 or q.frm[0].k != tsName or q.group.len > 0 or q.groupSets.len > 0 or q.having != nil: return
-  if q.isDist or q.top != nil or q.offset != nil or q.fetch != nil or q.forKind != "" or q.items.len == 0: return
-  proc convient(e: Expr): bool =
-    var ok = e.sure
-    walk(e, proc(x: Expr): bool =
-      if x.k == ekFunc and x.s in ["GETDATE", "CURRENT_TIMESTAMP", "GETUTCDATE", "SYSDATETIME", "SYSUTCDATETIME"]: ok = false
-      ok)
-    ok
-  for it in q.items: (if it.setVar != "" or it.e.k != ekStar and not convient(it.e): return)
-  if q.where != nil and not convient(q.where): return
-  let src = q.frm[0]
-  if src.parts.len == 0 or src.parts.len > 3: return
-  let t = (try: s.findTbl(src.parts) except SqlErr: nil)
-  if t == nil or t.isView or t.memOpt or t.live == 0: return
+  var k: Coulee
+  if not s.aCouler(q, k, true, 0): return
+  let (src, t) = (k.src, k.t)
+  if t == nil or t.live == 0: return
+  let seule = k.tables.len == 1 and k.directe
+  # les autres tables sont relues à chaque tranche : il faut qu'elles pèsent peu à côté de celle-ci
+  if not seule and (t.live < CoulerPas * 4 or k.autres > max(t.live div 3, 1000)): return
   let lec = s.lecture(t, src.hints, false)
   if lec.k notin {lecLibre, lecSale, lecValide, lecRepet} or lec.saute or lec.tab != {}: return
   if q.ord.len > 0:
     # ORDER BY : seulement selon l'index cluster, et si les lignes sont déjà dans cet ordre, comme dans une table remplie au fil de sa clé.
     # Sans index, SQL Server trie : il ne rend rien avant d'avoir tout lu
-    if t.live > 2_000_000 or q.ord.len > 4: return
+    if t.live > 2_000_000 or q.ord.len > 4 or not k.directe: return
     var ixo: Index
     for x in t.ixs: (if x.clustered and not x.column and not x.disabled: ixo = x)
     if ixo == nil or q.ord.len > ixo.keys.len: return
@@ -2187,6 +2323,7 @@ proc couler(s: Sess, q: Select): bool =
     var cs: seq[int]
     for o in q.ord:
       if o.desc or o.e.k != ekCol or o.e.parts.len > 2: return
+      if not seule and (o.e.parts.len != 2 or not ciEq(o.e.parts[0], src.alias)): return
       let k = t.colIdx(o.e.parts[^1])
       if k < 0 or t.cols[k].typ.id notin Ints + {tDate, tDateTime, tDateTime2, tSmallDT}: return
       for it in q.items: (if it.alias != "" and ciEq(it.alias, o.e.parts[^1]) and not (it.e.k == ekCol and ciEq(it.e.parts[^1], o.e.parts[^1])): return)
@@ -2222,6 +2359,7 @@ proc couler(s: Sess, q: Select): bool =
   let fin = t.alive.len
   var a = 0
   var pas = CoulerPas
+  let plancher = max(CoulerPas, 2 * k.autres)        # avec une jointure : pas de tranche plus légère que ce qu'il faut relire
   var pile: seq[tuple[a, b: int]]
   atomicInc t.suiveurs                    # les lignes gardent leur place
   try:
@@ -2233,7 +2371,7 @@ proc couler(s: Sess, q: Select): bool =
         for r, g in t.chg: (if g.who != s.id and r > a and r < b: b = r)
       if lec.m != lkS and t.rl.len > 0:
         for r, l in t.rl: (if r > a and r < b and t.rowBlk(r, s.id, lec.m) != 0: b = r)
-      s.tranche = (a, b, false)
+      s.tranche = (a, b, false); s.trancheT = t
       let t0 = getMonoTime()
       var r: Rel
       try:
@@ -2249,6 +2387,7 @@ proc couler(s: Sess, q: Select): bool =
         pile.add (a, (a + b) div 2)
         continue
       if pile.len > 0 and b == pile[^1].b: discard pile.pop
+      if a > 0 and not s.tranche.vue: raise err(50000, "Lecture par tranches interrompue : l'accès à la table a changé en route. Relancez la requête.")
       a = (if s.tranche.vue: b else: fin)         # sinon un index a tout trouvé d'un coup
       r = s.masquer(r)
       if not entete:
@@ -2262,8 +2401,9 @@ proc couler(s: Sess, q: Select): bool =
       s.check
       if a >= fin: break
       let taille = s.sink.enAttente - avant
-      if taille > 2_000_000: pas = max(CoulerPas, pas div 2)
-      elif pile.len == 0 and taille < 700_000 and (getMonoTime() - t0).inMilliseconds < 60: pas = min(1_048_576, pas * 4)
+      if taille > 2_000_000: pas = max(plancher, pas div 2)
+      elif pile.len == 0 and taille < 700_000 and (getMonoTime() - t0).inMilliseconds < 60: pas = max(plancher, min(1_048_576, pas * 4))
+      elif pas < plancher: pas = plancher
       var rendu = false
       if s.sink.enAttente > 1_000_000 or total > 0 and total <= CoulerPas and s.sink.enAttente > 0:
         if cede:
@@ -2278,10 +2418,10 @@ proc couler(s: Sess, q: Select): bool =
       elif cede and attendent():
         rendu = true
         s.ceder
-      if rendu and (t.cols != cols or (try: s.findTbl(src.parts) except SqlErr: nil) != t):
+      if rendu and (t.cols != cols or k.tables.anyIt(it.parts.len > 0 and (try: s.findTbl(it.parts) except SqlErr: nil) != it.t)):
         raise err(539, "Schema changed after the target table was created. Rerun the Select query.")
   finally:
-    s.tranche = (0, 0, false)
+    s.tranche = (0, 0, false); s.trancheT = nil
     atomicDec t.suiveurs
   s.rowcount = total
   s.sink.done(total, 0xC1)
@@ -2464,6 +2604,8 @@ proc doMasse(s: Sess, st: Stmt) =
     if rows.len == 0: return
     s.atomic:
       s.lockDml(t, @[], rows.len)
+      s.sansControle = not o.controle
+      defer: s.sansControle = false
       s.stat("bulk", "Copie en masse", t.fullName):
         let tr = (if o.declen and t.logged: s.triggers(key, "INSERT", "AFTER") else: @[])
         let ins = s.insertRows(t, cols, ts, rows, "BULK", want = tr.len > 0)
@@ -2662,6 +2804,12 @@ proc runNu(s: Sess, st: Stmt): Flow =
   case st.k
   of sSelect:
     let q = st.sel
+    if s.fmtonly:                         # les colonnes seulement : rien n'est lu, aucun verrou n'est attendu
+      if q.into.len == 0 and not q.items.anyIt(it.setVar != ""):
+        inc s.dry
+        let r = (try: s.masquer(s.execSelect(q, nil, newCtx(s), top = true)) finally: dec s.dry)
+        s.sendRel(r)
+      return
     if q.into.len > 0:
       let nm = q.into[^1]
       let r = s.masquer(s.execSelect(q, nil, newCtx(s)))
@@ -2712,10 +2860,10 @@ proc runNu(s: Sess, st: Stmt): Flow =
         raise e
       if r.cols.len > 0: s.sendRel(r)
       else: s.sink.done((if s.nocount: -1 else: s.rowcount), 0xC1)
-  of sInsert: s.doInsert(st)
-  of sUpdate: s.doUpdate(st)
-  of sDelete: s.doDelete(st)
-  of sMerge: s.doMerge(st)
+  of sInsert: (if not s.fmtonly: s.doInsert(st) else: s.sink.done(0, 0xC3))
+  of sUpdate: (if not s.fmtonly: s.doUpdate(st) else: s.sink.done(0, 0xC5))
+  of sDelete: (if not s.fmtonly: s.doDelete(st) else: s.sink.done(0, 0xC4))
+  of sMerge: (if not s.fmtonly: s.doMerge(st) else: s.sink.done(0, 0x117))
   of sAudit: s.doAudit(st)
   of sXsd: s.doCollection(st)
   of sLucene: s.doLucene(st)
@@ -3068,29 +3216,57 @@ proc runNu(s: Sess, st: Stmt): Flow =
   of sOpen:
     let c = s.cursorOf(st.s)
     if c.open: raise err(16915, "The cursor is already open.")
-    s.ouvrirCurseur(c); c.pos = -1; c.open = true; s.cursorRows = c.rel.rows.len
+    s.ouvrirCurseur(c); c.pos = -1; c.open = true; s.cursorRows = (if c.genre == 'D': -1 else: c.rel.rows.len)
     if s.node != nil: (let tip = "CURSOR|" & st.s & "|" & $c.rel.rows.len; (if tip notin s.node.tips: s.node.tips.add tip))
   of sFetch:
     let c = s.cursorOf(st.s)
     if not c.open: raise err(16917, "Cursor is not open.")
-    case st.s2
-    of "NEXT": inc c.pos
-    of "PRIOR": dec c.pos
-    of "FIRST": c.pos = 0
-    of "LAST": c.pos = c.rel.rows.len - 1
-    of "ABSOLUTE": (let k = s.compile(st.e, nil).f(newCtx(s)).i.int; c.pos = (if k < 0: c.rel.rows.len + k else: k - 1))
-    else: c.pos += s.compile(st.e, nil).f(newCtx(s)).i.int
-    c.pos = max(-1, min(c.pos, c.rel.rows.len))
+    if c.avantSeul and st.s2 != "NEXT": raise err(16911, "fetch: The fetch type " & lc(st.s2) & " cannot be used with forward only cursors.")
+    var etat = 1
+    var ligne: Row
+    let n = c.rel.cols.len
+    if c.genre == 'D':
+      if st.s2 == "ABSOLUTE": raise err(16925, "The fetch type FETCH ABSOLUTE cannot be used with dynamic cursors.")
+      let k = (if st.e != nil: s.compile(st.e, nil).f(newCtx(s)).i.int else: 0)
+      s.atomic:
+        let l = (case st.s2
+          of "NEXT": s.lireDyn(c, true, 1)
+          of "PRIOR": s.lireDyn(c, false, 1)
+          of "FIRST": (c.bord = -1; s.lireDyn(c, true, 1))
+          of "LAST": (c.bord = 1; s.lireDyn(c, false, 1))
+          else: s.allerDyn(c, k, 1))
+        c.rel.rows = l
+        c.pos = (if l.len > 0: 0 elif c.bord < 0: -1 else: 0)
+        if l.len > 0: ligne = l[0][0 ..< n]
+    else:
+      case st.s2
+      of "NEXT": inc c.pos
+      of "PRIOR": dec c.pos
+      of "FIRST": c.pos = 0
+      of "LAST": c.pos = c.rel.rows.len - 1
+      of "ABSOLUTE": (let k = s.compile(st.e, nil).f(newCtx(s)).i.int; c.pos = (if k < 0: c.rel.rows.len + k else: k - 1))
+      else: c.pos += s.compile(st.e, nil).f(newCtx(s)).i.int
+      c.pos = max(-1, min(c.pos, c.rel.rows.len))
+      while c.pos >= 0 and c.pos < c.rel.rows.len:
+        if c.genre == 'K':
+          s.atomic: (ligne, etat) = s.ligneVive(c, c.pos, lkS)
+        else: ligne = c.rel.rows[c.pos][0 ..< n]
+        if etat == 1 or not c.saute or st.s2 notin ["NEXT", "PRIOR"]: break
+        etat = 1
+        (if st.s2 == "NEXT": inc c.pos else: dec c.pos)
+    # un curseur KEYSET ajoute l'état de la ligne à ce qu'il envoie
+    let avecEtat = c.genre == 'K' and not c.saute
+    let cols = (if st.cols.len > 0: @[] elif avecEtat: c.rel.cols & @[RCol(name: "ROWSTAT", typ: ty(tInt), hidden: true)] else: c.rel.cols)
     if c.pos >= 0 and c.pos < c.rel.rows.len:
-      s.fetchStatus = 0
+      s.fetchStatus = (if etat == 2: -2 else: 0)
       if st.cols.len > 0:
-        if st.cols.len != c.rel.cols.len: raise err(16924, "Cursorfetch: The number of variables declared in the INTO list must match that of selected columns.")
-        for i, n0 in st.cols: (let b = s.findVar(n0); b.v = nu(convertTo(c.rel.rows[c.pos][i], c.rel.cols[i].typ, b.t)))
-      else: s.sendRel(Rel(cols: c.rel.cols, rows: @[c.rel.rows[c.pos][0 ..< c.rel.cols.len]]))
+        if st.cols.len != n: raise err(16924, "Cursorfetch: The number of variables declared in the INTO list must match that of selected columns.")
+        if etat != 2: (for i, n0 in st.cols: (let b = s.findVar(n0); b.v = nu(convertTo(ligne[i], c.rel.cols[i].typ, b.t))))
+      else: s.sendRel(Rel(cols: cols, rows: @[(if avecEtat: ligne & @[iv(etat)] else: ligne)]))
       s.rowcount = 1
     else:
       s.fetchStatus = -1; s.rowcount = 0
-      if st.cols.len == 0: s.sendRel(Rel(cols: c.rel.cols))
+      if st.cols.len == 0: s.sendRel(Rel(cols: cols))
   of sClose: (let c = s.cursorOf(st.s); (if not c.open: raise err(16917, "Cursor is not open.")); c.open = false; c.rel = nil)
   of sDealloc:
     if st.s.startsWith("@"): s.findVar(st.s).cur = nil
@@ -3324,7 +3500,10 @@ proc runBatch*(s: Sess, sql: string): bool {.discardable.} =
     s.runStmts(l))
   if auditActif(): result = s.auditerFin("BCM", sql, result, (getMonoTime() - t0).inMicroseconds)
 
-proc bulkInsert*(s: Sess, t: Tbl, cols: seq[int], types: seq[SqlType], rows: seq[Row], declen = false, garderNul = true) =
+proc bulkInsert*(s: Sess, t: Tbl, cols: seq[int], types: seq[SqlType], rows: seq[Row], declen = false, garderNul = true, controle = true) =
+  ## controle : sans CHECK_CONSTRAINTS, un import ne vérifie ni CHECK ni clé étrangère, comme SQL Server ; les index uniques, toujours
+  s.sansControle = not controle
+  defer: s.sansControle = false
   var rows = rows
   if not garderNul:
     # sans KEEP_NULLS, une valeur nulle prend la valeur par défaut de sa colonne

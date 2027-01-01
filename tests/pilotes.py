@@ -66,4 +66,14 @@ tout("create table pg(r varchar(20) collate Cyrillic_General_CI_AS, j varchar(20
 egal("select r, j, l from pg", [("Привет", "日本", "Lódz")]); egal("select cast(r as varbinary(20)), datalength(j), ascii(r) from pg", [(bytes.fromhex("cff0e8e2e5f2"), 4, 207)]); egal("select count(*) from pg where r = N'привет'", [(1,)])
 tout("alter database scoped configuration set maxdop = 2; create sequence sq as bigint start with 1 minvalue -9223372036854775808"); egal("select next value for sq", [(1,)]); egal("select type_desc from sys.database_files order by file_id", [("ROWS",), ("LOG",)])
 egal("select sum(cast(v as int)) from (values('1'), ('2')) t(v)", [(3,)])
+# La première demande de SSMS (ServerInformation de SMO) : une seule valeur nulle et la connexion échoue
+r = tout("""declare @edition sysname = cast(serverproperty(N'EDITION') as sysname);
+select case when @edition = N'SQL Azure' then 2 else 1 end, serverproperty('engineedition'), serverproperty('productversion'), @@microsoftversion, convert(bigint, serverproperty(N'EditionID')), serverproperty('collation');
+select host_platform from sys.dm_os_host_info; select cast(connectionproperty('net_transport') as nvarchar(40))""")
+dit("connexion de SSMS", len(r) == 3 and all(v is not None for l in r for v in l) and r[0][4] == 1804890536, r)
+for p in "BuildClrVersion CollationID ComparisonStyle ErrorLogFileName HadrManagerStatus InstanceDefaultDataPath InstanceDefaultLogPath PathSeparator ResourceLastUpdateDateTime SqlCharSet SqlCharSetName SqlSortOrder SqlSortOrderName".split(): egal("select case when serverproperty('" + p + "') is null then 0 else 1 end", [(1,)])
+for p in "client_net_address local_tcp_port physical_net_transport".split(): egal("select case when connectionproperty('" + p + "') is null then 0 else 1 end", [(1,)])
+egal("select count(is_inlineable) - count(*), count(inline_type) - count(*) from sys.all_sql_modules", [(0, 0)]); egal("select count(sharding_col_id) from sys.external_tables", [(0,)])
+egal("select count(*) from sys.dm_os_memory_nodes m join sys.dm_os_nodes n on n.memory_node_id = m.memory_node_id cross join sys.dm_os_sys_info i where i.affinity_type = 2", [(1,)])
+egal("select system_type_name from sys.dm_exec_describe_first_result_set(N'select mirroring_failover_lsn from sys.database_mirroring', null, 0)", [("numeric(25,0)",)])
 tout("use master; drop database pil"); print(ok, "réussis,", ko, "échecs"); sys.exit(ko > 0)

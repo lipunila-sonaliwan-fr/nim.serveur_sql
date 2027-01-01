@@ -49,7 +49,7 @@ proc noterHisto(champs: varargs[string]) =
 proc historiqueSauves(genre: string): Rel =
   ## msdb.dbo.backupset, backupmediafamily, backupmediaset, restorehistory
   result = (case genre
-    of "backupset": mkRel("backup_set_id i;backup_set_uuid g;media_set_id i;position i?;name n128?;description n255?;user_name n128?;first_lsn f?;last_lsn f?;checkpoint_lsn f?;database_backup_lsn f?;database_creation_date d?;backup_start_date d?;backup_finish_date d?;type a1?;backup_size f?;compressed_backup_size f?;database_name n128?;server_name n128?;machine_name n128?;recovery_model n60;is_copy_only b;differential_base_guid g?;has_backup_checksums b;compatibility_level t?")
+    of "backupset": mkRel("backup_set_id i;backup_set_uuid g;media_set_id i;position i?;name n128?;description n255?;user_name n128?;first_lsn N?;last_lsn N?;checkpoint_lsn N?;database_backup_lsn N?;database_creation_date d?;backup_start_date d?;backup_finish_date d?;type a1?;backup_size M?;compressed_backup_size M?;database_name n128?;server_name n128?;machine_name n128?;recovery_model n60;is_copy_only b;differential_base_guid g?;has_backup_checksums b;compatibility_level t?")
     of "backupmediafamily": mkRel("media_set_id i;family_sequence_number t;physical_device_name n260?;device_type t?;mirror t")
     of "backupmediaset": mkRel("media_set_id i;media_family_count t?;is_compressed b?")
     else: mkRel("restore_history_id i;restore_date d?;destination_database_name n128?;user_name n128?;backup_set_id i;restore_type a1?;replace b?;recovery b?;stop_at d?"))
@@ -57,7 +57,7 @@ proc historiqueSauves(genre: string): Rel =
   var uid: Table[string, int]
   var n, k = 0
   proc g(x: string): Value = (if x.len == 36: binv(guidPq(x)) else: Null)
-  proc num(x: string): Value = fv(try: parseFloat(x) except ValueError: 0.0)
+  proc num(x: string): Value = dv(try: parseDec(x) except CatchableError: parseDec("0"))
   proc dt(x: string): Value = dtv(try: parseBiggestInt(x) except ValueError: 0'i64)
   acquire vSuiv
   let texte = (try: readFile(fichierHisto()) except IOError: "")

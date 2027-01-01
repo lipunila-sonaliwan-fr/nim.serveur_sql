@@ -63,7 +63,8 @@ v('sans la colonne identité', "bulk insert dbo.m2 from '%s' with (fieldterminat
 v('identité ignorée', "bulk insert dbo.m2 from '%s' with (fieldterminator=','); select id from dbo.m2 where a='k' order by id" % f('k.txt', '5,k,1\n6,k,2\n'), [102, 103])
 v('KEEPIDENTITY et déclencheur', "bulk insert dbo.m2 from '%s' with (fieldterminator=',', keepidentity, fire_triggers); select id from dbo.m2 where a='l' order by id" % f('l.txt', '5,l,1\n6,l,2\n'), [5, 6])
 v('déclencheur appelé une fois', "select n from dbo.mj", [2])
-err('contrainte', "bulk insert dbo.m2 from '%s' with (fieldterminator=',')" % f('n.txt', 'q,1\nq,500\n'), 547)
+v('sans CHECK_CONSTRAINTS, comme SQL Server', "bulk insert dbo.m2 from '%s' with (fieldterminator=','); select count(*) from dbo.m2 where c=500; delete dbo.m2 where a='w'" % f('w.txt', 'w,1\nw,500\n'), [1])
+err('contrainte', "bulk insert dbo.m2 from '%s' with (fieldterminator=',', check_constraints)" % f('n.txt', 'q,1\nq,500\n'), 547)
 v('annulé en entier', "select count(*) from dbo.m2 where a='q'", [0])
 v('dans une transaction', "begin tran; bulk insert dbo.m2 from '%s' with (fieldterminator=','); rollback; select count(*) from dbo.m2" % (D + '/j.txt'), [6])
 # gros fichier, à cheval sur les blocs de lecture

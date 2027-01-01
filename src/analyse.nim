@@ -172,6 +172,7 @@ type
     t*: seq[Tok]
     i*: int
     src*: ref string
+    essais: int              ## retours en arrière déjà faits
     zone: bool               ## on lit la zone d'un « at time zone »
     xns*: seq[string]        ## WITH XMLNAMESPACES en vigueur : préfixe, espace, préfixe, espace…
 
@@ -195,7 +196,7 @@ proc tokenize*(src: string): seq[Tok] =
   while i < n:
     let c = src[i]
     if c == '\n': inc line; inc i; continue
-    if c in {' ', '\t', '\r', '\0'}: inc i; continue
+    if c <= ' ': inc i; continue          # tous les caractères de contrôle séparent
     if c == '\xEF' and at(i+1) == '\xBB': i += 3; continue
     if c == '\xC2' and at(i+1) == '\xA0': i += 2; continue
     if c == '-' and at(i+1) == '-':
@@ -274,9 +275,16 @@ proc tk(p: Parser): Tok = p.t[p.i]
 proc isK(p: Parser, u: string, d = 0): bool = p.i + d < p.t.len and p.t[p.i+d].k in {tkId, tkOp} and p.t[p.i+d].u == u
 {.pop.}
 proc fail(p: Parser) =
-  let t = p.tk
+  var t = p.tk
+  # à la fin du texte, SQL Server cite le dernier mot ; après une accolade, l'accolade
+  if p.i > 0 and (t.k == tkEof or p.t[p.i - 1].k == tkOp and p.t[p.i - 1].s == "{"):
+    let av = p.t[p.i - 1]
+    let e = err(102, "Incorrect syntax near '" & av.s & "'.", 15)
+    e.line = av.line
+    raise e
   if t.k == tkEof: raise err(102, "Incorrect syntax near 'End Of File'.", 15)
-  let e = err(102, "Incorrect syntax near '" & t.s & "'.", 15)
+  let cle = t.k == tkId and t.u in Reserved and t.fin - t.pos == t.s.len       # un mot réservé, sans crochets ni guillemets
+  let e = (if cle: err(156, "Incorrect syntax near the keyword '" & t.s & "'.", 15) else: err(102, "Incorrect syntax near '" & t.s & "'.", 15))
   e.line = t.line
   raise e
 proc acc(p: var Parser, u: string): bool = (if p.isK(u): (inc p.i; true) else: false)
@@ -961,6 +969,21 @@ proc optMasse(p: var Parser): seq[SelItem] =
 proc tablePrimary(p: var Parser): Src =
   gardePile()
   if p.acc("("):
+    # deux parenthèses : une sous-requête (elle-même entre parenthèses, ou une UNION), sinon une jointure. On essaie dans cet ordre
+    if p.isK("(") and p.essais < 200:
+      inc p.essais
+      let i0 = p.i
+      try:
+        let q = p.select
+        p.need(")")
+        result = Src(k: tsSub, sel: q); p.aliasOf(result)
+        return
+      except SqlErr as e:
+        p.i = i0
+        try:
+          result = p.source; p.need(")")
+          return
+        except SqlErr: raise e
     if p.isK("SELECT") or p.isK("WITH") or (p.isK("(") and p.isK("SELECT", 1)):
       result = Src(k: tsSub, sel: p.select); p.need(")"); p.aliasOf(result)
     elif p.acc("VALUES"):
@@ -1558,6 +1581,7 @@ proc optionsCurseur(p: var Parser, s: Stmt) =
   while not p.acc("FOR"):
     if p.tk.k == tkEof: p.fail
     if p.tk.u in ["READ_ONLY", "STATIC", "INSENSITIVE", "FAST_FORWARD"]: s.opts.add ("LECTURE", p.tk.u)
+    if p.tk.u in ["STATIC", "INSENSITIVE", "KEYSET", "DYNAMIC", "FAST_FORWARD", "SCROLL", "FORWARD_ONLY"]: s.opts.add ("GENRE", p.tk.u)
     inc p.i
   s.sel = p.select
   if p.acc("FOR"):
@@ -1569,6 +1593,7 @@ proc optionsCurseur(p: var Parser, s: Stmt) =
           s.opts.add ("OF", p.anyIdent)
           if not p.acc(","): break
 proc execArgs(p: var Parser, s: Stmt) =
+  if p.isK("*"): p.fail
   if p.tk.k == tkEof or p.isK(";") or (p.tk.k == tkId and p.tk.u in Reserved and p.tk.u notin ["NULL", "DEFAULT"]) : return
   while true:
     var a: tuple[name: string, e: Expr, output: bool]

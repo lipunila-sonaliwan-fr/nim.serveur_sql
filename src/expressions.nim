@@ -1139,6 +1139,7 @@ proc serverProp(s: Sess, p: string): Value =
   of "productlevel": sv("RTM")
   of "edition": sv("AGPL-3.0-only (64-bit)")
   of "engineedition": iv(3)
+  of "editionid": iv(1804890536)                       # Enterprise, comme engineedition = 3 ; SSMS refuse NULL
   of "servername", "machinename", "computernamephysicalnetbios": sv(srv.cfg.serverName)
   of "instancename": Null
   of "collation": sv(srv.cfg.collation)
@@ -1152,6 +1153,29 @@ proc serverProp(s: Sess, p: string): Value =
   of "processid": iv(getCurrentProcessId())
   of "instance": sv(InstanceId)
   of "deuxtemps": iv(1)
+  of "buildclrversion": sv("v4.0.30319")
+  of "pathseparator": sv($DirSep)
+  of "productupdatelevel": Null                         # aucune mise à jour cumulative, comme une version RTM
+  of "resourcelastupdatedatetime": dtv(roundDatetime(srv.started))
+  of "sqlcharset": iv(1)
+  of "sqlcharsetname": sv("iso_1")
+  of "collationid": (let t = decrireColl(srv.cfg.collation).tds; iv(t[0].ord or (t[1].ord shl 8) or (t[2].ord shl 16) or (t[3].ord shl 24)))
+  of "comparisonstyle": iv((decrireColl(srv.cfg.collation).tds[2].ord shr 4) or (decrireColl(srv.cfg.collation).tds[3].ord shl 4))
+  of "sqlsortorder": iv(decrireColl(srv.cfg.collation).tds[4].ord)
+  of "sqlsortordername":
+    let o = decrireColl(srv.cfg.collation).tds[4].ord
+    sv(case o
+       of 0: "bin_ascii_8"
+       of 51: "dictionary_iso"
+       of 52: "nocase_iso"
+       of 54: "noaccents_iso"
+       else: "sort_" & $o)
+  of "hadrmanagerstatus": iv(2)                         # groupes de disponibilité : non démarré
+  of "errorlogfilename": sv(srv.cfg.dir / "ERRORLOG")
+  of "instancedefaultdatapath", "instancedefaultlogpath": sv(srv.cfg.dir & $DirSep)
+  of "instancedefaultbackuppath": sv(if srv.cfg.sauveDir != "": srv.cfg.sauveDir else: srv.cfg.dir)
+  of "istempdbmetadatamemoryoptimized", "isadvancedanalyticsinstalled", "isbigdatacluster", "isexternalauthenticationonly", "isexternalgovernanceenabled", "isserversuspendedforsnapshotbackup", "suspendeddatabasecount": iv(0)
+  of "filestreamsharename", "filestreameffectivelevel": (if p.toLowerAscii.endsWith("level"): iv(0) else: Null)
   of "moteur": sv("AtlasSQL compatible (Nim)")       ## identification honnête du produit
   else: Null
 proc versionText*(): string =
@@ -1350,7 +1374,10 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
     let t = communs(a)
     var fs: seq[Fn]
     for x in a: fs.add s.toT(x, t).f
-    return CE(t: t, nullable: not a.anyIt(not it.nullable and it.t.id == t.id and (t.id != tDec or same(it.t, t))), f: proc(c: Ctx): Value =
+    # la première valeur sûre décide ; s'il faut la convertir, SQL Server ne garantit plus rien
+    var nul = true
+    for x in a: (if not x.nullable: (nul = x.t.id != t.id or t.id == tDec and not same(x.t, t); break))
+    return CE(t: t, nullable: nul, f: proc(c: Ctx): Value =
       for f in fs:
         result = f(c)
         if result.kind != vNull: return)
@@ -1383,7 +1410,7 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
   of "SUBSTRING":
     need 3
     if a[0].t.id in Bins: return f3((var tb = a[0].t; (if tb.id != tImage: tb = ty(tVarbinary, court(0, 2).len)); tb), a[0].f, int1(1), int1(2), (let p = max(0, y.i.int - 1); binv(if p >= x.s[].len: "" else: x.s[][p ..< min(x.s[].len, p + z.i.int)])))
-    return f3(court(0, 2), str(0), int1(1), int1(2), (if z.i < 0: raise err(537, "Invalid length parameter passed to the LEFT or SUBSTRING function."); sv(sub(x.s[], y.i.int, min(z.i, 1 shl 40).int))))
+    return f3(court(0, 2), str(0), int1(1), int1(2), (if z.i < 0: raise err(536, "Invalid length parameter passed to the substring function."); sv(sub(x.s[], y.i.int, min(z.i, 1 shl 40).int))))
   of "CHARINDEX":
     need 2, 3
     let g = if a.len > 2: int1(2) else: konstCE(iv(1), ty(tInt)).f
@@ -2213,6 +2240,9 @@ proc compFunc(s: Sess, e: Expr, sc: Scope): CE =
       of "net_transport": sv("TCP")
       of "protocol_type": sv("TSQL")
       of "auth_scheme": sv("SQL")
+      of "client_net_address": sv(if ses.adresse == "": "127.0.0.1" else: ses.adresse)
+      of "local_tcp_port": iv(srv.cfg.port)
+      of "physical_net_transport": sv("TCP")
       else: Null))
   of "COL_NAME": need 2; return f2(ty(tNVarchar, 128), int1(0), int1(1), ((for o in ses.db.objs.values: (if o.id == x.i and o.tbl != nil and y.i >= 1 and y.i <= o.tbl.cols.len: return sv(o.tbl.cols[y.i-1].name))); Null))
   of "COL_LENGTH":
